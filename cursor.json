@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 7046,
-  "old_index": 20592,
-  "old_name": "crates/rbitcoin-store/src/io_backend.rs:25:5: replace parse_read_token -> Option<ReadIoBackend> with None",
+  "old_index": 20969,
+  "old_name": "crates/rbitcoin-store/src/scripthash.rs:1668:8: delete ! in unlink_scripthash_run_leftovers",
   "new_cap_used": true,
   "run_id": "46387320569",
   "new_len": 15821,
   "new_remaining": 8775,
   "old_len": 25867,
-  "old_remaining": 25608,
-  "completed_new": 265,
-  "completed_old": 259
+  "old_remaining": 25490,
+  "completed_new": 0,
+  "completed_old": 377
 }
