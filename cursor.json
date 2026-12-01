@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 7046,
-  "old_index": 20969,
-  "old_name": "crates/rbitcoin-store/src/scripthash.rs:1668:8: delete ! in unlink_scripthash_run_leftovers",
+  "new_skip": 7436,
+  "old_index": 21306,
+  "old_name": "crates/rbitcoin-store/src/scripthash_head.rs:38:46: replace * with +",
   "new_cap_used": true,
-  "run_id": "46387320569",
-  "new_len": 15821,
-  "new_remaining": 8775,
-  "old_len": 25867,
-  "old_remaining": 25490,
-  "completed_new": 0,
-  "completed_old": 377
+  "run_id": "46694343003",
+  "new_len": 15943,
+  "new_remaining": 8507,
+  "old_len": 25865,
+  "old_remaining": 25526,
+  "completed_new": 390,
+  "completed_old": 339
 }
