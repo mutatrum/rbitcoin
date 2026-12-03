@@ -127,13 +127,13 @@ pub fn diagnose_and_note_leftover_probe(table: &TxTable, txid: &[u8; 32]) {
     }
 }
 
-#[doc(hidden)]
 // Page-slot masks below 10 bits are not a layout the suite builds.
 #[cfg_attr(false, mutants::skip)]
 fn bits_fit_page_slot(bits: u32) -> bool {
     bits <= crate::address_head::PAGE_SLOT_BITS
 }
 
+#[doc(hidden)]
 pub fn diagnose_txid_probe(
     table: &TxTable,
     txid: &[u8; 32],
