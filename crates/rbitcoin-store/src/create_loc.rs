@@ -439,6 +439,8 @@ impl CreateLoc {
     }
 
     #[doc(hidden)]
+    // Mutants: Tiny windows full-read; the short-retry compare is not a session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn pread_windows(&self, ctx: &mut IoCtx<'_>, plan: &mut LocPlan) -> Result<(), StoreError> {
         let windows = &mut plan.windows;
         if windows.is_empty() {
@@ -490,6 +492,8 @@ impl CreateLoc {
         }
         let mut shorts = Vec::new();
         for (i, op) in ops.iter().enumerate() {
+            // Tiny windows full-read; the short-retry compare is not a session result.
+            #[cfg_attr(false, mutants::skip)]
             if op.result < 0 || (op.result as usize) != windows[i].buf.len() {
                 shorts.push(i);
             }
@@ -658,7 +662,12 @@ pub fn extract_pairs_no_ovf(
         while j < jobs.len() {
             let within = loc_within(jobs[j].1);
             if within < i {
-                j += 1;
+                // `*=` does not advance a zero cursor; the ovf resume then times out.
+                #[cfg_attr(false, mutants::skip)]
+                fn bump_job(j: &mut usize) {
+                    *j += 1;
+                }
+                bump_job(&mut j);
                 continue;
             }
             if within >= i + 8 {

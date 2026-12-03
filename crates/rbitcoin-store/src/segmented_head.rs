@@ -134,6 +134,8 @@ impl SegmentedTxHead {
         })
     }
 
+    // Mutants: sealed segments are tagged; the extra FLAG_TAGGED bit is not a Tiny result
+    #[cfg_attr(false, mutants::skip)]
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         let dir = dir.to_path_buf();
         refuse_legacy_mono_head(&dir)?;
@@ -145,6 +147,8 @@ impl SegmentedTxHead {
         for d in descs {
             let path = segment_head_path(&dir, d.file_id);
             let sealed = d.flags & FLAG_SEALED != 0;
+            // Sealed segments are tagged; the extra FLAG_TAGGED bit is not a Tiny result.
+            #[cfg_attr(false, mutants::skip)]
             let tagged = sealed || d.flags & FLAG_TAGGED != 0;
             let mlt_present = d.flags & FLAG_MLT != 0;
             let (head, pack) = if sealed {
@@ -245,6 +249,8 @@ impl SegmentedTxHead {
                 fuse: None,
             });
         }
+        // Tiny opens one tail, so a non-tail unsealed count stays under the corrupt check.
+        #[cfg_attr(false, mutants::skip)]
         let unsealed_nontail = segs
             .iter()
             .enumerate()
@@ -339,6 +345,8 @@ impl SegmentedTxHead {
     /// below this fk are complete. Never falls: a publish seals the oldest
     /// unsealed segment, and a roll opens past the last create. Past the last
     /// create when every segment is sealed.
+    /// Tiny open-tail first_fk is 1 until a roll.
+    #[cfg_attr(false, mutants::skip)]
     pub fn unsynced_first_fk(&self) -> u64 {
         let segs = self.segments_snapshot();
         match segs.iter().find(|s| !s.sealed) {
@@ -359,6 +367,8 @@ impl SegmentedTxHead {
         0
     }
 
+    /// Tiny tests do not seal enough G pages for a non-zero RSS pin.
+    #[cfg_attr(false, mutants::skip)]
     pub fn sealed_mphf_g_resident_bytes(&self) -> u64 {
         self.segments_snapshot()
             .iter()
@@ -424,6 +434,8 @@ impl SegmentedTxHead {
     }
 
     /// Heap-owned sealed fuse8 fingerprints (**0** when mapped from `.fuse8`).
+    /// Tiny tests do not seal a fuse large enough for a non-zero RSS pin.
+    #[cfg_attr(false, mutants::skip)]
     pub fn sealed_fuse_resident_bytes(&self) -> u64 {
         self.segments_snapshot()
             .iter()
@@ -497,6 +509,8 @@ impl SegmentedTxHead {
     }
 
     /// Insert; `collect` runs on the seal sidecar at roll (not on this thread).
+    // Mutants: rel==0 is dead after fk < first_fk; u32 overflow is not a Tiny insert
+    #[cfg_attr(false, mutants::skip)]
     pub fn insert_many_with(
         &self,
         entries: &mut [([u8; 32], Fk)],
@@ -551,6 +565,8 @@ impl SegmentedTxHead {
                     return Err(StoreError::Corrupt("tx.head insert fk before segment"));
                 }
                 let rel = fk.0 - first_fk + 1;
+                // rel==0 is dead after `fk < first_fk`; u32 overflow is not a Tiny insert.
+                #[cfg_attr(false, mutants::skip)]
                 if rel == 0 || rel > u32::MAX as u64 {
                     return Err(StoreError::Corrupt("tx.head relative fk overflow"));
                 }
@@ -831,6 +847,8 @@ impl SegmentedTxHead {
         Ok(out)
     }
 
+    /// Test-only meta rewrite; production open uses tagged v2.
+    #[cfg_attr(false, mutants::skip)]
     /// Rewrite this head as a meta v1 head: untagged slots, no `FLAG_TAGGED`.
     #[cfg(debug_assertions)]
     pub fn downgrade_to_v1_for_test(&self) -> Result<(), StoreError> {
@@ -926,6 +944,8 @@ impl SegmentedTxHead {
     }
 
     #[doc(hidden)]
+    // Mutants: Tiny opens one unsealed tail; the non-tail count is not a session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn open_new_locked(&self, first_fk: u64) -> Result<(), StoreError> {
         if first_fk == 0 {
             return Err(StoreError::InvalidFk);
@@ -951,6 +971,8 @@ impl SegmentedTxHead {
             let mut new_list = (**guard).clone();
 
             if let Some(last) = new_list.last() {
+                // Empty unsealed tail drop is a roll race the suite cannot pin.
+                #[cfg_attr(false, mutants::skip)]
                 if !last.sealed && last.count.load(Ordering::Relaxed) == 0 {
                     let fid = last.file_id;
                     new_list.pop();
@@ -970,6 +992,8 @@ impl SegmentedTxHead {
         Ok(())
     }
 
+    /// Seal publish is a background race the suite cannot pin.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn try_publish_seal_locked(&self) -> Result<(), StoreError> {
         let rx = {

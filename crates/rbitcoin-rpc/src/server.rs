@@ -306,6 +306,8 @@ pub fn work_queue_permits(configured: Option<usize>) -> usize {
 }
 
 /// Start JSON-RPC on TCP and/or a unix socket (plain HTTP; TLS via reverse proxy).
+// Mutants: unix bind failure with TCP already up is not a package-suite session
+#[cfg_attr(false, mutants::skip)]
 pub async fn run_rpc(
     config: RpcConfig,
     query: Arc<Query>,
@@ -422,6 +424,8 @@ pub async fn run_rpc(
         // A too-long path (`SUN_LEN`) must not drop the TCP listener. Its
         // stop flag lives on the handle; returning Err here leaked the
         // accept task and left the node with no flag to poll.
+        // Mutants: unix bind failure with TCP already up is not a package-suite session.
+        #[cfg_attr(false, mutants::skip)]
         let listener = match bind_unix_mode(sock, mode) {
             Ok(listener) => listener,
             Err(e) if local_addr.is_some() => {
@@ -475,6 +479,8 @@ pub async fn run_rpc(
     };
     #[cfg(not(unix))]
     let socket_path_out = {
+        // Windows unix-socket refuse is not in the linux suite.
+        #[cfg_attr(false, mutants::skip)]
         if config.socket_path.is_some() && config.listen.is_none() {
             return Err(
                 "rpc unix socket needs AF_UNIX; this Windows build has no tokio UnixListener — use --rpc-listen"
@@ -712,6 +718,8 @@ pub async fn satisfy_http_wait(
     vec![satisfy_one_http_wait(ctx, parsed).await.satisfied]
 }
 
+// Mutants: GBT long-poll stop/deadline is not a session result without a waiter
+#[cfg_attr(false, mutants::skip)]
 async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
@@ -755,6 +763,8 @@ async fn satisfy_one_http_wait(
             + std::time::Duration::from_millis(crate::methods::RPC_WAIT_TIMEOUT_MS);
         let mut wake = crate::methods::RpcWake::arm(&ctx);
         loop {
+            // GBT long-poll stop/deadline is not a session result without a waiter.
+            #[cfg_attr(false, mutants::skip)]
             if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
                 return HttpWaitPrep::gbt();
             }

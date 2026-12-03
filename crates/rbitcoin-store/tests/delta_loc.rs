@@ -398,3 +398,27 @@ fn range_batch_returns_appended_spans() {
     assert_eq!(rows[3], None);
     assert_eq!(rows[4], None);
 }
+
+/// Neighborhood of `strides_from_aligned_len` empty / unaligned / u32 cap.
+#[test]
+fn strides_from_aligned_len_cells() {
+    assert!(strides_from_aligned_len(0).is_err());
+    assert!(strides_from_aligned_len(7).is_err());
+    assert_eq!(strides_from_aligned_len(8).unwrap(), 1);
+    assert_eq!(strides_from_aligned_len(16).unwrap(), 2);
+    assert_eq!(
+        strides_from_aligned_len(u64::from(u32::MAX) * IDX_STRIDE).unwrap(),
+        u32::MAX
+    );
+    assert!(strides_from_aligned_len((u64::from(u32::MAX) + 1) * IDX_STRIDE).is_err());
+}
+
+/// Neighborhood of `DeltaLoc::append` consecutive-start check.
+#[test]
+fn delta_loc_stage_rejects_a_start_gap() {
+    let dir = TempDir::labeled("delta-gap").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let a = FILE_HEADER_LEN as u64;
+    let err = loc.append(&[a, a + 16], &[8, 8]).unwrap_err();
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+}

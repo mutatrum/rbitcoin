@@ -44,10 +44,12 @@ fn inclusive_u8x8_times_8_matches_shift_sum() {
 
 #[test]
 fn simd_matches_scalar() {
-    let cases: [[u8; 16]; 4] = [
+    let cases: [[u8; 16]; 6] = [
         [0; 16],
         [255; 16],
         interleave([1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]),
+        interleave([1, 2, 0, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]),
+        interleave([1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 0, 5, 4, 3, 2, 1]),
         {
             let mut buf = [0u8; 16];
             buf[0] = 0;

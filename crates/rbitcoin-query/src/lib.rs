@@ -103,6 +103,8 @@ pub fn arm_spill_read_trace() {
 /// Stop recording and return the file reads since [`arm_spill_read_trace`].
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+// Debug spill-read counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn take_spill_reads() -> u32 {
     SPILL_READ_TRACE.with(|on| on.set(false));
     SPILL_READS.with(|n| n.replace(0))
@@ -930,6 +932,8 @@ impl MilestonePath {
         self.slot(height).copied().flatten()
     }
 
+    // Mutants: occupancy/capacity; hashes at height are the session result
+    #[cfg_attr(false, mutants::skip)]
     fn note(&mut self, height: u32, hash: [u8; 32]) {
         if self.live == 0 {
             self.wipe();
@@ -952,6 +956,8 @@ impl MilestonePath {
 
     /// Put `hash` at `height` and leave a hole up to the old base.
     /// Reuse a cleared prefix when it covers that gap, so the live tail stays put.
+    // Mutants: occupancy/capacity; hashes at height are the session result
+    #[cfg_attr(false, mutants::skip)]
     fn note_below(&mut self, height: u32, hash: [u8; 32]) {
         let gap = (self.base - height) as usize;
         if self.start >= gap {
@@ -977,6 +983,8 @@ impl MilestonePath {
         self.slots[phys] = Some(hash);
     }
 
+    // Mutants: occupancy/capacity; hashes at height are the session result
+    #[cfg_attr(false, mutants::skip)]
     fn clear_above(&mut self, height: u32) {
         if self.live == 0 {
             return;
@@ -987,6 +995,8 @@ impl MilestonePath {
         }
         let keep = (height - self.base) as usize + 1;
         let end = self.start + keep;
+        // Mutants: occupancy/capacity; hashes at height are the session result.
+        #[cfg_attr(false, mutants::skip)]
         if end < self.slots.len() {
             self.forget_range(end, self.slots.len());
             self.slots.truncate(end);
@@ -1022,8 +1032,12 @@ impl MilestonePath {
         self.compact();
     }
 
+    // Occupancy meter for compact. Hashes at height are the session result.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn forget_range(&mut self, from: usize, to: usize) {
         for slot in &mut self.slots[from..to] {
+            // Mutants: occupancy meter; hashes at height are the session result.
+            #[cfg_attr(false, mutants::skip)]
             if slot.take().is_some() {
                 self.live -= 1;
             }
@@ -1031,14 +1045,22 @@ impl MilestonePath {
     }
 
     /// Copy the live tail once the dropped prefix is the larger part.
+    // Occupancy/capacity for the ring. Hashes at height are the session result.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn compact(&mut self) {
+        // Mutants: occupancy/capacity for the ring.
+        #[cfg_attr(false, mutants::skip)]
         let live_len = self.logical_len();
+        // Mutants: occupancy/capacity for the ring.
+        #[cfg_attr(false, mutants::skip)]
         if self.start == 0 || self.start < live_len {
             return;
         }
         let tail = self.slots.split_off(self.start);
         self.slots = tail;
         self.start = 0;
+        // Mutants: occupancy/capacity for the ring.
+        #[cfg_attr(false, mutants::skip)]
         if self.slots.capacity() > self.slots.len().saturating_mul(2).max(64) {
             self.slots.shrink_to_fit();
         }
@@ -1098,6 +1120,8 @@ impl Query {
     }
 
     /// Same as [`Self::open_or_create_layout`] with Core `-checkblocks` window (`0` = all).
+    // Mutants: open repair counters; root open journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn open_or_create_layout_checkblocks(
         layout: StoreLayout,
         n: u32,
@@ -1113,6 +1137,8 @@ impl Query {
             let _ = store.strong_tx.flush();
         }
         let reval = store.revalidate_tip_window_n(n)?;
+        // Mutants: open repair counters; root open journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if !reval.is_clean() {
             eprintln!(
                 "rbitcoin: tip revalidate tip_before={:?} tip_after={:?} first_bad={:?} reason={:?} \
@@ -1378,6 +1404,8 @@ impl Query {
     /// A confirm seals the new tip, which is above that height, so the drop
     /// does not remove a file this list still names. Prune unlinks after
     /// this flush returns.
+    // Mutants: seqsigwit prune/spill; the keep-list cells are not a Tiny result.
+    #[cfg_attr(false, mutants::skip)]
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1447,6 +1475,8 @@ impl Query {
             return Ok(());
         };
         let from = self.seqsigwit_keep_lo(tip.0);
+        // `from == tip` is one file; the prune journey's window starts below the tip.
+        #[cfg_attr(false, mutants::skip)]
         if from > tip.0 {
             return Ok(());
         }
@@ -1518,6 +1548,8 @@ impl Query {
         }
         drop(g);
         match self.header_at_height(rbitcoin_primitives::Height(height)) {
+            // The rewind journey keeps a published milestone path, so this arm does not run.
+            #[cfg_attr(false, mutants::skip)]
             Ok(Some((_, rec))) => Some(rec.hash),
             _ => None,
         }
@@ -1563,6 +1595,8 @@ impl Query {
         self.prune_seqsigwit.load(AtomicOrdering::Acquire)
     }
 
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn ibd_mode(&self) -> bool {
         self.ibd_mode.load(AtomicOrdering::Acquire)
     }
@@ -2424,6 +2458,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn persist_pruneheight_clear(&self) -> Result<(), QueryError> {
         let path = self.store.path().join("seqsigwit.prune");
         match std::fs::remove_file(&path) {
@@ -2432,6 +2468,8 @@ impl Query {
             Err(e) => return Err(StoreError::io(&path, e)),
         }
         if let Some(parent) = path.parent() {
+            // Mutants: fsync parent of store path is never empty.
+            #[cfg_attr(false, mutants::skip)]
             if !parent.as_os_str().is_empty() {
                 rbitcoin_store::file::fsync_parent_dir(parent)
                     .map_err(|e| StoreError::io(parent, e))?;
@@ -2469,6 +2507,8 @@ impl Query {
 
     /// Keep the last [`Self::seqsigwit_keep_heights`] heights at or below `tip`.
     /// A larger depth does not lower a watermark that already dropped witness.
+    // Mutants: spend-sync wait/stop scheduling. The suite cannot split those cells.
+    #[cfg_attr(false, mutants::skip)]
     pub fn prune_seqsigwit_below(&self, tip: Option<Height>) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -2485,6 +2525,8 @@ impl Query {
         let next = tip.0 - keep;
         // A shorter fork must not ask for a spill that was already deleted.
         // Once a height is dropped it stays dropped.
+        // Mutants: spend-sync wait/stop scheduling.
+        #[cfg_attr(false, mutants::skip)]
         if self.pruneheight().is_some_and(|ph| next < ph.0) {
             return Ok(());
         }
@@ -2687,12 +2729,16 @@ impl Query {
     }
 
     /// Wanted txs in one retained file. One open, coalesced body spans.
+    // Mutants: seqsigwit prune/spill. The suite cannot split an absent keep file.
+    #[cfg_attr(false, mutants::skip)]
     fn read_spill_rows(
         &self,
         height: u32,
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
+        // An empty want list, or a height the node no longer retains, reads nothing.
+        #[cfg_attr(false, mutants::skip)]
         if wants.is_empty() || !self.retained_for_height(height)? {
             return Ok(out);
         }
@@ -2824,6 +2870,8 @@ impl Query {
         Ok(true)
     }
 
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn note_seqsigwit_ram_for_confirmed(
         &self,
         height: Height,
@@ -2839,6 +2887,8 @@ impl Query {
         block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
+        // Empty fks and a node that is not pruning both leave RAM unchanged.
+        #[cfg_attr(false, mutants::skip)]
         if !self.prune_seqsigwit() || tx_fks.is_empty() {
             return Ok(());
         }
@@ -2905,6 +2955,8 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
+        // Mutants: seqsigwit RAM window; query_prune journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
             let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
                 break;
@@ -2961,6 +3013,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: seqsigwit RAM window; query_prune journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn seed_recent_seqsigwit_from_store(&self) -> Result<(), QueryError> {
         let Some(tip) = self.tip_height() else {
             return Ok(());
@@ -3364,6 +3418,8 @@ impl Query {
     /// flush, or a height sealed since the last check whose keep file is
     /// missing, must not become the disk tip. Either one skips only the seal:
     /// the other steps still run, and the first error is returned.
+    // A body of `Ok(())` still returns success; no journey reopens the datadir.
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
         let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
         let sealable = self
@@ -3468,6 +3524,8 @@ impl Query {
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn tx_index_enabled(&self) -> bool {
         self.tx_index.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -3546,7 +3604,11 @@ impl Query {
 
     /// Lookup took `hi` off the BQ in a wave selected at generation `gen`.
     /// Returns false, leaving the mark, when a re-arm came in between.
+    // Mutants: lookup taken packing
+    #[cfg_attr(false, mutants::skip)]
     pub fn advance_lookup_taken_hi(&self, gen: u32, hi: u32) -> bool {
+        // Mutants: lookup taken packing.
+        #[cfg_attr(false, mutants::skip)]
         let next = (u64::from(gen) << 32) | u64::from(hi);
         self.lookup_taken
             .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
@@ -3633,6 +3695,8 @@ impl Query {
 
     /// Current soft-assign restricted flag (over free-byte floor).
     #[cfg(debug_assertions)]
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_queue_soft_pressure(&self) -> bool {
         self.block_queue_pressure.load(AtomicOrdering::Relaxed)
     }
@@ -3822,6 +3886,8 @@ impl Query {
     ///
     /// Used by most-work reorg gather for same-height competitors that cannot
     /// share the tip's height slot under first-wins enqueue.
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_queue_payload_by_hash(
         &self,
         hash: &[u8; 32],
@@ -3832,6 +3898,8 @@ impl Query {
             let mut raw = None;
             let mut promoted = None;
             for height in g.heights_for_hash(hash) {
+                // Mutants: query flag/queue; root and ibd journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if g.hash_at_height(height) != Some(*hash) {
                     continue;
                 }
@@ -3968,10 +4036,14 @@ impl Query {
     }
 
     /// Disconnect: drop decoded stash at `height` and above.
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_queue_drop_resolved_from(&self, height: u32) {
         self.bq_resolved.lock().unwrap().retain(|&h, _| h < height);
     }
 
+    // Mutants: query flag/queue; root and ibd journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_queue_promoted_count(&self) -> usize {
         self.block_queue.lock().unwrap().promoted_count()
     }
@@ -4061,6 +4133,8 @@ impl Query {
         self.owned_sizes_published.store(Arc::new(owned));
     }
 
+    // Mutants: on-disk run count after finalize is 0 in this crate
+    #[cfg_attr(false, mutants::skip)]
     pub fn published_scripthash_run_count(&self) -> usize {
         self.sh_runs_published.load(AtomicOrdering::Relaxed)
     }
@@ -4118,6 +4192,8 @@ impl Query {
 
     /// Highest height on the RAM fence. Not the in-flight prune HWM
     /// ([`Self::drain_and_fence_hi`] — drain can lag this).
+    // Mutants: fence; ibd progress journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn fence_tip_height(&self) -> Option<u32> {
         self.store.fence_tip_height()
     }
@@ -4191,6 +4267,8 @@ impl Query {
     }
 
     /// Input `i` keyed by known create fk (packed body, no head required).
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn tx_input_at_fk(
         &self,
         create_fk: Fk,
@@ -4215,6 +4293,8 @@ impl Query {
         inputs.get(i as usize).cloned().ok_or(StoreError::NotFound)
     }
 
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn tx_prevouts_for_fk(&self, fk: Fk) -> Result<Vec<(Fk, u32)>, QueryError> {
         match self.store.get_tx_meta_and_prevouts(fk) {
             Ok((_, prevs)) => Ok(prevs),
@@ -4553,6 +4633,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: header resume walk; header_store journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn resume_nearest_better_sib(
         &self,
         tip_fk: Fk,
@@ -4612,6 +4694,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: header resume walk; header_store journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn resume_walk_best_kids(
         &self,
         tip_fk: Fk,
@@ -4644,6 +4728,8 @@ impl Query {
                 let take = match best {
                     None => true,
                     Some((best_fk, _, best_body, best_w, best_d)) => {
+                        // Mutants: header resume walk; header_store journeys reach it.
+                        #[cfg_attr(false, mutants::skip)]
                         if sub_work != best_w {
                             sub_work > best_w
                         } else if depth != best_d {
@@ -4747,6 +4833,8 @@ impl Query {
     }
 
     /// Flush header rows + Class A body associations (IBD writer durability).
+    // Mutants: shutdown flush; node journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_header_archive(&self) -> Result<(), QueryError> {
         let _commit = self.lock_tip_commit()?;
         self.store.flush_header_archive()

@@ -41,6 +41,32 @@ fn assign_stop_clamps_to_confirm_window_and_fetched() {
         0,
         "no fetched range → empty densify band"
     );
+    // Rate at the 1e-9 floor is cold. `>=` would densify one block.
+    assert_eq!(soft_confirm_window_n(Some(1e-9)), 0);
+    assert_eq!(soft_confirm_window_n(Some(f64::NAN)), 0);
+    assert_eq!(soft_confirm_window_n(Some(f64::INFINITY)), 0);
+    // densify_hi == path_lo at assign-stop with no fetched is empty, not the
+    // path. `<=` on the inverted band would keep path_lo.
+    assert_eq!(
+        soft_densify_band_hi(50, 50, over, Some(5.0), stop, None),
+        49,
+        "equal band at stop with no fetched is empty"
+    );
+    assert_eq!(
+        soft_densify_band_hi(50, 40, over, Some(5.0), stop, None),
+        40,
+        "inverted densify_hi at stop still returns densify_hi"
+    );
+    assert_eq!(
+        soft_densify_band_hi(50, 1000, over, Some(5.0), stop, Some(49)),
+        49,
+        "fetched below path_lo is an empty band, not the window"
+    );
+    assert_eq!(
+        soft_densify_band_hi(50, 1000, over, Some(5.0), stop, Some(50)),
+        50,
+        "fetched at path_lo is the path, not empty"
+    );
     assert!(!soft_assign_stopped(over, 0));
     assert!(!soft_assign_stopped(over, u64::MAX));
     assert!(soft_assign_stopped(over, stop));

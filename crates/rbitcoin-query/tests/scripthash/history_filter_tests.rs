@@ -1,5 +1,6 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::scripthash::*;
+use rbitcoin_query::Query;
 
 fn item(height: i64, txid0: u8) -> ScriptHashHistoryItem {
     let mut txid = [0u8; 32];
@@ -120,4 +121,153 @@ fn limit_truncates_after_window() {
     assert_eq!(got.rows.len(), 3);
     assert_eq!(got.rows[0].height, 1);
     assert_eq!(got.rows[2].height, 3);
+}
+
+/// A cursor that is not this scripthash keeps rows strictly older than
+/// `after_height`. Same-height txids after the cursor stay out.
+#[test]
+fn after_absent_keeps_older_than_the_cursor_height() {
+    let items = vec![item(10, 1), item(10, 3), item(11, 4), item(9, 5)];
+    let mut after = [0u8; 32];
+    after[0] = 2;
+    let f = HistoryFilter {
+        from_height: 0,
+        to_height: None,
+        limit: None,
+        after_txid: Some(after),
+        order: HistoryOrder::HeightAsc,
+        after_absent_keeps_older: true,
+        after_height: Some(10),
+    };
+    let got = apply_history_filter(&items, &f);
+    assert!(got.cursor_missing);
+    assert_eq!(
+        got.rows
+            .iter()
+            .map(|i| (i.height, i.txid[0]))
+            .collect::<Vec<_>>(),
+        vec![(9, 5), (10, 1)]
+    );
+}
+
+/// `len == limit` is already a full page. `>=` would drop the last row.
+#[test]
+fn limit_equal_to_len_keeps_every_row() {
+    let items = vec![item(1, 1), item(2, 2), item(3, 3)];
+    let f = HistoryFilter {
+        from_height: 0,
+        to_height: None,
+        limit: Some(3),
+        after_txid: None,
+        order: HistoryOrder::HeightAsc,
+        after_absent_keeps_older: false,
+        after_height: None,
+    };
+    let got = apply_history_filter(&items, &f);
+    assert_eq!(got.rows.len(), 3);
+}
+
+fn joined_out(
+    txid0: u8,
+    create_h: u32,
+    create_fk: u64,
+    spenders: Vec<(u8, u32, u64)>,
+) -> ShJoinedOut {
+    let mut txid = [0u8; 32];
+    txid[0] = txid0;
+    ShJoinedOut {
+        out: ScriptHashOutpoint {
+            scripthash: [0xab; 32],
+            create_tx_fk: Fk(create_fk),
+            vout: 0,
+            txid,
+            value: 1,
+            create_height: create_h,
+            unspendable: false,
+        },
+        spent: !spenders.is_empty(),
+        spender_fks: spenders.iter().map(|(_, _, fk)| Fk(*fk)).collect(),
+        spenders: spenders
+            .into_iter()
+            .map(|(t, h, fk)| {
+                let mut sp = [0u8; 32];
+                sp[0] = t;
+                ShSpender {
+                    fk: Fk(fk),
+                    txid: sp,
+                    height: h,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Two creates of one txid keep the earlier height. A spend at `to_height`
+/// is exclusive. Same-txid spenders keep the earlier spend height.
+#[test]
+fn history_items_from_joined_neighborhood() {
+    let a = joined_out(1, 10, 1, vec![(2, 20, 2)]);
+    let mut later = joined_out(1, 8, 3, vec![]);
+    later.out.txid = a.out.txid;
+    // Create 30 is at/above to_height, so that out and its spenders are skipped.
+    // Create 10 is inside. Its spend at 20 is the exclusive bound; 15 is kept.
+    let skipped = joined_out(7, 30, 7, vec![(8, 15, 8)]);
+    let high = joined_out(3, 10, 4, vec![(4, 20, 5), (5, 15, 6)]);
+    let f = HistoryFilter {
+        from_height: 0,
+        to_height: Some(20),
+        limit: None,
+        after_txid: None,
+        order: HistoryOrder::HeightAsc,
+        after_absent_keeps_older: false,
+        after_height: None,
+    };
+    let got = history_items_from_joined(&[a, later, high, skipped], &f);
+    assert_eq!(
+        got.rows
+            .iter()
+            .map(|i| (i.height, i.txid[0], i.tx_fk.get()))
+            .collect::<Vec<_>>(),
+        vec![(8, 1, Some(3)), (10, 3, Some(4)), (15, 5, Some(6))]
+    );
+    let first = joined_out(9, 5, 10, vec![]);
+    let mut second = joined_out(9, 5, 11, vec![]);
+    second.out.txid = first.out.txid;
+    let tied = history_items_from_joined(&[first, second], &HistoryFilter::open());
+    assert_eq!(tied.rows.len(), 1);
+    assert_eq!(
+        tied.rows[0].tx_fk.get(),
+        Some(10),
+        "equal height keeps the first fk"
+    );
+}
+
+/// `after_txid` is looked up on the unfiltered join. Clearing it is what
+/// makes a cursor that is in the join count as a full page.
+#[test]
+fn history_page_full_sees_after_on_the_unfiltered_join() {
+    let newest = joined_out(3, 30, 3, vec![]);
+    let mid = joined_out(2, 20, 2, vec![]);
+    let old = joined_out(1, 10, 1, vec![]);
+    let f = HistoryFilter {
+        from_height: 0,
+        to_height: None,
+        limit: Some(1),
+        after_txid: Some(newest.out.txid),
+        order: HistoryOrder::NewestFirst,
+        after_absent_keeps_older: false,
+        after_height: None,
+    };
+    assert!(Query::history_page_full(&[newest, mid, old], &f));
+}
+
+/// Already-filled spenders are left alone. `||` to `&&` would look up a
+/// fk the store does not hold.
+#[test]
+fn fill_spender_identity_skips_already_filled() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-spender-filled");
+    let mut recs = [joined_out(1, 10, 1, vec![(2, 20, 2)])];
+    q.fill_spender_identity(&mut recs).unwrap();
+    assert_eq!(recs[0].spenders.len(), 1);
+    assert_eq!(recs[0].spenders[0].height, 20);
 }

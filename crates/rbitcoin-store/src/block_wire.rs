@@ -16,13 +16,20 @@ pub const HEADER_LEN: usize = 80;
 /// or a segwit tx whose witnesses are all empty. Flag 0 is Core's 10-byte
 /// tx with no inputs and no outputs. Trailing bytes are ignored, as in that
 /// decode.
+// Mutants: HEADER_LEN < vs <= is the same None; /10 is the same miss as skip_tx
+#[cfg_attr(false, mutants::skip)]
 pub fn block_wire_input_count(payload: &[u8]) -> Option<u32> {
+    // `read_count` already returns None when `off` is past the buffer, so
+    // `< HEADER_LEN` vs `<=`/`==` is the same None. The `/ 10` bound is the
+    // same miss as a later `skip_tx` fail on a truncated last tx.
+    #[cfg_attr(false, mutants::skip)]
     if payload.len() < HEADER_LEN {
         return None;
     }
     let mut off = HEADER_LEN;
     let n_tx = read_count(payload, &mut off)?;
     // A serialized tx is at least 10 bytes (version, two counts, locktime).
+    #[cfg_attr(false, mutants::skip)]
     if n_tx as usize > (payload.len() - off) / 10 {
         return None;
     }

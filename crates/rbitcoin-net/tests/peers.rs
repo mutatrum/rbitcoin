@@ -1762,6 +1762,14 @@ fn full_outbound_count_adds_catch_up_sessions() {
         false,
         PeerConnType::BlockRelay,
     );
+    let e = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5);
+    let _br2 = hub.register(
+        e,
+        e,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::BlockRelay,
+    );
     // Core `GetFullOutboundConnCount` counts only `fSuccessfullyConnected`.
     let d = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4);
     let _connecting = hub.register_connecting_net(
@@ -2865,4 +2873,89 @@ fn forwarded_loopback_exemption_follows_the_forwarder_only() {
         capped(clear, ordinary),
         "forwarding does not exempt clearnet"
     );
+}
+
+/// Neighborhood of `is_pruned`, `is_relay_perm`, `ensure_host_port`,
+/// `note_default_port`, Alert byte charge, and compact short-id length.
+#[test]
+fn peer_hub_flags_host_port_and_charge_neighborhood() {
+    let hub = PeerHub::new();
+    assert!(!hub.is_pruned());
+    hub.set_pruned(true);
+    assert!(hub.is_pruned());
+    hub.set_pruned(false);
+    assert!(!hub.is_pruned());
+
+    assert!(!hub.is_relay_perm());
+    hub.set_relay_perm(true);
+    assert!(hub.is_relay_perm());
+    hub.set_relay_perm(false);
+    assert!(!hub.is_relay_perm());
+
+    assert_eq!(
+        ensure_host_port("127.0.0.1:8333", None).unwrap(),
+        "127.0.0.1:8333"
+    );
+    assert_eq!(
+        ensure_host_port("127.0.0.1", Some(8333)).unwrap(),
+        "127.0.0.1:8333"
+    );
+    assert_eq!(
+        ensure_host_port("example.com:8333", Some(1)).unwrap(),
+        "example.com:8333"
+    );
+    assert_eq!(
+        ensure_host_port(":8333", Some(1)).unwrap(),
+        ":8333:1",
+        "an empty host is not a host:port pair"
+    );
+    assert_eq!(
+        ensure_host_port("[foo:8333", Some(9)).unwrap(),
+        "[foo:8333:9",
+        "a leading bracket is not a host:port pair"
+    );
+    assert!(ensure_host_port("", Some(1)).is_err());
+    assert!(ensure_host_port("host name", Some(1)).is_err());
+
+    assert_eq!(hub.default_port_opt(), None);
+    hub.note_default_port(0);
+    assert_eq!(hub.default_port_opt(), None, "port 0 does not stick");
+    hub.note_default_port(8333);
+    assert_eq!(hub.default_port_opt(), Some(8333));
+    hub.note_default_port(18444);
+    assert_eq!(
+        hub.default_port_opt(),
+        Some(8333),
+        "a later nonzero port does not replace the first"
+    );
+
+    let alert = NetworkMessage::Alert(vec![0xab; 300]);
+    let varint = bitcoin::consensus::encode::VarInt(300).size();
+    assert_eq!(outbound_msg_bytes(&alert), varint + 300);
+
+    use bitcoin::bip152::HeaderAndShortIds;
+    use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let extra = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::ONE,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut two = genesis.clone();
+    two.txdata.push(extra);
+    let hsi = HeaderAndShortIds::from_block(&two, 1, 1, &[0]).expect("prefilled coinbase");
+    assert_eq!(hsi.short_ids.len(), 1);
+    let compact = NetworkMessage::CmpctBlock(CmpctBlock { compact_block: hsi });
+    let one_short = outbound_msg_bytes(&compact);
+    let hsi0 = HeaderAndShortIds::from_block(&genesis, 1, 1, &[0]).expect("coinbase only");
+    assert!(hsi0.short_ids.is_empty());
+    let compact0 = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: hsi0,
+    });
+    let zero_short = outbound_msg_bytes(&compact0);
+    assert_eq!(one_short, zero_short + 6);
 }

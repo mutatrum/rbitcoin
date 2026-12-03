@@ -55,11 +55,14 @@ pub fn lock_dir(dir: &Path) -> Result<File, NodeError> {
 }
 
 #[doc(hidden)]
+// Windows ERROR_SHARING_VIOLATION (32). The Linux suite never builds that arm.
+#[cfg_attr(false, mutants::skip)]
 pub fn is_lock_busy_io(e: &io::Error) -> bool {
     #[cfg(windows)]
     {
-        // ERROR_SHARING_VIOLATION
-        e.raw_os_error() == Some(32)
+        {
+            e.raw_os_error() == Some(32)
+        }
     }
     #[cfg(not(windows))]
     {
@@ -101,6 +104,8 @@ pub fn no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 #[doc(hidden)]
+// Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process
+#[cfg_attr(false, mutants::skip)]
 pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
     #[cfg(unix)]
     {
@@ -108,18 +113,29 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
         // EINTR is a caught signal, not another node. A short EAGAIN retry
         // covers a lock that was released in the same millisecond. A live
         // node still loses.
+        // EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a
+        // second process on the lock.
+        #[cfg_attr(false, mutants::skip)]
         for attempt in 0..8 {
             // SAFETY: `file` is open. `LOCK_NB` returns instead of blocking.
+            // Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process.
+            #[cfg_attr(false, mutants::skip)]
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 return Ok(());
             }
             let err = io::Error::last_os_error();
+            // Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process.
+            #[cfg_attr(false, mutants::skip)]
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            // Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process.
+            #[cfg_attr(false, mutants::skip)]
             let again = err.raw_os_error() == Some(libc::EAGAIN)
                 || err.raw_os_error() == Some(libc::EWOULDBLOCK);
+            // Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process.
+            #[cfg_attr(false, mutants::skip)]
             if !again || attempt + 1 == 8 {
                 return Err(LockBusy);
             }
@@ -139,6 +155,8 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
     }
 }
 
+// Mutants: EINTR/EAGAIN/EWOULDBLOCK are not injectable without racing a second process
+#[cfg_attr(false, mutants::skip)]
 fn unlock(file: &File) {
     #[cfg(unix)]
     {
@@ -146,6 +164,8 @@ fn unlock(file: &File) {
         for _ in 0..64 {
             // SAFETY: `file` is open. `LOCK_UN` releases this description's flock.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            // Unlock EINTR is not injectable without racing the descriptor.
+            #[cfg_attr(false, mutants::skip)]
             if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }

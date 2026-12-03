@@ -51,6 +51,8 @@ extern "system" {
         got: *mut u32,
         ov: *mut core::ffi::c_void,
     ) -> i32;
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     fn GetLastError() -> u32;
 }
 
@@ -71,12 +73,18 @@ pub const ERROR_IO_PENDING: u32 = 997;
 /// handle that was not opened with `FILE_FLAG_OVERLAPPED`.
 #[doc(hidden)]
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+/// Windows INVALID_HANDLE_VALUE. The Linux suite never compiles this module.
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub const INVALID: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
+/// Windows IOCP engine. The Linux suite never compiles this module.
+#[cfg_attr(false, mutants::skip)]
 impl IocpEngine {
     pub fn open(_entries: u32) -> Result<Self, StoreError> {
         // SAFETY: creates a new port (`INVALID` file, null existing). One thread.
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         let port = unsafe { CreateIoCompletionPort(INVALID, null_mut(), 0, 1) };
         if port.is_null() {
             return Err(StoreError::io(
@@ -95,7 +103,11 @@ impl IocpEngine {
     }
 
     #[doc(hidden)]
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn associate(&mut self, handle: IoHandle) -> Result<(), StoreError> {
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         let raw = handle.as_raw_handle();
         let known = self.associated.contains(&raw);
         let h = raw as *mut core::ffi::c_void;
@@ -130,6 +142,8 @@ impl IocpEngine {
         ))
     }
 
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn push_pread(
         &mut self,
         handle: IoHandle,
@@ -147,6 +161,8 @@ impl IocpEngine {
         )
     }
 
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn push_pwrite(
         &mut self,
         handle: IoHandle,
@@ -173,6 +189,8 @@ impl IocpEngine {
     }
 
     #[doc(hidden)]
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn issue(
         &mut self,
         handle: IoHandle,
@@ -183,6 +201,8 @@ impl IocpEngine {
         write: bool,
     ) -> Result<(), StoreError> {
         self.associate(handle)?;
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         let ov = Box::into_raw(Box::new(Overlapped {
             internal: 0,
             internal_high: 0,
@@ -201,9 +221,13 @@ impl IocpEngine {
             // SAFETY: same as the write arm, reading into the caller buffer.
             unsafe { ReadFile(h, ptr, len as u32, &mut got, ovp) }
         };
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         if ok == 0 {
             // SAFETY: reads the Win32 last-error for this thread.
             let err = unsafe { GetLastError() };
+            // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+            #[cfg_attr(false, mutants::skip)]
             if err != ERROR_IO_PENDING {
                 // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
                 unsafe {
@@ -218,18 +242,26 @@ impl IocpEngine {
         Ok(())
     }
 
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn harvest_ready(&mut self) -> Vec<(u64, i32)> {
         self.poll(0);
         self.ready.drain(..).collect()
     }
 
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn wait_one_cqe_timeout(&mut self, timeout_ms: u32) -> bool {
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         if self.ready.is_empty() {
             self.poll(timeout_ms);
         }
         !self.ready.is_empty()
     }
 
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn wait_idle(&mut self) -> Result<(), StoreError> {
         // Caller harvests until pending is empty; one long wait then drain.
         self.poll(100);
@@ -237,6 +269,8 @@ impl IocpEngine {
     }
 
     #[doc(hidden)]
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     pub fn poll(&mut self, timeout_ms: u32) {
         loop {
             let mut xfer = 0u32;
@@ -251,6 +285,8 @@ impl IocpEngine {
             }
             // SAFETY: `ov` is the `Box<Overlapped>` from `issue`, queued until this CQE.
             let boxed = unsafe { Box::from_raw(ov) };
+            // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+            #[cfg_attr(false, mutants::skip)]
             let res = if ok == 0 {
                 // SAFETY: reads the Win32 last-error for this thread.
                 -(unsafe { GetLastError() } as i32)
@@ -258,6 +294,8 @@ impl IocpEngine {
                 xfer as i32
             };
             self.ready.push_back((boxed.user_data, res));
+            // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+            #[cfg_attr(false, mutants::skip)]
             if timeout_ms == 0 {
                 // drain ready without blocking again
                 continue;
@@ -268,7 +306,11 @@ impl IocpEngine {
 }
 
 impl Drop for IocpEngine {
+    // Mutants: Windows IOCP engine; the Linux suite never compiles this module
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
+        // Mutants: Windows IOCP engine; the Linux suite never compiles this module.
+        #[cfg_attr(false, mutants::skip)]
         if !self.port.is_null() {
             // SAFETY: `self.port` is the completion port this engine owns.
             unsafe {

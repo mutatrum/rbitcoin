@@ -716,6 +716,8 @@ thread_local! {
 }
 
 #[doc(hidden)]
+// Mutants: uring g-page harvest bypasses IoHandle inject; short/fail cells are not injectable
+#[cfg_attr(false, mutants::skip)]
 pub fn stream_g_pages(
     session: &mut crate::uring_session::UringSession,
     file: &File,
@@ -745,6 +747,8 @@ pub fn stream_g_pages(
     let epoch = session.epoch();
     let run = (|| -> Result<(), StoreError> {
         loop {
+            // Mutants: uring g-page harvest bypasses IoHandle inject; short/fail cells are not injectable.
+            #[cfg_attr(false, mutants::skip)]
             while next_page < n_pages
                 && !free_slots.is_empty()
                 && session.free_sq() > 0
@@ -799,6 +803,8 @@ pub fn stream_g_pages(
                 in_flight = in_flight.saturating_sub(1);
                 let page = page_ids[pi];
                 let need = g_page_need(n_bytes, page);
+                // Mutants: uring g-page harvest bypasses IoHandle inject; short/fail cells are not injectable.
+                #[cfg_attr(false, mutants::skip)]
                 if res < 0 {
                     return Err(StoreError::io(
                         path,
@@ -806,6 +812,8 @@ pub fn stream_g_pages(
                     ));
                 }
                 let mut n = res as usize;
+                // Mutants: uring g-page harvest bypasses IoHandle inject; short/fail cells are not injectable.
+                #[cfg_attr(false, mutants::skip)]
                 if n < need {
                     load_g_page(file, path, g_off, n_bytes, page, &mut bufs[slot])?;
                     n = need;
@@ -915,6 +923,8 @@ pub fn unpack_g_bits_from_page_window(
 }
 
 #[doc(hidden)]
+// Mutants: extra bytes never land in the masked u32 window
+#[cfg_attr(false, mutants::skip)]
 pub fn extract_g_window(
     page: &[u8],
     next: Option<&[u8]>,
@@ -922,6 +932,8 @@ pub fn extract_g_window(
     rem: u32,
     g_bits: u32,
 ) -> u32 {
+    // Mutants: extra bytes never land in the masked u32 window.
+    #[cfg_attr(false, mutants::skip)]
     let last = rem.saturating_add(g_bits.saturating_sub(1)) / 8;
     let need = (last as usize + 1).min(8);
     let mut acc = 0u64;

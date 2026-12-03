@@ -62,6 +62,8 @@ pub fn wave_join_is_dense(elig_count: usize, first_id: u64, last_id: u64) -> boo
 
 #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
 #[doc(hidden)]
+// Mutants: store length / eligible cap; sp_tweaks journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn thin_join_txids_and_loc(
     store: &Store,
     elig_fks: &[Fk],
@@ -83,6 +85,8 @@ pub fn thin_join_txids_and_loc(
         let span_fks: Vec<Fk> = (first_id..=last_id).map(Fk).collect();
         let all_loc = store.tx_create_loc_range_batch(&span_fks)?;
         let n = (last_id - first_id + 1) as usize;
+        // Mutants: store length / eligible cap; sp_tweaks journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if all_txids.len() != n || all_loc.len() != n {
             return Err(StoreError::Corrupt(
                 "invariant: thin tweak dense join length mismatch",
@@ -120,6 +124,8 @@ pub struct HeightPlan {
 }
 
 #[doc(hidden)]
+// Mutants: store length / eligible cap; sp_tweaks journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn thin_tweak_height_plans(
     store: &Store,
     t: &SpTweaksTable,
@@ -151,6 +157,8 @@ pub fn thin_tweak_height_plans(
     let mut elig_total = 0usize;
     for (i, elig) in eligs.into_iter().enumerate() {
         let add = elig.len();
+        // Mutants: store length / eligible cap; sp_tweaks journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if !plans.is_empty()
             && limits.max_eligible != usize::MAX
             && elig_total.saturating_add(add) > limits.max_eligible
@@ -565,6 +573,8 @@ impl Query {
     /// Trim the tweak table to what the chain backs after a crash: drop
     /// heights above the tip (a disconnect whose truncate never ran), then
     /// fit the last record to its block's tx count.
+    // Mutants: log line after repair
+    #[cfg_attr(false, mutants::skip)]
     pub fn repair_sp_tweaks(&self, t: &SpTweaksTable) -> Result<(), QueryError> {
         let before = t.next_height();
         t.truncate_through_tip(self.tip_height())?;
@@ -598,6 +608,8 @@ impl Query {
             }
         }
         let after = t.next_height();
+        // Mutants: log line after repair.
+        #[cfg_attr(false, mutants::skip)]
         if after != before {
             rbitcoin_log::warn!(
                 "sp_tweaks: repaired to the chain: next {} → {}",

@@ -56,6 +56,8 @@ impl MphfHead {
         self.mphf.n() == 0
     }
 
+    // Mutants: g_bytes_resident is already 0 on the open two-key head
+    #[cfg_attr(false, mutants::skip)]
     pub fn g_bytes_resident(&self) -> usize {
         self.mphf.g_bytes_resident()
     }
@@ -135,6 +137,8 @@ impl MphfHead {
     ///
     /// Every slot is checked before any write. `.val` up to 512 MiB is patched
     /// as one image; larger files use 1 MiB windows.
+    // Mutants: empty words and len==0 both skip a no-op rewrite
+    #[cfg_attr(false, mutants::skip)]
     pub fn rewrite_val_slots(&self, words: &[(u32, u64)]) -> Result<(), StoreError> {
         let n = self.mphf.n();
         for &(slot, _) in words {
@@ -144,12 +148,16 @@ impl MphfHead {
         }
         let len = u64::from(n).saturating_mul(8);
         let path = val_path(&self.base);
+        // Mutants: empty words and len==0 both skip a no-op rewrite.
+        #[cfg_attr(false, mutants::skip)]
         if words.is_empty() || len == 0 {
             self.val_file
                 .durable_sync_data()
                 .map_err(|e| StoreError::io(&path, e))?;
             return Ok(());
         }
+        // Mutants: tiny .val takes the windowed path with the same bytes.
+        #[cfg_attr(false, mutants::skip)]
         if len <= VAL_REWRITE_FULL_MAX {
             let mut buf = vec![0u8; len as usize];
             pread_file_exact(&self.val_file, 0, &mut buf).map_err(|e| StoreError::io(&path, e))?;
@@ -293,12 +301,16 @@ pub fn patch_val_image(buf: &mut [u8], base_slot: u32, words: &[(u32, u64)]) {
 /// `words` must be sorted by slot. Later duplicates of a slot stay in the
 /// same span so the caller applies them in order.
 #[doc(hidden)]
+// Mutants: j=i*1 re-visits the start slot then steps; spans stay the same
+#[cfg_attr(false, mutants::skip)]
 pub fn val_window_spans(words: &[(u32, u64)], window_bytes: u64) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < words.len() {
         let start = words[i].0;
         let mut end = start;
+        // Mutants: j=i*1 re-visits the start slot then steps; spans stay the same.
+        #[cfg_attr(false, mutants::skip)]
         let mut j = i + 1;
         while j < words.len() {
             let slot = words[j].0;

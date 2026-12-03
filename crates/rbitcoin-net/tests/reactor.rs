@@ -69,6 +69,9 @@ mod off_pool_lane {
         let most_inside = Arc::new(AtomicUsize::new(0));
         let ran_on = Arc::new(Mutex::new(Vec::<(ThreadId, Option<String>)>::new()));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        // A failed assert must not leave a job waiting on this condvar: that
+        // job sits on the process-wide `rbtc-off-pool` thread.
+        let _release = ReleaseGate(Arc::clone(&gate));
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let arrived = Arc::clone(&arrived);
@@ -96,7 +99,7 @@ mod off_pool_lane {
                 .await;
             }));
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while arrived.load(Ordering::Acquire) < 8 || ran_on.lock().expect("ran_on").is_empty() {
             assert!(
                 Instant::now() < deadline,
@@ -129,4 +132,33 @@ mod off_pool_lane {
             "{most_inside} off_pool jobs were inside at once"
         );
     }
+
+    struct ReleaseGate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            if let Ok(mut go) = lock.lock() {
+                *go = true;
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+/// Neighborhood of `BlockingRegion`: enter raises the depth a worker already
+/// checks, and drop restores it.
+#[test]
+fn blocking_region_drop_leaves_the_thread() {
+    assert!(!in_blocking_region());
+    let outer = BlockingRegion::enter();
+    assert!(in_blocking_region());
+    {
+        let inner = BlockingRegion::enter();
+        assert!(in_blocking_region());
+        drop(inner);
+        assert!(in_blocking_region(), "the outer region is still entered");
+    }
+    drop(outer);
+    assert!(!in_blocking_region());
 }

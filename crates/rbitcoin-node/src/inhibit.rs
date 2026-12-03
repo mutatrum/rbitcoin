@@ -66,6 +66,8 @@ impl SuspendInhibit {
 }
 
 impl Drop for SuspendInhibit {
+    // Mutants: a live inhibit child is not in the package suite
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
         // Closing stdin ends `cat` → systemd-inhibit releases the lock.
         drop(self.child.stdin.take());

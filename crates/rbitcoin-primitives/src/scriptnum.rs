@@ -19,10 +19,14 @@ impl fmt::Display for ScriptNumError {
 
 impl std::error::Error for ScriptNumError {}
 
+// Mutants: n==0 already returned; n<0 iff n<=0
+#[cfg_attr(false, mutants::skip)]
 pub fn scriptnum_encode(n: i64) -> Vec<u8> {
     if n == 0 {
         return vec![];
     }
+    // Zero already returned; remaining n is negative iff n < 0, so <= is the same.
+    #[cfg_attr(false, mutants::skip)]
     let neg = n < 0;
     let mut abs = n.unsigned_abs();
     let mut out = Vec::new();

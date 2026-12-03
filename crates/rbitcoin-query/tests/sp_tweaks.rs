@@ -104,6 +104,8 @@ fn wave_join_is_dense_packed_vs_sparse() {
     assert!(wave_join_is_dense(2, 100, 107));
     assert!(!wave_join_is_dense(2, 100, 108));
     assert!(!wave_join_is_dense(1, 20, 10));
+    // last == first is a one-id span, not inverted. `<=` would treat it empty.
+    assert!(wave_join_is_dense(1, 10, 10));
 }
 
 #[test]

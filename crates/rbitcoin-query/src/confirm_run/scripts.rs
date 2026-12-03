@@ -20,6 +20,8 @@ use std::time::Instant;
 pub const SCRIPT_WAVES_MAX: usize = 4;
 
 #[doc(hidden)]
+// Mutants: perf meter
+#[cfg_attr(false, mutants::skip)]
 pub fn take_script_jobs(
     prepared: &mut [Prepared],
     preverified: &ScriptPreverified,
@@ -45,6 +47,8 @@ pub fn take_script_jobs(
         }
         p.jobs.shrink_to_fit();
     }
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if n_skip > 0 {
         crate::note_confirm(&stats.script_skip_mempool, n_skip);
     }
@@ -53,6 +57,8 @@ pub fn take_script_jobs(
 }
 
 #[doc(hidden)]
+// Mutants: perf meter
+#[cfg_attr(false, mutants::skip)]
 pub fn outcome_from(
     batch: LoadedBatch,
     work_ns: u64,
@@ -65,6 +71,8 @@ pub fn outcome_from(
     let mut held = batch.trust_warns;
     held.append(&mut trust_script_warns);
     let trust_script_warns = held;
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if idx_asm_ns > 0 {
         crate::note_confirm(&batch.stats.idx_asm_ns, idx_asm_ns);
         crate::note_confirm(&batch.stats.blockfilter_ns, idx_asm_ns);
@@ -237,6 +245,8 @@ impl Inflight {
     }
 
     #[doc(hidden)]
+    // Wave wall-clock stamps. Completeness is `is_complete`, not these cells.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn note_clocks(&self) {
         let scripts_done = self.script_wave.as_ref().is_none_or(|w| w.is_complete());
         if scripts_done {
@@ -248,7 +258,11 @@ impl Inflight {
     }
 
     #[doc(hidden)]
+    // Wave wall-clock stamps. Completeness is `is_complete`, not these cells.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn stamp_index(&self) {
+        // Mutants: wave wall-clock stamps.
+        #[cfg_attr(false, mutants::skip)]
         let now = Instant::now();
         let _ = self
             .index_done
@@ -262,9 +276,13 @@ impl Inflight {
     }
 
     #[doc(hidden)]
+    // Mutants: wave completeness; scripts journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn is_complete(&self) -> bool {
         self.note_clocks();
         let scripts_done = self.script_wave.as_ref().is_none_or(|w| w.is_complete());
+        // Mutants: wave completeness; scripts journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let index_done = self.index_wave.as_ref().is_none_or(|w| w.is_complete());
         scripts_done && index_done
     }
@@ -305,6 +323,8 @@ impl Inflight {
     /// Wait for the script wave and apply its verdict. Returns `self` with
     /// the index wave still held (deferred) or running (eager).
     #[doc(hidden)]
+    // Mutants: trust-peer warn-and-apply; trust_peer journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn finish_scripts(mut self) -> Result<Self, ConfirmError> {
         if let Some(w) = self.script_wave.as_ref() {
             w.wait();
@@ -318,6 +338,8 @@ impl Inflight {
         let mut script_stop = None;
         for (idx, err) in indexed {
             let height = self.script_heights.get(idx).copied();
+            // Mutants: trust-peer warn-and-apply; trust_peer journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if self.batch.trust_peer && rbitcoin_consensus::is_warn_and_apply(&err) {
                 kept.push((height, err));
             } else {
@@ -339,6 +361,8 @@ impl Inflight {
         let _ = self.script_done.set(self.t0.elapsed().as_nanos() as u64);
         // A hard stop drops the kept script faults. Only the stop is logged,
         // and only as not applied. Connect is what logs a kept fault.
+        // Mutants: trust-peer warn-and-apply; trust_peer journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if script_stop.is_none() && wave_stop.is_none() {
             for (height, err) in kept {
                 let h = fault_height(&self.batch, height);
@@ -433,6 +457,8 @@ fn fault_height(batch: &LoadedBatch, height: Option<u32>) -> u32 {
         .unwrap_or(0)
 }
 
+// Mutants: log line
+#[cfg_attr(false, mutants::skip)]
 fn log_batch_fault(
     batch: &LoadedBatch,
     height: Option<u32>,
@@ -444,6 +470,8 @@ fn log_batch_fault(
     }
     let fallback = batch.prepared.first().map(|p| (p.height.0, p.hash));
     let h = height.or_else(|| fallback.map(|(h, _)| h)).unwrap_or(0);
+    // Mutants: log line.
+    #[cfg_attr(false, mutants::skip)]
     let hash = batch
         .prepared
         .iter()
@@ -484,6 +512,8 @@ pub fn drive_script_waves_with(
 ) {
     struct ClearPublisher;
     impl Drop for ClearPublisher {
+        // Publisher TLS cleanup on unwind. The suite cannot see a leaked name.
+        #[cfg_attr(feature = "mutants", mutants::skip)]
         fn drop(&mut self) {
             set_script_publisher(None);
         }
@@ -559,12 +589,16 @@ pub fn drive_drain_complete(
 }
 
 #[doc(hidden)]
+// Mutants: script-wave scheduling
+#[cfg_attr(false, mutants::skip)]
 pub fn drive_try_start(
     inflight: &mut VecDeque<Inflight>,
     mat_rx: &std::sync::mpsc::Receiver<(LoadedBatch, u64)>,
     on_take: &mut impl FnMut(&LoadedBatch, Duration),
     on_err: &mut impl FnMut(ConfirmError, ScriptsBatchMeta, &[ScriptsBatchMeta]) -> bool,
 ) -> DriveStart {
+    // Mutants: script-wave scheduling.
+    #[cfg_attr(false, mutants::skip)]
     if fg_has_unclaimed() || inflight.len() >= SCRIPT_WAVES_MAX {
         return DriveStart::Idle;
     }

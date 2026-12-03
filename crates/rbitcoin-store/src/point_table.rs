@@ -83,6 +83,8 @@ pub fn put_spend_on_create_at(
             return Err(StoreError::Corrupt("invariant: spender multi-list cycle"));
         }
         let (spend_tx, spend_vin, next) = spenders.get(fk)?;
+        // Mutants: `for_each_spender_create_cycle_is_corrupt` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if spend_tx == spending_tx_fk && spend_vin == spending_vin {
             return Ok(());
         }

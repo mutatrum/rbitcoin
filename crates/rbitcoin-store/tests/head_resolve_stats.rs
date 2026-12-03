@@ -12,6 +12,7 @@ fn sample_age_cdf_and_rank() {
     assert!((s.age_cdf(0) - 0.5).abs() < 1e-9);
     assert!((s.age_cdf(3) - 0.75).abs() < 1e-9);
     assert!((s.age_cdf(47) - 1.0).abs() < 1e-9);
+    assert!((s.age_cdf(100) - 1.0).abs() < 1e-9);
     assert_eq!(s.age_cdf_pct(3), 75);
     s.hit_rank_sum = 4;
     s.hit_rank_n = 2;
@@ -90,4 +91,15 @@ fn clear_leftover_miss_drops_the_miss_class() {
         take_leftover_miss().is_none(),
         "miss class is per resolve batch"
     );
+}
+
+/// Neighborhood of `miss_on_from_code` Body arm.
+#[test]
+fn leftover_miss_on_body_roundtrips() {
+    note_leftover_miss(LeftoverMissOn::Body, 7);
+    assert_eq!(take_leftover_miss(), Some((LeftoverMissOn::Body, 7)));
+    assert_eq!(miss_on_from_code(2), Some(LeftoverMissOn::Body));
+    assert_eq!(miss_on_from_code(1), Some(LeftoverMissOn::Head));
+    assert_eq!(miss_on_from_code(4), Some(LeftoverMissOn::Fence));
+    assert_eq!(miss_on_from_code(3), None);
 }

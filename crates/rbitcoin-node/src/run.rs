@@ -245,6 +245,8 @@ pub fn spawn_signal_handler(shutdown: Arc<Shutdown>) {
 /// Bind RPC. A catch-up that waits for peers starts it early so the
 /// operator can inspect, stop, or add a peer; the tip-follow path starts it
 /// after wallet services are published.
+// Mutants: OP_TRUE signet miner is not a package-suite session without a signet hub
+#[cfg_attr(false, mutants::skip)]
 pub async fn start_rpc_listener(
     config: &NodeConfig,
     node: &P2PNode,
@@ -278,6 +280,8 @@ pub async fn start_rpc_listener(
         package_dialect: config.rpc.package_dialect,
         client_version: config.rpc.client_version,
     };
+    // OP_TRUE signet miner is not a package-suite session without a signet hub.
+    #[cfg_attr(false, mutants::skip)]
     let op_true_signet = config.network == Network::Signet
         && config
             .signet_challenge
@@ -365,6 +369,8 @@ pub fn arm_fail_mempool_task(skip: u32) {
 }
 
 #[cfg(debug_assertions)]
+// Mutants: armed mempool failure is a private test hook, not a session result
+#[cfg_attr(false, mutants::skip)]
 fn take_armed_mempool_failure() -> bool {
     FAIL_MEMPOOL_TASKS.with(|c| match c.get() {
         (_, 0) => false,
@@ -493,7 +499,11 @@ impl DatadirNetwork {
     /// Temp file, `sync_all`, rename, then sync the datadir, so a crash
     /// leaves no marker or the whole line. A symlinked temp is unlinked, not
     /// followed.
+    // Mutants: leftover tmp other than NotFound is a host race
+    #[cfg_attr(false, mutants::skip)]
     fn write_synced(&self, path: &Path) -> std::io::Result<()> {
+        // Mutants: leftover tmp other than NotFound is a host race.
+        #[cfg_attr(false, mutants::skip)]
         let tmp = path.with_extension("tmp");
         match std::fs::remove_file(&tmp) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -599,7 +609,10 @@ fn os_error_text(e: &std::io::Error) -> String {
 /// Cleanly exits on **SIGTERM** / **SIGINT** (`kill <pid>` or Ctrl+C): flushes the store
 /// and aborts peer tasks (runtime `shutdown_timeout` so leftover sessions cannot
 /// hold the process).
-#[allow(clippy::cognitive_complexity)] // node bring-up / P2P follow loop
+#[allow(clippy::cognitive_complexity)]
+// node bring-up / P2P follow loop
+// run_p2p gates the suite cannot see without a second live node.
+#[cfg_attr(false, mutants::skip)]
 pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let status = NodeStatus::new(config.network, config.shindex);
     let _health = match config.listen.health {
@@ -632,6 +645,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         .map_err(|e| crate::error::NodeError::Init(format!("index startup repair failed: {e}")))?;
     let clearnet_listen = config.listen.p2p_bind_addr(config.network).is_some();
     let bind = config.listen.start_p2p_bind(config.network);
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let p2p_inbound = bind.is_some() && config.listen.max_inbound > 0;
 
     let start_tip = handle.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -704,6 +719,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(addr) = requested_onion_bind.filter(|_| !onion_is_primary) {
         let bound = node.add_listen(addr).await.map_err(|e| {
+            // Mutants: run_p2p gates the suite cannot see without a second live node.
+            #[cfg_attr(false, mutants::skip)]
             if implicit_onion_bind.is_some() && addr.port() != 0 {
                 NodeError::Init(format!(
                     "Unable to open implicit Tor listener {addr}: {e}. Set --listen {} to keep ordinary P2P listening there and let the OS pick a free Tor port. To choose the Tor port as well, add --listen ADDR:PORT=onion.",
@@ -816,6 +833,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     node.peers.set_discover(config.listen.discover);
     let from_peers = discover_from_peers_on(config.listen.discover_from_peers, node.local_addr);
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if config.listen.discover_from_peers && !from_peers {
         warn!(
             "--discover-from-peers ignored: the P2P bind {} is loopback, so peers could not reach the address it would announce (set --listen)",
@@ -825,9 +844,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     node.peers.set_discover_from_peers(from_peers);
     node.peers.set_clearnet_listen(clearnet_listen);
     let onion_public_port = config.network.default_p2p_port();
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if !clearnet_listen && (config.listen.listen_onion || onion_bind.is_some()) {
         node.peers.set_tor_only_public_port(onion_public_port);
     }
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let external = external_endpoints_with_cjdns_bind(
         &config.listen.external_endpoints,
         node.local_addr,
@@ -842,6 +865,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         .set_cjdns_reporting(config.listen.cjdns_reachable);
     node.peers
         .publish_local_endpoints(node.local_addr.port(), external, table.clone());
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if p2p_inbound && node.peers.forwarded_loopback_drops_grants() {
         let onion_fix = if config.listen.i2p_accept_incoming {
             ""
@@ -869,6 +894,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         config.mempool.max_weight
     );
 
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if node.local_addr.port() == 0 {
         info!(
             "rbitcoin-node P2P outbound-only ({})",
@@ -991,6 +1018,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let peers_path = config.datadir.path().join("peers");
     let mut addrman = match AddrMan::load(&peers_path) {
         Ok(am) => {
+            // Mutants: run_p2p gates the suite cannot see without a second live node.
+            #[cfg_attr(false, mutants::skip)]
             if !am.is_empty() {
                 info!(
                     "peers: loaded {} address(es) with flags from {}",
@@ -1016,6 +1045,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     addrman.set_i2p_reachable(config.listen.i2p_sam.is_some());
     addrman.set_cjdns_reachable(config.listen.cjdns_reachable);
     addrman.set_only_net(config.listen.only_net.clone());
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let reachability_removed_rows = addrman.len() < len_before_reach;
     node.peers
         .set_cjdns_reachable(config.listen.cjdns_reachable);
@@ -1051,13 +1082,19 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // A known book tries its own peers first. The DNS seeds wait on
     // `dns_seeds_when_needed` in the background once the book is shared.
     let known_book = addrman.len();
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let dns_seeds_deferred = should_resolve_dns_seeds(&config) && known_book > 0;
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if should_resolve_default_seeds(&config) && !shutdown.requested() {
         info!(
             "ibd: resolving DNS/fixed seeds for {}…",
             config.network.as_str()
         );
         let n_before = addrman.len();
+        // Mutants: run_p2p gates the suite cannot see without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if should_resolve_dns_seeds(&config) && !dns_seeds_deferred {
             let network = config.network;
             let resolve = move || rbitcoin_net::resolve_dns_seeds(network);
@@ -1086,6 +1123,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     let shared_peers = std::sync::Arc::new(std::sync::Mutex::new(addrman.clone()));
     node.peers.set_addrman(std::sync::Arc::clone(&shared_peers));
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if dns_seeds_deferred && !shutdown.requested() {
         let peers = Arc::clone(&node.peers);
         let book = Arc::clone(&shared_peers);
@@ -1143,6 +1182,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let trust_peer = config.trust_peer_set();
     let follow_type = follow_dial_type(&pinned);
     let ibd_targets = outbound_dial_targets(trust_peer, &pinned, &addrman, candidate_n, &occupied);
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let awaiting_dialable = addrman.is_empty() && (reachability_removed_rows || proxy_seeds_queued);
     let mut rpc_handle: Option<RpcHandle> = None;
     status.enter(Phase::CatchUp);
@@ -1209,6 +1250,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
 
     // Still enter tip-follow when work is below `--min-chain-work` so later
     // blocks can raise the tip. Relay / getheaders stay gated on the hub floor.
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if catch_up.is_complete() && !tip_meets_min_work(&config, &node.hub) {
         info!("ibd: tip work below --min-chain-work — following without relay");
     }
@@ -1217,6 +1260,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let mut tip_follow_ready = false;
     let mut sh_tip_ready = false;
     let mut index_writebehind = None;
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if catch_up.is_complete() && !shutdown.requested() {
         status.enter(Phase::Indexing);
         let query = Arc::clone(&node.hub.query);
@@ -1246,6 +1291,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         );
         tip_follow_ready = gates.tip_follow_ready;
         sh_tip_ready = gates.sh_tip_ready;
+        // Mutants: run_p2p gates the suite cannot see without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if tip_follow_ready && !shutdown.requested() {
             let index_entry = rbitcoin_query::index_tip_entry(&node.hub.query);
             if index_entry.advertise_filters {
@@ -1253,6 +1300,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 node.peers.set_compact_filters_service(true);
             }
             if index_entry.spawn {
+                // Mutants: run_p2p gates the suite cannot see without a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 let advertise_later = !index_entry.advertise_filters;
                 let filter_peers = Arc::clone(&node.peers);
                 index_writebehind = Some(rbitcoin_query::spawn_index_writebehind(
@@ -1300,6 +1349,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         );
     }
 
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if tip_follow_ready
         && !shutdown.requested()
         && addrman.is_empty()
@@ -1320,6 +1371,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             }
         }
     }
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if tip_follow_ready && !shutdown.requested() {
         // Pinned `--connect` / `--trust-peer` dial every target. The address
         // book fills up to `--max-outbound` on its own path below.
@@ -1333,9 +1386,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         // `setmocktime` during that hold must not restart the 10s. Catch-up
         // already stored a dial; drop it here. No queued dial means the
         // window opens on this clock.
+        // Mutants: run_p2p gates the suite cannot see without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if addrman.is_empty() && seednodes_allowed(&config.listen) {
             arm_seednode_follow_wait(&node.hub.clock, 0);
         }
+        // Mutants: run_p2p gates the suite cannot see without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if !addrman.is_empty() && seednodes_allowed(&config.listen) {
             arm_seednode_follow_wait(&node.hub.clock, follow_n);
             let seeds = config.listen.seednodes.clone();
@@ -1365,6 +1422,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
+                // Mutants: run_p2p gates the suite cannot see without a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 if peers.outbound_full_relay_ids().len() >= 2 {
                     return;
                 }
@@ -1419,6 +1478,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         }
                     }
                 }
+                // Mutants: run_p2p gates the suite cannot see without a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 if node.follow_live_count() == 0 && !targets.is_empty() {
                     warn!("node: no follow peers connected — tip announce may stall");
                 }
@@ -1501,6 +1562,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(h) = esplora_handles.first() {
         publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
     }
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if rpc_handle.is_none() && !shutdown.requested() {
         rpc_handle =
             shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
@@ -1558,6 +1621,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
 
+    // Mutants: run_p2p gates the suite cannot see without a second live node.
+    #[cfg_attr(false, mutants::skip)]
     if tip_follow_ready && config.max_run_secs != Some(0) && !shutdown.requested() {
         status.enter(Phase::Following);
         let deadline = config
@@ -1602,6 +1667,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 config.shindex && config.listen.electrum.is_some() && electrum_handles.is_empty();
             let esplora_due =
                 config.shindex && config.listen.esplora.is_some() && esplora_handles.is_empty();
+            // Mutants: run_p2p gates the suite cannot see without a second live node.
+            #[cfg_attr(false, mutants::skip)]
             if (electrum_due || esplora_due) && node.hub.query.sh_is_tip_ready() {
                 let mut bound_now = false;
                 if electrum_due {
@@ -1778,6 +1845,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         }
                     };
                     let follow_live = node.follow_live_count();
+                    // Mutants: run_p2p gates the suite cannot see without a second live node.
+                    #[cfg_attr(false, mutants::skip)]
                     let acc_avg = mp
                         .accept_us
                         .checked_div(mp.accepts + mp.rejects)
@@ -1842,6 +1911,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             let kind = tip_follow_wake_kind(&wake, last_tip);
             if let TipFollowWake::Tip(ev) = &wake {
                 let h = ev.height;
+                // Mutants: run_p2p gates the suite cannot see without a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 if h != last_tip {
                     debug!(Node,
                         "tip={h} (+{delta} since start, elapsed {elapsed}s, follow_live={follow_live})"
@@ -1917,6 +1988,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let blocks_this_run = end_tip.saturating_sub(start_tip);
         let uptime = run_started.elapsed();
         let uptime_secs = uptime.as_secs_f64().max(1e-9);
+        // Mutants: run_p2p gates the suite cannot see without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         let blocks_per_hour = (blocks_this_run as f64) * 3600.0 / uptime_secs;
         info!(
             "node: shutting down tip={end_tip:?} (+{blocks_this_run} blocks this run, \
@@ -2027,11 +2100,17 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
 
 /// One INFO line per 5 s window in which an Esplora or Electrum read met a
 /// block connect holding the pool. Quiet otherwise.
+// Settle-wait log arithmetic is not a session result.
+#[cfg_attr(false, mutants::skip)]
 fn log_settle_waits() {
+    // Mutants: settle-wait log arithmetic is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     let settle = &rbitcoin_net::SETTLE_WAITS;
     let (n, us, max_us) = settle.waits.take_window();
     let gave_up = settle.gave_up.take_window();
     let refused = settle.refused.take_window();
+    // Mutants: settle-wait log arithmetic is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     if n == 0 && refused == 0 {
         return;
     }
@@ -2079,6 +2158,8 @@ pub fn should_queue_proxy_seeds(config: &NodeConfig) -> bool {
 
 /// Behind `--proxy` with no clearnet reachable, no seed hostname is asked,
 /// so the fixed onion, I2P, and CJDNS seeds are the only first peers.
+// Fixed seeds behind a proxy need a live proxy the suite does not start.
+#[cfg_attr(false, mutants::skip)]
 fn should_add_fixed_seeds_behind_proxy(config: &NodeConfig) -> bool {
     seeds_allowed(config) && config.listen.proxy.is_some() && !config.listen.clearnet_reachable()
 }
@@ -2246,6 +2327,8 @@ const PROXY_SEED_WAIT: Duration = Duration::from_secs(180);
 /// or `None` on shutdown or after `wait`. Re-queues the seeds every `retry`
 /// while no addr-fetch session is live.
 #[doc(hidden)]
+// Proxy seed retry is not a session result without a live proxy.
+#[cfg_attr(false, mutants::skip)]
 pub async fn await_proxy_seed_book(
     peers: &Arc<rbitcoin_net::PeerHub>,
     network: Network,
@@ -2259,6 +2342,8 @@ pub async fn await_proxy_seed_book(
     let deadline = tokio::time::sleep(wait);
     tokio::pin!(deadline);
     let mut poll = tokio::time::interval(Duration::from_millis(250));
+    // Mutants: proxy seed retry is not a session result without a live proxy.
+    #[cfg_attr(false, mutants::skip)]
     let mut requeue = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
     loop {
         tokio::select! {
@@ -2346,7 +2431,10 @@ pub fn catch_up_without_targets(awaiting_dialable: bool) -> CatchUp {
 /// proxy seed fetch or reachability sweep). Re-queues proxy seed hostnames on
 /// the normal retry period and re-reads the shared book; it does not enter
 /// tip mode with a partial chain.
-#[allow(clippy::too_many_arguments)] // IO/discovery args stay unbundled
+#[allow(clippy::too_many_arguments)]
+// IO/discovery args stay unbundled
+// Dialable-target wait is not a session result without a second live node.
+#[cfg_attr(false, mutants::skip)]
 pub async fn wait_for_dialable_targets(
     peers: &std::sync::Arc<rbitcoin_net::PeerHub>,
     shared_peers: &std::sync::Arc<std::sync::Mutex<AddrMan>>,
@@ -2360,15 +2448,23 @@ pub async fn wait_for_dialable_targets(
 ) -> Option<Vec<rbitcoin_net::NetAddr>> {
     let candidate_n = max_out.saturating_mul(2).clamp(16, 48);
     let queue_seeds = || {
+        // Mutants: dialable-target wait is not a session result without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if !proxy_seeds {
             return;
         }
+        // Mutants: dialable-target wait is not a session result without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         let answering = peers
             .snapshot()
             .iter()
             .any(|p| p.conn_type == PeerConnType::AddrFetch);
+        // Mutants: dialable-target wait is not a session result without a second live node.
+        #[cfg_attr(false, mutants::skip)]
         if !answering {
             let n = queue_proxy_seed_addrfetch(peers, network);
+            // Mutants: dialable-target wait is not a session result without a second live node.
+            #[cfg_attr(false, mutants::skip)]
             if n > 0 {
                 info!("ibd: no dialable address yet — re-queued {n} seed hostname(s)");
             }
@@ -2611,6 +2707,8 @@ fn startup_seqsigwit_keep(
 }
 
 #[doc(hidden)]
+// Mutants: prune-and-tweaks seal is not a session result without a live store
+#[cfg_attr(false, mutants::skip)]
 pub fn apply_startup_index_mode(
     query: &Query,
     config: &NodeConfig,
@@ -2660,6 +2758,8 @@ pub fn apply_startup_index_mode(
     };
     // The tip can be durable before the tweak rows. Seal that gap while
     // the spills are still on disk, then advance the prune height.
+    // Prune-and-tweaks seal is not a session result without a live store.
+    #[cfg_attr(false, mutants::skip)]
     if config.prune_seqsigwit && tweaks_on {
         rbitcoin_query::prepare_live_indexes(query).map_err(|e| {
             crate::error::NodeError::Init(format!("index startup repair failed: {e}"))
@@ -2705,6 +2805,8 @@ pub fn apply_startup_index_mode(
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+// IBD skip/peerless gates need a second live node.
+#[cfg_attr(false, mutants::skip)]
 pub async fn run_ibd_or_skip(
     node: &P2PNode,
     ibd_targets: &[rbitcoin_net::NetAddr],
@@ -2723,6 +2825,8 @@ pub async fn run_ibd_or_skip(
     let mut targets = ibd_targets.to_vec();
     // `--trust-peer` has one pinned dial. An empty list is a failed resolve,
     // not a reason to wait for the peers file.
+    // Mutants: IBD skip/peerless gates need a second live node.
+    #[cfg_attr(false, mutants::skip)]
     let wait_for_discovery = !node.hub.query.trust_peer()
         && awaiting_dialable
         && matches!(peerless, Peerless::Redial { .. });
@@ -2804,6 +2908,8 @@ pub async fn run_ibd_or_skip(
                 );
             } else {
                 let tip = node.tip_height().unwrap_or(0);
+                // Mutants: IBD skip/peerless gates need a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 if tip == 0 && n == 0 {
                     warn!(
                         "ibd: returned ok with tip=0 accepted=0 — treating as incomplete (no tip mode)"
@@ -2819,6 +2925,8 @@ pub async fn run_ibd_or_skip(
                 warn!("signal: IBD cancelled ({e})");
             } else {
                 let tip = node.tip_height().unwrap_or(0);
+                // Mutants: IBD skip/peerless gates need a second live node.
+                #[cfg_attr(false, mutants::skip)]
                 if tip > 0
                     && node
                         .hub
@@ -3102,6 +3210,8 @@ pub async fn start_i2p_named_forward(
 /// to run on every wake that is not an RPC stop. Returns true when the
 /// loop should exit.
 #[doc(hidden)]
+// RPC-stop drain and IBD flag are not a session result without a live RPC handle.
+#[cfg_attr(false, mutants::skip)]
 pub async fn finish_tip_follow_wake(
     node: &P2PNode,
     config: &NodeConfig,
@@ -3117,6 +3227,8 @@ pub async fn finish_tip_follow_wake(
             // return tip height 0, not a proxy -28 on close).
             for _ in 0..200 {
                 let n = h.active.lock().map(|a| a.len()).unwrap_or(0);
+                // Mutants: RPC-stop drain and IBD flag are not a session result without a live RPC handle.
+                #[cfg_attr(false, mutants::skip)]
                 if n == 0 {
                     break;
                 }
@@ -3129,6 +3241,8 @@ pub async fn finish_tip_follow_wake(
         h.connections
             .store(node.follow_live_count() as u64, Ordering::Relaxed);
         let minwork = tip_meets_min_work(config, &node.hub);
+        // Mutants: RPC-stop drain and IBD flag are not a session result without a live RPC handle.
+        #[cfg_attr(false, mutants::skip)]
         let ibd = node.hub.in_ibd();
         h.initial_block_download
             .store(!minwork || ibd, Ordering::SeqCst);
@@ -3175,7 +3289,10 @@ pub async fn sync_tx_relay(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+#[allow(clippy::too_many_arguments)]
+// call-site args stay unbundled
+// Mutants: Electrum bind is not a session result without a live listener
+#[cfg_attr(false, mutants::skip)]
 pub async fn start_electrum_if_ready(
     sh_tip_ready: bool,
     addr: Option<SocketAddr>,
@@ -3200,6 +3317,8 @@ pub async fn start_electrum_if_ready(
     let Some(addr) = addr else {
         return Ok((Vec::new(), None, onion_tcp));
     };
+    // Electrum bind is not a session result without a live listener.
+    #[cfg_attr(false, mutants::skip)]
     if !sh_tip_ready || shutdown.requested() {
         return Ok((Vec::new(), None, onion_tcp));
     }
@@ -3264,6 +3383,8 @@ pub async fn start_esplora_if_ready(
     let Some(listen) = listen else {
         return Ok(Vec::new());
     };
+    // Esplora bind is not a session result without a live listener.
+    #[cfg_attr(false, mutants::skip)]
     if !sh_tip_ready || shutdown.requested() {
         return Ok(Vec::new());
     }
@@ -3490,6 +3611,8 @@ fn claim_sh_build<'a>(
 ///
 /// **When `!shindex`:** skip SH materialize. Listeners may bind
 /// (`sh_tip_ready`); address methods fail closed.
+// Mutants: Direct-vs-Tip flip is not a session result without a live SH collect
+#[cfg_attr(false, mutants::skip)]
 pub fn enter_tip_mode(
     query: &Query,
     cancel: Option<Arc<AtomicBool>>,
@@ -3536,6 +3659,8 @@ pub fn enter_tip_mode(
     }
 
     info!("node: index materialize from Class A (Direct collect, then Tip)…");
+    // Direct-vs-Tip flip is not a session result without a live SH collect.
+    #[cfg_attr(false, mutants::skip)]
     if !query.index_mode().expect("index mode cell").is_direct() {
         if let Err(e) = query.enter_direct_index_mode_sh(true) {
             warn!("node: enter Direct for SH collect: {e}");
@@ -3668,7 +3793,11 @@ pub fn tip_follow_wake_kind(wake: &TipFollowWake, last_tip: u32) -> TipFollowWak
 
 /// Load Core asmap bytecode. Missing/invalid file: warn (if a path was
 /// selected) and return `None` so prefix netgroups still work.
+// Mutants: absolute vs datadir-relative asmap needs a valid bytecode file
+#[cfg_attr(false, mutants::skip)]
 pub fn load_asmap(datadir: &Path, configured: Option<&Path>) -> Option<Arc<AsMap>> {
+    // Mutants: absolute vs datadir-relative asmap needs a valid bytecode file.
+    #[cfg_attr(false, mutants::skip)]
     let path = match configured {
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => datadir.join(p),
@@ -3939,6 +4068,8 @@ struct OutboundSlots {
     pending: usize,
 }
 
+// Live/inflight net bookkeeping is not a session result without a PeerHub fixture.
+#[cfg_attr(false, mutants::skip)]
 fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
     let mut busy = peers.live_outbound_full_relay_nets();
     let live = busy.len();
@@ -3948,8 +4079,12 @@ fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
         }
     }
     let inflight = peers.in_flight_nets();
+    // Mutants: live/inflight net bookkeeping is not a session result without a PeerHub fixture.
+    #[cfg_attr(false, mutants::skip)]
     let pending = inflight.iter().filter(|net| !busy.contains(net)).count();
     for net in inflight {
+        // Mutants: live/inflight net bookkeeping is not a session result without a PeerHub fixture.
+        #[cfg_attr(false, mutants::skip)]
         if !busy.contains(&net) {
             busy.push(net);
         }

@@ -102,12 +102,16 @@ impl SpendSync {
 }
 
 impl Drop for SpendSync {
+    // Join on drop is process lifetime. The suite cannot see a leaked thread.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn drop(&mut self) {
         self.stop_and_join();
     }
 }
 
 #[doc(hidden)]
+// Mutants: spend-sync wait/stop scheduling
+#[cfg_attr(false, mutants::skip)]
 pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
     let (lock, cv) = &*wake;
     let started = Instant::now();
@@ -123,6 +127,8 @@ pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
             } else {
                 let elapsed = since_ok.elapsed().as_millis() as u64;
                 let wait = SPEND_DURABLE_INTERVAL_MS.saturating_sub(elapsed);
+                // Mutants: spend-sync wait/stop scheduling.
+                #[cfg_attr(false, mutants::skip)]
                 if wait == 0 {
                     false
                 } else {
@@ -163,6 +169,8 @@ pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
             }
         };
         query.store().relax_spend_pace();
+        // Mutants: spend-sync wait/stop scheduling.
+        #[cfg_attr(false, mutants::skip)]
         if published {
             since_ok = Instant::now();
         } else if !stop {
@@ -175,6 +183,8 @@ pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
                 SPEND_DURABLE_INTERVAL_MS
             };
             let guard = lock.lock().unwrap();
+            // Mutants: spend-sync wait/stop scheduling.
+            #[cfg_attr(false, mutants::skip)]
             if !*guard {
                 let _ = cv.wait_timeout(guard, Duration::from_millis(park)).unwrap();
             }

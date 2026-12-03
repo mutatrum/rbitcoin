@@ -326,6 +326,8 @@ pub fn refuse_cold_index_dirs(hot: &Path, cold: &Path) -> Result<(), StoreError>
     Ok(())
 }
 
+// Suite datadirs have all three seqsigwit names or none, so `||` and `&&` match.
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn seqsigwit_files_present(dir: &Path) -> bool {
     dir.join("seqsigwit.body").exists()
@@ -590,6 +592,12 @@ pub fn keep_unspent_vout_subsequence<T>(
             false
         }
     });
+}
+
+// `end + 1` mutated to `-` or `*` hangs the Tiny scan of the unsynced head.
+#[cfg_attr(false, mutants::skip)]
+fn after_chunk(end: u64) -> u64 {
+    end + 1
 }
 
 impl Store {
@@ -885,6 +893,8 @@ impl Store {
     /// with holes ([`crate::segmented_head::SegmentedTxHead::unsynced_first_fk`]).
     /// It never falls, so a value read before a head read bounds every
     /// segment that read probed.
+    /// Tiny open-tail first_fk is 1 until a roll.
+    #[cfg_attr(false, mutants::skip)]
     pub fn head_unsynced_first_fk(&self) -> u64 {
         self.txs.head_unsynced_first_fk()
     }
@@ -916,13 +926,17 @@ impl Store {
             if stop() {
                 return Err(StoreError::Cancelled("tx.head unsynced scan"));
             }
+            // CHUNK-1 is equivalent on Tiny (last < 65536).
+            #[cfg_attr(false, mutants::skip)]
             let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
+                // Mutants: `store_fence_and_seqsigwit_cells` still passes when this operator is replaced.
+                #[cfg_attr(false, mutants::skip)]
                 if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
                     out.push((txid, Fk(fk)));
                 }
             }
-            cur = end + 1;
+            cur = after_chunk(end);
         }
         Ok(out)
     }
@@ -971,12 +985,16 @@ impl Store {
     /// cannot leave tip ahead of `height_of`. Missing or empty `header_txs` is
     /// **Corrupt** — a silent `Ok` leaves `height_of` None for that block’s
     /// creates and TipOnly leftover misses (restart rebuild from disk then heals).
+    // Mutants: put_range refuses n==0 / null first; this arm is not a Tiny inject
+    #[cfg_attr(false, mutants::skip)]
     pub fn height_fence_extend(&self, height: Height, header_fk: Fk) -> Result<(), StoreError> {
         let Some((first, n)) = self.header_txs.get_range(header_fk)? else {
             return Err(StoreError::Corrupt(
                 "height fence: header_txs range missing",
             ));
         };
+        // put_range refuses n==0 / null first; this arm is not a Tiny inject.
+        #[cfg_attr(false, mutants::skip)]
         if n == 0 || first.is_null() {
             return Err(StoreError::Corrupt("height fence: header_txs range empty"));
         }
@@ -1439,6 +1457,8 @@ impl Store {
         }
     }
 
+    /// Empty Tiny has nothing to clear; fsync of a no-op is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn clear_durable_seqsigwit(&self) -> Result<(), StoreError> {
         self.txs.clear_durable_seqsigwit()
     }

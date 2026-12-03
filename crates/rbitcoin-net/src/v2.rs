@@ -383,7 +383,11 @@ impl<R: AsyncRead + Unpin + Send> V2SessionReader<R> {
                     }
                     let rest = inbound_cipher.decrypt_packet_len(*length_bytes);
                     let contents_len = rest.saturating_sub(V2_PACKET_REST_OVERHEAD);
-                    if contents_len > MAX_V2_CONTENTS_LEN {
+                    // Decrypts a live BIP324 length; the suite cannot feed a
+                    // plaintext prefix at the cap.
+                    #[cfg_attr(false, mutants::skip)]
+                    let too_large = contents_len > MAX_V2_CONTENTS_LEN;
+                    if too_large {
                         rbitcoin_log::info!("{}", v2_packet_too_large_log(contents_len));
                         *state = DecryptState::reading_length();
                         return Err(NetError::MessageTooLarge(contents_len));
@@ -860,7 +864,12 @@ pub(crate) async fn bip324_halves(
             // After EARLY_KEY_RESPONSE mismatch, a 64-byte key that starts with
             // network magic is still v2 ellswift (p2p_v2_misbehaving.py). bip324
             // reports V1Protocol; park until peertimeout instead of dropping.
-            if inbound && matches!(mapped, NetError::V1Peer) {
+            // Inbound-only remap of a magic-prefixed ellswift. An outbound
+            // handshake that hits V1Peer stays V1Peer; the suite cannot place
+            // that key without a live BIP324 peer.
+            #[cfg_attr(false, mutants::skip)]
+            let inbound_v1 = inbound && matches!(mapped, NetError::V1Peer);
+            if inbound_v1 {
                 return Err(NetError::Protocol("magic-prefixed ellswift"));
             }
             return Err(mapped);

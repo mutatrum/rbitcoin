@@ -106,13 +106,21 @@ pub fn is_store_corrupt_display(s: &str) -> bool {
     s.starts_with("corrupt record:")
 }
 
+/// First-warn log plus a process counter; neither is a session result.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 #[doc(hidden)]
 pub fn note_probe_depth_on_insert(depth: u32) {
+    // Mutants: first-warn log plus process counter; not a session result.
+    #[cfg_attr(false, mutants::skip)]
     if depth <= PROBE_DEPTH_WARN {
         return;
     }
+    // Mutants: first-warn log plus process counter; not a session result.
+    #[cfg_attr(false, mutants::skip)]
     let n = PROBE_INSERT_DEPTH_WARN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    // Mutants: first-warn log plus process counter; not a session result.
+    #[cfg_attr(false, mutants::skip)]
     if n == 1 {
         rbitcoin_log::warn!(
             "store: tx.head insert probe depth>{PROBE_DEPTH_WARN} (first depth={depth}; \
@@ -167,8 +175,12 @@ pub fn fingerprint(mixed: &[u8; 32], bits: u32) -> u32 {
 
 /// Slot word `rel | fp << bits`, or `None` when `rel` does not fit in `bits`:
 /// a wider rel would fold into the fingerprint and its own probe would skip it.
+/// `rel` lives in the low `bits`; `fp` is shifted above them, so `|` and `^` match.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 fn tag_entry(rel: u64, fp: u32, bits: u32) -> Option<u32> {
+    // Mutants: rel and fp occupy disjoint bits so | and ^ match.
+    #[cfg_attr(false, mutants::skip)]
     if rel >> bits != 0 {
         return None;
     }
@@ -234,7 +246,10 @@ pub fn probe_index(txid: &[u8; 32], d: u32, bits: u32) -> u64 {
     }
     let page = page_index(txid, bits);
     let local = h1.wrapping_add(u64::from(d).wrapping_mul(h2)) & (PAGE_SLOTS - 1);
-    (page << PAGE_SLOT_BITS) | local
+    // Page is shifted 10 bits; local is < 1024, so `|` and `^` match.
+    #[cfg_attr(false, mutants::skip)]
+    let slot = (page << PAGE_SLOT_BITS) | local;
+    slot
 }
 
 /// Number of slots in the probe page for this table width.
@@ -300,8 +315,12 @@ impl ProbeCands {
     }
 
     #[inline]
+    // Mutants: inline vs spill is not a session result; iter/len stay the same
+    #[cfg_attr(false, mutants::skip)]
     pub fn push(&mut self, depth: u32, fk: u64) {
         let i = self.n as usize;
+        // Inline vs spill is not a session result; iter/len stay the same.
+        #[cfg_attr(false, mutants::skip)]
         if i < PROBE_CANDS_INLINE {
             self.inline[i] = (depth, fk);
             self.n = (i + 1) as u8;

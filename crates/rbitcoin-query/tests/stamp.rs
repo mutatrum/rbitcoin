@@ -336,3 +336,39 @@ fn skeleton_miss_binds_only_what_tx_head_holds() {
     assert!(msg.contains("parent create_fk unresolved"), "got: {msg}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Loc fill runs when any range is missing. `&&` would skip a body-only hole.
+#[test]
+fn fill_missing_parent_ranges_fills_a_body_hole() {
+    let (dir, q) = tmp_store();
+    let p = pin(1);
+    let txid = p.tx().txid;
+    let fks = q
+        .store
+        .txs
+        .put_full_batch_indexed(
+            &[(
+                p.tx().clone(),
+                vec![rbitcoin_store::InputRecord::coinbase(
+                    u32::MAX,
+                    vec![0x01],
+                    vec![],
+                )],
+                (0..p.n_out() as u32)
+                    .filter_map(|v| p.out_record(v))
+                    .collect(),
+            )],
+            true,
+        )
+        .unwrap();
+    let id = fks[0].get().unwrap();
+    let mut idents = U64Map::default();
+    let mut ident = rbitcoin_query::ParentIdent::new(txid);
+    ident.spent = q.store.txs.spent_range(Fk(id)).ok().map(|r| (r.0, r.1));
+    ident.n_out = Some(1);
+    idents.insert(id, ident);
+    fill_missing_parent_ranges(q.store(), &InFlight::new(), &mut idents).unwrap();
+    let got = idents.get(&id).expect("ident");
+    assert!(got.body.is_some(), "body hole must be filled from loc");
+    let _ = std::fs::remove_dir_all(&dir);
+}

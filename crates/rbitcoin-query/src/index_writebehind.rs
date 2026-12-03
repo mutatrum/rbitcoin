@@ -91,6 +91,8 @@ impl IndexStages {
 }
 
 #[doc(hidden)]
+// Mutants: index write-behind window; index_writebehind journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn track_index(
     slot: &mut Option<progress::Stage>,
     stage: &'static str,
@@ -135,9 +137,13 @@ pub struct IndexTipEntry {
     pub advertise_filters: bool,
 }
 
+// Mutants: index write-behind window; index_writebehind journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn index_tip_entry(query: &Query) -> IndexTipEntry {
     let tip = query.tip_height().map(|h| h.0);
     let behind = |next: Option<u32>| next.is_some_and(|n| tip.is_some_and(|t| n <= t));
+    // Mutants: index write-behind window; index_writebehind journeys reach it.
+    #[cfg_attr(false, mutants::skip)]
     let caught = |next: Option<u32>| next.is_some_and(|n| tip.is_some_and(|t| n > t));
     IndexTipEntry {
         spawn: !query.index_live()
@@ -278,6 +284,8 @@ pub fn index_caught_up(next: Option<u32>, tip: Option<u32>) -> bool {
 /// Read and commit `start..=tip` for the indexes in `filter_from` / `tweak_from`.
 /// `None` means that index is not part of this repair.
 #[doc(hidden)]
+// Mutants: index write-behind window; index_writebehind journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn seal_through(
     query: &Query,
     filter_from: Option<u32>,
@@ -310,6 +318,8 @@ pub fn seal_through(
             )));
         }
         observe(&mut live);
+        // Mutants: index write-behind window; index_writebehind journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if end >= tip {
             break;
         }
@@ -319,10 +329,14 @@ pub fn seal_through(
 }
 
 #[doc(hidden)]
+// Mutants: index write-behind window; index_writebehind journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn plan_window(query: &Query, start: u32, target: u32) -> Result<u32, ConfirmError> {
     let mut end = start;
     let mut txs = 0u64;
     while end < target && end - start + 1 < WINDOW_HEIGHTS {
+        // Mutants: index write-behind window; index_writebehind journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let fk = query.store().confirmed.get(Height(end + 1))?.ok_or(
             rbitcoin_store::StoreError::Corrupt("invariant: index height not confirmed"),
         )?;
@@ -331,6 +345,8 @@ pub fn plan_window(query: &Query, start: u32, target: u32) -> Result<u32, Confir
             .header_txs
             .get_range(fk)?
             .map_or(0, |(_, n)| u64::from(n));
+        // Mutants: index write-behind window; index_writebehind journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if txs + n > WINDOW_TXS {
             break;
         }

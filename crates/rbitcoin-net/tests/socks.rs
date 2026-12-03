@@ -1,5 +1,7 @@
+use rbitcoin_net::error::NetError;
 use rbitcoin_net::socks::{
-    dial_isolated, socks5_connect, socks5_connect_domain, Dialer, ProxyCreds,
+    dial_isolated, greet, read_connect_reply, socks5_connect, socks5_connect_domain, write_connect,
+    Dialer, ProxyCreds, SocksDest,
 };
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -626,4 +628,212 @@ async fn connect_isolated_net_never_dials_direct() {
             listener.local_addr()
         );
     }
+}
+
+async fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+    let (server, _) = listener.accept().await.unwrap();
+    (client.await.unwrap(), server)
+}
+
+fn protocol_err(e: NetError) -> bool {
+    matches!(e, NetError::Protocol(_))
+}
+
+/// Neighborhood of SOCKS greet / CONNECT / reply that the live proxy
+/// journeys already reach: one-sided version and method bytes, empty and
+/// 256-byte creds and domains, ATYP 3 and 4 bind addresses.
+#[tokio::test]
+async fn socks_greet_connect_reply_neighborhood() {
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        let mut buf = [0u8; 3];
+        server.read_exact(&mut buf).await.unwrap();
+        server.write_all(&[4, 0x00]).await.unwrap();
+    });
+    assert!(protocol_err(greet(&mut client, None).await.unwrap_err()));
+    serve.await.unwrap();
+
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        let mut buf = [0u8; 3];
+        server.read_exact(&mut buf).await.unwrap();
+        server.write_all(&[5, 0xff]).await.unwrap();
+    });
+    assert!(protocol_err(greet(&mut client, None).await.unwrap_err()));
+    serve.await.unwrap();
+
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: vec![],
+                password: b"x".to_vec(),
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: b"x".to_vec(),
+                password: vec![],
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: vec![b'a'; 256],
+                password: b"x".to_vec(),
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: b"x".to_vec(),
+                password: vec![b'a'; 256],
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+
+    let (mut client, mut server) = tcp_pair().await;
+    let creds = ProxyCreds {
+        username: vec![b'u'; 255],
+        password: vec![b'p'; 255],
+    };
+    let serve = tokio::spawn(async move {
+        let (user, pass) = serve_userpass_ipv4(&mut server, [203, 0, 113, 7], 8333).await;
+        assert_eq!(user.len(), 255);
+        assert_eq!(pass.len(), 255);
+    });
+    greet(&mut client, Some(&creds)).await.unwrap();
+    write_connect(
+        &mut client,
+        SocksDest::Socket(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 8333))),
+    )
+    .await
+    .unwrap();
+    serve.await.unwrap();
+
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        let mut buf = [0u8; 3];
+        server.read_exact(&mut buf).await.unwrap();
+        server.write_all(&[5, 0x00]).await.unwrap();
+    });
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: b"u".to_vec(),
+                password: b"p".to_vec(),
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+    serve.await.unwrap();
+
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        let mut buf = [0u8; 3];
+        server.read_exact(&mut buf).await.unwrap();
+        server.write_all(&[5, 0x02]).await.unwrap();
+        let mut skip = [0u8; 1 + 1 + 1 + 1 + 1];
+        server.read_exact(&mut skip).await.unwrap();
+        server.write_all(&[1, 1]).await.unwrap();
+    });
+    assert!(protocol_err(
+        greet(
+            &mut client,
+            Some(&ProxyCreds {
+                username: b"u".to_vec(),
+                password: b"p".to_vec(),
+            }),
+        )
+        .await
+        .unwrap_err()
+    ));
+    serve.await.unwrap();
+
+    let (mut client, _) = tcp_pair().await;
+    assert!(protocol_err(
+        write_connect(
+            &mut client,
+            SocksDest::Domain {
+                host: "",
+                port: 8333,
+            },
+        )
+        .await
+        .unwrap_err()
+    ));
+    assert!(protocol_err(
+        write_connect(
+            &mut client,
+            SocksDest::Domain {
+                host: &"a".repeat(256),
+                port: 8333,
+            },
+        )
+        .await
+        .unwrap_err()
+    ));
+
+    let (mut client, mut server) = tcp_pair().await;
+    let host = "a".repeat(255);
+    let serve = tokio::spawn(async move {
+        let mut hdr = [0u8; 4];
+        server.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[3], 3);
+        let mut n = [0u8; 1];
+        server.read_exact(&mut n).await.unwrap();
+        assert_eq!(n[0], 255);
+        let mut name = vec![0u8; 255];
+        server.read_exact(&mut name).await.unwrap();
+        let mut p = [0u8; 2];
+        server.read_exact(&mut p).await.unwrap();
+    });
+    write_connect(
+        &mut client,
+        SocksDest::Domain {
+            host: &host,
+            port: 8333,
+        },
+    )
+    .await
+    .unwrap();
+    serve.await.unwrap();
+
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        server.write_all(&[5, 0, 0, 4]).await.unwrap();
+        server.write_all(&[0u8; 16]).await.unwrap();
+        server.write_all(&[0, 0]).await.unwrap();
+    });
+    read_connect_reply(&mut client).await.unwrap();
+    serve.await.unwrap();
+
+    let (mut client, mut server) = tcp_pair().await;
+    let serve = tokio::spawn(async move {
+        server.write_all(&[5, 0, 0, 3, 4]).await.unwrap();
+        server.write_all(b"host").await.unwrap();
+        server.write_all(&[0, 0]).await.unwrap();
+    });
+    read_connect_reply(&mut client).await.unwrap();
+    serve.await.unwrap();
 }

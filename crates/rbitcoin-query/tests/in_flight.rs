@@ -94,6 +94,50 @@ fn creates_only_resolves_txid() {
     assert!(m.get_out(42).is_none(), "creates-only has no denserels pin");
 }
 
+/// Two fks for one txid count as an eviction. Consuming the last count
+/// forgets the row. `== 0` vs `!= 0` would leak it.
+#[test]
+fn create_fk_eviction_is_consumed_to_zero() {
+    let mut m = InFlight::new();
+    let tid = [0x77u8; 32];
+    m.note_create_fk(tid, Fk(1));
+    m.note_create_fk(tid, Fk(2));
+    m.note_create_fk(tid, Fk(3));
+    assert!(m.consume_eviction(&tid));
+    assert!(m.consume_eviction(&tid), "two overwrites are two evictions");
+    assert!(!m.consume_eviction(&tid), "evictions are spent to zero");
+    // The create row is still fk 3, so 4 and 5 are two more overwrites.
+    m.note_create_fk(tid, Fk(4));
+    m.note_create_fk(tid, Fk(5));
+    assert!(m.consume_eviction(&tid));
+    assert!(m.consume_eviction(&tid));
+    assert!(
+        !m.consume_eviction(&tid),
+        "the second pair is spent to zero"
+    );
+}
+
+/// `is_empty` needs both maps empty. An untagged pack still counts in
+/// `pack_count`.
+#[test]
+fn empty_and_pack_count_see_untagged_creates() {
+    let mut m = InFlight::new();
+    assert!(m.is_empty());
+    assert_eq!(m.pack_count(), 0);
+    let tid = [0x12u8; 32];
+    m.note_creates([(tid, Fk(7))], None);
+    assert!(!m.is_empty());
+    assert_eq!(m.pack_count(), 1, "untagged creates are one pack");
+    m.clear();
+    assert!(m.is_empty());
+    assert_eq!(m.pack_count(), 0);
+    let p = pin(3);
+    m.note_pins([(Fk(3), &p)], Some(1));
+    assert_eq!(m.pack_count(), 1);
+    m.note_creates([(tid, Fk(9))], None);
+    assert_eq!(m.pack_count(), 2, "tagged pin pack plus untagged creates");
+}
+
 #[test]
 fn size_snapshot_counts_packs_and_bytes() {
     let mut m = InFlight::new();

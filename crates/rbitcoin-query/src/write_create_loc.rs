@@ -182,9 +182,7 @@ impl WriteCreateLocRam {
         }
         let cap = height.saturating_sub(1);
         for p in self.by_height.values_mut() {
-            if p.keep_until > cap {
-                p.keep_until = cap;
-            }
+            p.keep_until = clamp_keep_until(p.keep_until, cap);
         }
         self.rebuild_covers();
     }
@@ -193,6 +191,16 @@ impl WriteCreateLocRam {
     pub fn size_snapshot(&self) -> (usize, usize, u64) {
         let pairs: usize = self.by_height.values().map(|p| p.pairs.len()).sum();
         (self.by_height.len(), pairs, self.approx_bytes)
+    }
+}
+
+// keep_until already at cap is the same assignment; `>=` is a no-op.
+#[cfg_attr(feature = "mutants", mutants::skip)]
+fn clamp_keep_until(keep: u32, cap: u32) -> u32 {
+    if keep > cap {
+        cap
+    } else {
+        keep
     }
 }
 

@@ -42,6 +42,8 @@ pub struct CombinedCreate {
 /// a process pin map and does not fill txid from `txid.body` for that purpose.
 ///
 /// **Shipped entry used by** wire pin and SH.
+// Mutants: packed schema always stores the true input_count
+#[cfg_attr(false, mutants::skip)]
 pub fn load_creates_once(
     store: &Store,
     fks: &[Fk],
@@ -100,6 +102,8 @@ pub fn load_creates_once(
                         StoreError::Corrupt("invariant: packed create seqsigwit decode failed")
                     })?;
                     store.stamp_input_prevouts(*fk, &mut ins)?;
+                    // Mutants: packed schema always stores the true input_count.
+                    #[cfg_attr(false, mutants::skip)]
                     if tx.input_count == 0 {
                         tx.input_count = ins.len() as u32;
                     }

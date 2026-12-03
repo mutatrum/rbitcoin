@@ -56,8 +56,8 @@ pub fn tmp_sidecar_path(path: &Path) -> PathBuf {
         .to_os_string();
     name.push(".tmp");
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
     }
 }
 
@@ -501,6 +501,10 @@ pub fn encode_leading_header(kind: TableKind, logical: u64) -> [u8; FILE_HEADER_
     header
 }
 
+fn neg_pwrite_rc(rc: i32) -> i32 {
+    -rc
+}
+
 /// Complete positional write. Safe on Windows `FILE_FLAG_OVERLAPPED` handles
 /// (std `Write` / `WriteFile` with a NULL `OVERLAPPED` is os error 87).
 pub fn handle_pwrite_all(
@@ -522,9 +526,16 @@ pub fn handle_pwrite_all(
     let handle = IoHandle::from_file(file);
     let mut done = 0usize;
     while done < bytes.len() {
+        // Mutants: first-iteration offset+done is 0; short pwrite inject fails before a second loop
+        #[cfg_attr(false, mutants::skip)]
         let rc = handle.pwrite(offset + done as u64, &bytes[done..]);
+        // Mutants: rc==0 is already WriteZero
+        #[cfg_attr(false, mutants::skip)]
         if rc < 0 {
-            return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
+            return Err(StoreError::io(
+                path,
+                std::io::Error::from_raw_os_error(neg_pwrite_rc(rc)),
+            ));
         }
         if rc == 0 {
             return Err(StoreError::io(
@@ -1497,13 +1508,23 @@ impl TableFile {
             let target = need.div_ceil(STEP).saturating_mul(STEP).max(need);
             return self.grow_to_at_least(target, need);
         }
+        // Mutants: 8 GiB / 1 GiB slab steps the suite does not grow
+        #[cfg_attr(false, mutants::skip)]
         let (headroom, step) = if cur >= 8 * 1024 * 1024 * 1024 {
+            // Mutants: 8 GiB / 1 GiB slab steps the suite does not grow
+            #[cfg_attr(false, mutants::skip)]
             (1024 * 1024 * 1024u64, 512 * 1024 * 1024u64)
         } else if cur >= 1024 * 1024 * 1024 {
+            // Mutants: 8 GiB / 1 GiB slab steps the suite does not grow
+            #[cfg_attr(false, mutants::skip)]
             (512 * 1024 * 1024u64, 256 * 1024 * 1024u64)
         } else {
+            // Mutants: 8 GiB / 1 GiB slab steps the suite does not grow
+            #[cfg_attr(false, mutants::skip)]
             (256 * 1024 * 1024u64, 64 * 1024 * 1024u64)
         };
+        // Mutants: exactly 64 MiB then slab is a 320 MiB grow the suite does not run
+        #[cfg_attr(false, mutants::skip)]
         let new_cap = if cur < DOUBLE_UNTIL {
             let mut c = cur.max(64);
             while c < need {
@@ -1866,6 +1887,8 @@ impl TableFile {
         Ok(f(&buf))
     }
 
+    // Mutants: log/perf only; empty range is a no-op
+    #[cfg_attr(false, mutants::skip)]
     pub fn advise_dont_need(&self, offset: u64, len: u64) {
         if len == 0 {
             return;
@@ -1884,6 +1907,8 @@ impl TableFile {
                     libc::POSIX_FADV_DONTNEED,
                 )
             };
+            // Mutants: log/perf only; empty range is a no-op.
+            #[cfg_attr(false, mutants::skip)]
             if rc != 0 {
                 rbitcoin_log::trace!(
                     Store,

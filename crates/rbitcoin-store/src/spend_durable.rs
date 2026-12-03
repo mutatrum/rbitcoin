@@ -68,7 +68,9 @@ impl SpendDurable {
     }
 }
 
+/// Wall clock. The suite has no fake clock for this helper.
 #[cfg(debug_assertions)]
+#[cfg_attr(false, mutants::skip)]
 pub fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

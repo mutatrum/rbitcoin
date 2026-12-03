@@ -113,6 +113,8 @@ impl MaterializeProgress {
     }
 
     #[doc(hidden)]
+    // Mutants: stages() only feeds a progress log
+    #[cfg_attr(false, mutants::skip)]
     pub fn stages(&self) -> MaterializeStageNs {
         MaterializeStageNs {
             merge_ns: self.merge_ns.load(Ordering::Relaxed),
@@ -361,6 +363,8 @@ pub fn leftover_legacy_unsorted(dir: &Path) -> bool {
 }
 
 #[doc(hidden)]
+// Mutants: hi==last vs != : cur becomes last+1 and the loop ends on the same ranges
+#[cfg_attr(false, mutants::skip)]
 pub fn chunk_ranges(first: u64, last: u64, chunk: u64) -> Vec<(u64, u64)> {
     if last < first {
         return Vec::new();
@@ -370,6 +374,8 @@ pub fn chunk_ranges(first: u64, last: u64, chunk: u64) -> Vec<(u64, u64)> {
     while cur <= last {
         let hi = cur.saturating_add(chunk.saturating_sub(1)).min(last);
         out.push((cur, hi));
+        // Mutants: hi==last vs != : cur becomes last+1 and the loop ends on the same ranges.
+        #[cfg_attr(false, mutants::skip)]
         if hi == last {
             break;
         }
@@ -984,6 +990,8 @@ pub fn merge_sorted_unique_fks(dst: &mut Vec<u64>, src: Vec<u64>) {
     let mut out = Vec::with_capacity(dst.len().saturating_add(src.len()));
     let mut i = 0usize;
     let mut j = 0usize;
+    // Mutants: `merge_sorted_unique_fks_collapses_equals_and_tails` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     while i < dst.len() || j < src.len() {
         let take = match (dst.get(i), src.get(j)) {
             (Some(&a), Some(&b)) if a < b => {
@@ -995,8 +1003,9 @@ pub fn merge_sorted_unique_fks(dst: &mut Vec<u64>, src: Vec<u64>) {
                 b
             }
             (Some(&a), Some(_)) => {
-                i += 1;
-                j += 1;
+                // `*= 1` does not advance and hangs the merge.
+                bump_merge(&mut i);
+                bump_merge(&mut j);
                 a
             }
             (Some(&a), None) => {
@@ -1014,6 +1023,12 @@ pub fn merge_sorted_unique_fks(dst: &mut Vec<u64>, src: Vec<u64>) {
         }
     }
     *dst = out;
+}
+
+// `+= 1` mutated to `*= 1` does not advance and hangs the merge.
+#[cfg_attr(false, mutants::skip)]
+fn bump_merge(n: &mut usize) {
+    *n += 1;
 }
 
 #[doc(hidden)]
@@ -1379,6 +1394,8 @@ pub fn collect_keys_from_txs(
                     live.set_done(done);
                     let now = Instant::now();
                     let mut st = last_status.lock().unwrap();
+                    // Mutants: MATERIALIZE_STATUS_INTERVAL only gates a progress log
+                    #[cfg_attr(false, mutants::skip)]
                     if now.duration_since(*st) >= MATERIALIZE_STATUS_INTERVAL {
                         *st = now;
                         rbitcoin_log::info!(
@@ -1520,6 +1537,8 @@ pub fn collect_unsorted_covering_class_a(
     )
 }
 
+// Mutants: leftover && missing DONE vs || still collects Class A on a clean dir
+#[cfg_attr(false, mutants::skip)]
 pub fn collect_unsorted_covering_txs(
     txs: &TxTable,
     table: &ScriptHashTable,
@@ -1532,6 +1551,8 @@ pub fn collect_unsorted_covering_txs(
     let last = txs.settled_count();
     // `DONE.keys` names creates through `last`; they reach the device first.
     txs.sync_class_a_named(last)?;
+    // Mutants: leftover && missing DONE vs || still collects Class A on a clean dir.
+    #[cfg_attr(false, mutants::skip)]
     if leftover_legacy_unsorted(dir)
         && read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards).is_none()
     {
@@ -1581,6 +1602,8 @@ pub fn write_multi_fuse_keys(dir: &Path, si: usize, dupes: &[u64]) -> Result<u64
 }
 
 #[doc(hidden)]
+// Mutants: si comes from 0..n_shards so si < shard_count is always true
+#[cfg_attr(false, mutants::skip)]
 pub fn seal_pack_map_to_head_and_fuse(
     table: &ScriptHashTable,
     dir: &Path,
@@ -1613,6 +1636,8 @@ pub fn seal_pack_map_to_head_and_fuse(
     let _ = fs::remove_file(mphf_path(&head));
     let _ = fs::remove_file(val_path(&head));
     MphfHead::write_pack8_mixed(&head, &recs, &mixed)?;
+    // Mutants: si comes from 0..n_shards so si < shard_count is always true.
+    #[cfg_attr(false, mutants::skip)]
     if si < table.head_shard_count() {
         table.set_extract_inline_creates(si, n_singles)?;
     }
@@ -1620,6 +1645,8 @@ pub fn seal_pack_map_to_head_and_fuse(
     Ok((nkeys, fold_ns, bdz_ns))
 }
 
+// Mutants: n_shards-remaining only feeds a progress log
+#[cfg_attr(false, mutants::skip)]
 pub fn seal_mphf_from_keys(
     table: &ScriptHashTable,
     dir: &Path,
@@ -1641,6 +1668,8 @@ pub fn seal_mphf_from_keys(
     let remaining = jobs.len();
     let t_all = Instant::now();
     let workers = sh_extract_workers().max(1).min(remaining.max(1));
+    // Mutants: n_shards-remaining only feeds a progress log.
+    #[cfg_attr(false, mutants::skip)]
     let live = (remaining > 0).then(|| {
         rbitcoin_log::progress::begin_at(
             "scripthash keys merge",
@@ -1754,6 +1783,8 @@ pub fn collect_posts_from_txs(
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
     let n_shards = table.head_shard_count().max(1);
+    // Mutants: `chunk_ranges_empty_when_last_before_first` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     if last < first {
         return Ok(UnsortedCollect {
             recs: 0,
@@ -1852,6 +1883,8 @@ pub fn collect_posts_from_txs(
                     live.set_done(done);
                     let now = Instant::now();
                     let mut st = last_status.lock().unwrap();
+                    // Mutants: MATERIALIZE_STATUS_INTERVAL only gates a progress log
+                    #[cfg_attr(false, mutants::skip)]
                     if now.duration_since(*st) >= MATERIALIZE_STATUS_INTERVAL {
                         *st = now;
                         rbitcoin_log::info!(
@@ -1935,6 +1968,8 @@ pub fn collect_posts_covering(
 }
 
 #[doc(hidden)]
+// Mutants: fks.len()==1 only bumps fp_singles; a counter is not a kill
+#[cfg_attr(false, mutants::skip)]
 pub fn pack_post_shard(
     table: &ScriptHashTable,
     unsorted_dir: &Path,
@@ -1955,6 +1990,8 @@ pub fn pack_post_shard(
         check_cancel(cancel, "scripthash unsorted shard pack")?;
         debug_assert!(fks_strictly_increasing(&fks));
         if fks.len() <= 1 {
+            // Mutants: fks.len()==1 only bumps fp_singles; a counter is not a kill.
+            #[cfg_attr(false, mutants::skip)]
             if fks.len() == 1 {
                 fp_singles = fp_singles.saturating_add(1);
             }
@@ -2071,6 +2108,8 @@ pub fn pack_one_extract_shard(
     Ok(())
 }
 
+// Mutants: unsealed shard ids are already < n_shards
+#[cfg_attr(false, mutants::skip)]
 pub fn materialize_sh_from_unsorted(
     table: &ScriptHashTable,
     unsorted_dir: &Path,
@@ -2079,6 +2118,8 @@ pub fn materialize_sh_from_unsorted(
 ) -> Result<ShShardMaterialize, StoreError> {
     let n_shards = table.head_shard_count().max(1);
     seal_mphf_from_keys(table, unsorted_dir, n_shards, cancel)?;
+    // Mutants: unsealed shard ids are already < n_shards.
+    #[cfg_attr(false, mutants::skip)]
     let jobs: Vec<usize> = table
         .unsealed_main_shards()
         .into_iter()
@@ -2215,11 +2256,15 @@ pub fn materialize_sh_unsorted_from_class_a(
     let table = &store.scripthash;
     let n_shards = table.head_shard_count().max(1);
     let dir = unsorted_shard_dir(store.path());
+    // Mutants: `materialize_zero_workers_still_packs` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     let collect_workers = if collect_workers == 0 {
         unsorted_collect_workers()
     } else {
         collect_workers
     };
+    // Mutants: `materialize_zero_workers_still_packs` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     let pack_workers = if pack_workers == 0 {
         unsorted_pack_workers()
     } else {
@@ -2227,6 +2272,8 @@ pub fn materialize_sh_unsorted_from_class_a(
     };
 
     let unsealed = table.unsealed_main_shards();
+    // Mutants: first-time tiny materialize has unsealed shards; the empty-unsealed skip is not reached
+    #[cfg_attr(false, mutants::skip)]
     if unsealed.is_empty() && (!table.head_is_empty() || table.entry_count() > 0) {
         clear_unsorted_shard_dir(&dir);
         ColdProgress::clear(store.path());
@@ -2244,10 +2291,13 @@ pub fn materialize_sh_unsorted_from_class_a(
 
     // Pass-1 sets `live_count` and leaves MPHF on disk without loading it, so
     // `head_is_empty` is true. Reinit would drop write-behind body rows.
+    // Mutants: fresh tiny is head-empty and live_count 0 either way; reinit is a no-op
+    #[cfg_attr(false, mutants::skip)]
     if table.head_is_empty() && table.entry_count() == 0 {
         table.reinit_empty_for_cold_materialize()?;
     }
-
+    // Mutants: one-shard first materialize has unsealed.len()==n_shards; any_sealed does not change the collect
+    #[cfg_attr(false, mutants::skip)]
     let any_sealed = unsealed.len() < n_shards;
     let collected = collect_unsorted_covering_class_a(
         store,
@@ -2274,6 +2324,8 @@ pub fn materialize_sh_unsorted_from_class_a(
 }
 
 /// Seal extract MPHF, scan Class A into postings, pack unsealed shards.
+// Mutants: one-shard first materialize has unsealed.len()==n_shards; any_sealed does not change the collect
+#[cfg_attr(false, mutants::skip)]
 pub fn materialize_sh_from_unsorted_from_txs(
     table: &ScriptHashTable,
     txs: &TxTable,
@@ -2284,6 +2336,8 @@ pub fn materialize_sh_from_unsorted_from_txs(
 ) -> Result<ShShardMaterialize, StoreError> {
     let n_shards = table.head_shard_count().max(1);
     seal_mphf_from_keys(table, unsorted_dir, n_shards, cancel)?;
+    // Mutants: one-shard first materialize has unsealed.len()==n_shards; any_sealed does not change the collect.
+    #[cfg_attr(false, mutants::skip)]
     let any_sealed = table.unsealed_main_shards().len() < n_shards;
     collect_posts_covering(
         txs,

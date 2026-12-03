@@ -631,6 +631,85 @@ fn operator_conf_and_argv() {
             Ok(other) => panic!("{bad} assembled: {other:?}"),
         }
     }
+
+    // `--help` is taken before parse_cli_flag; `--help=1` is the cell that
+    // chain sees. Conf connect stays when a later CLI flag is not --connect.
+    for flag in ["--help=1", "--smoke=1", "--version=1"] {
+        match operator_config_from_args(["rbitcoin-node", flag], &NodeEnv::default()) {
+            Err(code) => assert_exit(code, ExitCode::from(2)),
+            Ok(other) => panic!("{flag} assembled: {other:?}"),
+        }
+    }
+    let dir = tmp_datadir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("replace.conf");
+    std::fs::write(
+        &conf,
+        "connect=127.0.0.1:18445\n\
+         seed_node=127.0.0.1:8333\n\
+         listen=127.0.0.1:18444\n",
+    )
+    .unwrap();
+    let kept = ready_config([
+        "rbitcoin-node",
+        "--conf",
+        conf.to_str().unwrap(),
+        "--sh-index",
+    ]);
+    assert_eq!(
+        kept.listen.connect.len(),
+        1,
+        "file connect survives --sh-index"
+    );
+    assert_eq!(kept.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
+    assert!(matches!(kept.listen.p2p, P2pListen::Socket(_)));
+    let replaced = ready_config([
+        "rbitcoin-node",
+        "--conf",
+        conf.to_str().unwrap(),
+        "--connect=127.0.0.1:18446",
+        "--connect=127.0.0.1:18447",
+        "--seed-node=127.0.0.1:8334",
+        "--seed-node=127.0.0.1:8335",
+        "--listen=127.0.0.1:18448",
+        "--listen=127.0.0.1:18449",
+    ]);
+    assert_eq!(replaced.listen.connect.len(), 2);
+    assert!(!replaced
+        .listen
+        .connect
+        .iter()
+        .any(|a| a.to_string() == "127.0.0.1:18445"));
+    assert_eq!(
+        replaced.listen.seednodes,
+        vec!["127.0.0.1:8334".to_string(), "127.0.0.1:8335".to_string()]
+    );
+    assert_eq!(
+        replaced.listen.p2p,
+        P2pListen::Socket("127.0.0.1:18448".parse().unwrap())
+    );
+    assert_eq!(
+        replaced.listen.p2p_extra,
+        ["127.0.0.1:18449".parse().unwrap()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Neighborhood of `parse_cli_flag`'s meta-flag OR chain. `--conf=1` and
+/// `--log_level=1` never reach that function through argv assembly.
+#[test]
+fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
+    for flag in [
+        "--smoke=1",
+        "--help=1",
+        "--version=1",
+        "--conf=1",
+        "--log_level=1",
+    ] {
+        let args = [OsString::from("rbitcoin-node"), OsString::from(flag)];
+        let mut i = 1;
+        assert!(parse_cli_flag(&args, &mut i, flag).is_err(), "{flag}");
+    }
 }
 
 #[test]

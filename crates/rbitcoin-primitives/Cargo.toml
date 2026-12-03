@@ -13,10 +13,13 @@ test = false
 doctest = false
 
 [features]
-mutants = []
+# Nightly cargo-mutants only. Off for the node build.
+mutants = ["dep:mutants"]
 
 
 [dependencies]
+# Attribute only. cargo-mutants reads it; it does not change compiled code.
+mutants = { version = "0.0.4", optional = true }
 bitcoin_hashes = { workspace = true }
 # Same crate `bitcoin::hex` re-exports. Not the `bitcoin` crate: store depends
 # on primitives and stays hashes-only.

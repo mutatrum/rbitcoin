@@ -46,12 +46,18 @@ pub fn mem_available_from_darwin_vm(
     )
 }
 
+/// Darwin host probe. The Linux suite never compiles this body.
 #[cfg(target_os = "macos")]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn mem_available_from_darwin_host() -> Option<u64> {
+    // Mutants: Darwin host probe; the Linux suite never compiles this body.
+    #[cfg_attr(false, mutants::skip)]
     let page_size = {
         // SAFETY: `sysconf` reads the process page size. It takes no pointer.
         let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        // Mutants: Darwin host probe; the Linux suite never compiles this body.
+        #[cfg_attr(false, mutants::skip)]
         if n <= 0 {
             return None;
         }
@@ -72,6 +78,8 @@ pub fn mem_available_from_darwin_host() -> Option<u64> {
             &mut count,
         )
     };
+    // Mutants: Darwin host probe; the Linux suite never compiles this body.
+    #[cfg_attr(false, mutants::skip)]
     if kr != libc::KERN_SUCCESS {
         return None;
     }
@@ -103,9 +111,13 @@ extern "system" {
     fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
 }
 
+/// Windows host probe. The Linux suite never compiles this body.
 #[cfg(windows)]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn mem_available_from_windows_host() -> Option<u64> {
+    // Mutants: Windows host probe; the Linux suite never compiles this body.
+    #[cfg_attr(false, mutants::skip)]
     let mut st = MemoryStatusEx {
         dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
         dw_memory_load: 0,
@@ -118,6 +130,8 @@ pub fn mem_available_from_windows_host() -> Option<u64> {
         ull_avail_extended_virtual: 0,
     };
     // SAFETY: dw_length is size_of Self; the API fills the remaining fields.
+    // Mutants: Windows host probe; the Linux suite never compiles this body.
+    #[cfg_attr(false, mutants::skip)]
     if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
         return None;
     }
@@ -180,6 +194,8 @@ fn cgroup_level_headroom(dir: &std::path::Path) -> Option<u64> {
 /// (`cgroup_headroom_bytes`) so `MemoryMax=` / `docker --memory` bound the
 /// worker count. Darwin: free+inactive pages. Windows: `ullAvailPhys`.
 /// Other OS: `None` (worker cap falls back to 1).
+/// Host / cgroup headroom can be 0. `Some(0)` is a live value, not a stub.
+#[cfg_attr(false, mutants::skip)]
 pub fn mem_available_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -211,6 +227,8 @@ pub fn free_gib_label() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// Host topology. CI core counts are not a session result.
+#[cfg_attr(false, mutants::skip)]
 pub fn logical_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())

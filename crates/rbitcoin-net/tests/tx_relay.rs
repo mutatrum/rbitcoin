@@ -3760,6 +3760,9 @@ fn hub_accept_remove_with_map_utxo_path() {
     let err = hub.admit(&tx).unwrap_err();
     assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
     assert_eq!(hub.orphan_count(), 1);
+    let (n, wu) = hub.orphan_stats();
+    assert_eq!(n, 1);
+    assert_eq!(wu, tx.weight().to_wu());
     let err = hub.test_accept(&tx).unwrap_err();
     assert!(
         matches!(err, AcceptError::MissingPrevout(_)),
@@ -9018,4 +9021,33 @@ fn package_cluster_check_counts_a_member_pooled_since_its_test_once() {
         std::collections::BTreeSet::from([1])
     );
     let _ = std::fs::remove_dir_all(&mp_dir);
+}
+
+/// Neighborhood of `tx_has_bip68_time_lock` and `api_script_lane_permits`.
+#[test]
+fn bip68_time_lock_and_api_script_lane_neighborhood() {
+    let mk = |ver, seq| Transaction {
+        version: ver,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::from_consensus(seq),
+            witness: Witness::new(),
+        }],
+        output: vec![],
+    };
+    let time = rbitcoin_consensus::SEQUENCE_LOCKTIME_TYPE_FLAG;
+    let disable = rbitcoin_consensus::SEQUENCE_LOCKTIME_DISABLE_FLAG;
+    assert!(tx_has_bip68_time_lock(&mk(Version::TWO, time)));
+    assert!(
+        !tx_has_bip68_time_lock(&mk(Version::TWO, 1)),
+        "height-form relative lock is not a time lock"
+    );
+    assert!(!tx_has_bip68_time_lock(&mk(Version::TWO, time | disable)));
+    assert!(!tx_has_bip68_time_lock(&mk(Version::ONE, time)));
+
+    let w = rbitcoin_consensus::script_pool::script_workers();
+    let n = api_script_lane_permits();
+    assert_eq!(n, (w / 2).max(1));
 }

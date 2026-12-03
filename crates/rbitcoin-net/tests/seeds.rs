@@ -1637,3 +1637,180 @@ fn onion_only_fixed_seed_fallback_never_offers_clearnet() {
         "{got:?}"
     );
 }
+
+/// Neighborhood of AddrMan flags, gossip times, overlay host equality, and
+/// dial picks the seed journeys already reach.
+#[test]
+#[allow(clippy::cognitive_complexity)] // one addrman fixture, many flag and dial arms
+fn addrman_flags_times_hosts_and_dial_neighborhood() {
+    use std::net::Ipv6Addr;
+    use std::time::Duration;
+
+    let mut f = PeerFlags::empty();
+    assert!(f.is_untried());
+    f.insert(PeerFlags::HAS_CONNECTED);
+    assert!(!f.is_untried(), "a connected row is not untried");
+    f.apply_speed_sample(99, 1_250_001);
+    assert!(f.is_fast(), "99ms and 1_250_001 B/s is FAST");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(100, 1_250_001);
+    assert!(!f.is_fast(), "100ms is not under the FAST latency");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 1_250_000);
+    assert!(!f.is_fast(), "exactly 10 Mbps is not above FAST_BPS_MIN");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(251, 200_000);
+    assert!(f.is_slow(), "251ms is SLOW");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(250, 200_000);
+    assert!(!f.is_slow(), "250ms with mid throughput is not SLOW");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 124_999);
+    assert!(f.is_slow(), "124_999 B/s is under 1 Mbps");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 125_000);
+    assert!(!f.is_slow(), "exactly 1 Mbps is not under SLOW_BPS_MAX");
+
+    let t0 = Instant::now();
+    assert!(attempt_is_recent(t0, t0 + Duration::from_secs(599)));
+    assert!(!attempt_is_recent(t0, t0 + Duration::from_secs(600)));
+
+    let now = 1_700_000_000u64;
+    assert_eq!(
+        learned_addr_time((now + 600) as u32, now),
+        (now + 600) as u32,
+        "exactly ten minutes ahead is kept"
+    );
+    assert_ne!(
+        learned_addr_time((now + 601) as u32, now),
+        (now + 601) as u32,
+        "one past ten minutes is backdated"
+    );
+    assert_ne!(
+        row_reply_time(0, now),
+        0,
+        "a missing time is backdated, not left at 0"
+    );
+    assert_eq!(row_reply_time((now + 600) as u32, now), (now + 600) as u32);
+    assert_ne!(row_reply_time((now + 601) as u32, now), (now + 601) as u32);
+
+    let onion_a = NetAddr::Onion {
+        pk: [1; 32],
+        port: 8333,
+    };
+    let onion_b = NetAddr::Onion {
+        pk: [1; 32],
+        port: 8334,
+    };
+    let onion_c = NetAddr::Onion {
+        pk: [2; 32],
+        port: 8333,
+    };
+    assert!(same_host(onion_a, onion_b));
+    assert!(!same_host(onion_a, onion_c));
+    let i2p_a = NetAddr::I2p {
+        dest: [3; 32],
+        port: 0,
+    };
+    let i2p_b = NetAddr::I2p {
+        dest: [3; 32],
+        port: 1,
+    };
+    let i2p_c = NetAddr::I2p {
+        dest: [4; 32],
+        port: 0,
+    };
+    assert!(same_host(i2p_a, i2p_b));
+    assert!(!same_host(i2p_a, i2p_c));
+    let cjdns_a = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+        port: 8333,
+    };
+    let cjdns_b = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+        port: 8334,
+    };
+    let cjdns_c = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 2),
+        port: 8333,
+    };
+    assert!(same_host(cjdns_a, cjdns_b));
+    assert!(!same_host(cjdns_a, cjdns_c));
+    let name_a = NetAddr::name("seed.example", 8333).unwrap();
+    let name_b = NetAddr::name("seed.example", 8334).unwrap();
+    let name_c = NetAddr::name("other.example", 8333).unwrap();
+    assert!(same_host(name_a, name_b));
+    assert!(!same_host(name_a, name_c));
+
+    let mut am = AddrMan::new();
+    am.set_asmap(Some(std::sync::Arc::new(
+        rbitcoin_net::AsMap::from_bytes(rbitcoin_net::LOOPBACK_ASMAP.to_vec()).unwrap(),
+    )));
+    assert!(am.asmap().is_some());
+    let public = addr(40);
+    am.add(public);
+    assert!(am.is_dialable(NetAddr::from_socket(public)));
+    assert!(!am.is_dialable(NetAddr::from_socket(addr(41))));
+    assert!(am.take_dial_candidates(0, &HashSet::new(), &[]).is_empty());
+    assert!(am.take_outbound_offset_occupied(0, 0, &[]).is_empty());
+
+    let mut am = AddrMan::new();
+    am.add(addr(50));
+    am.add(addr(51));
+    am.add(addr(52));
+    let wrap = am.take_outbound_offset_occupied(1, 3, &[]);
+    let first = am.take_outbound_offset_occupied(1, 0, &[]);
+    assert_eq!(wrap, first, "offset 3 of 3 wraps");
+    let two = am.take_dial_candidates(2, &HashSet::new(), &[]);
+    assert_eq!(two.len(), 2);
+
+    let mut am = AddrMan::new();
+    let row = NetAddr::from_socket(addr(60));
+    am.add_learned_addr_at(row, row, 1_690_000_000, 0, 1_700_000_000, 8);
+    am.note_disconnected_addr(row, 1_690_000_000 + 20 * 60);
+    assert_eq!(
+        am.last_seen_of(&row),
+        1_690_000_000,
+        "exactly 20 minutes is not a refresh"
+    );
+    am.note_disconnected_addr(row, 1_690_000_000 + 20 * 60 + 1);
+    assert_eq!(am.last_seen_of(&row), 1_690_000_000 + 20 * 60 + 1);
+
+    let mut am = AddrMan::new();
+    am.add(addr(61));
+    let a = NetAddr::from_socket(addr(61));
+    am.stamp_missing_seen_for(&[a], now);
+    assert_ne!(am.last_seen_of(&a), 0);
+    let mut am = AddrMan::new();
+    am.add_learned_addr_at(a, a, (now + 600) as u32, 0, now, 8);
+    let kept = am.last_seen_of(&a);
+    am.stamp_missing_seen_for(&[a], now);
+    assert_eq!(
+        am.last_seen_of(&a),
+        kept,
+        "exactly ten minutes ahead is kept"
+    );
+
+    let mut a = AddrMan::new();
+    let mut b = AddrMan::new();
+    let row = NetAddr::from_socket(addr(62));
+    a.add_learned_addr_at(row, row, 1_700_000_000, 0, 1_700_000_000, 8);
+    b.add_learned_addr_at(row, row, 1_700_000_000, 0, 1_700_000_000, 8);
+    let before = a.last_seen_of(&row);
+    a.merge_seen_from(&b, row);
+    assert_eq!(a.last_seen_of(&row), before, "equal times do not refresh");
+    let mut newer = AddrMan::new();
+    newer.add_learned_addr_at(row, row, 1_700_000_001, 0, 1_700_000_001, 8);
+    a.merge_seen_from(&newer, row);
+    assert_eq!(a.last_seen_of(&row), 1_700_000_001);
+
+    let mut am = AddrMan::new();
+    let row = NetAddr::from_socket(addr(63));
+    am.add_learned_addr_at(row, row, 1_600_000_000, 0, 1_600_000_000, 8);
+    am.add_gossiped_addr(row, row, 1_600_004_000, 1_600_004_000 + 24 * 60 * 60, 8);
+    assert_eq!(
+        am.last_seen_of(&row),
+        1_600_000_000,
+        "exactly one day uses the offline interval"
+    );
+}

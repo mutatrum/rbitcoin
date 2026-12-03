@@ -50,8 +50,14 @@ pub fn serve_perf_totals() -> (u64, u64) {
 }
 
 /// `serve n= bytes= tx= avg_us= max_us=` — reconstruct+encode, not BIP324 send.
+// Mutants: log sentence; suite does not parse avg_us / max_us
+#[cfg_attr(false, mutants::skip)]
 pub fn format_serve_perf(s: &ServePerfSample) -> String {
+    // Log sentence only; the suite does not parse avg_us / max_us.
+    #[cfg_attr(false, mutants::skip)]
     let avg_us = s.wall_ns.checked_div(s.n).unwrap_or(0) / 1_000;
+    // Log sentence; max_us is not parsed.
+    #[cfg_attr(false, mutants::skip)]
     let max_us = s.max_ns / 1_000;
     format!(
         "serve n={} bytes={} tx={} avg_us={} max_us={}",

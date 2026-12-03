@@ -194,6 +194,39 @@ fn fk_delta_stream_roundtrip_and_packed_len() {
     assert!(decode_slab_payload_into(&[0], &mut Vec::new()).is_err());
 }
 
+/// encode_slab_payload_into used/dest bounds the encode path already reaches.
+#[test]
+fn encode_slab_payload_used_and_dest_bounds() {
+    let over: Vec<u64> = vec![0; (u16::MAX as usize) + 1];
+    match encode_slab_payload_into(&mut [0u8; 8], &over) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("used overflow"), "{m}"),
+        other => panic!("u16::MAX+1 must be used overflow, got {other:?}"),
+    }
+    let mut at_max = vec![0u8; 2];
+    let n = u16::MAX as usize;
+    let many: Vec<u64> = (1..=n as u64).collect();
+    match encode_slab_payload_into(&mut at_max, &many) {
+        Err(StoreError::Corrupt(m)) => {
+            assert!(
+                !m.contains("used overflow"),
+                "u16::MAX must pass the used check: {m}"
+            );
+        }
+        Ok(_) => {}
+        _ => {}
+    }
+    match encode_slab_payload_into(&mut [], &[1u64]) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("dest short"), "{m}"),
+        other => panic!("empty dest must be dest short, got {other:?}"),
+    }
+    match encode_slab_payload_into(&mut [0u8; 1], &[1u64]) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("dest short"), "{m}"),
+        other => panic!("1-byte dest must be dest short, got {other:?}"),
+    }
+    let mut two = [0u8; 2];
+    assert_eq!(encode_slab_payload_into(&mut two, &[]).unwrap(), 2);
+}
+
 #[test]
 fn popped_free_link_out_of_range_is_corrupt() {
     let dir = rbitcoin_store::testutil::fresh_path("sh-free-link");

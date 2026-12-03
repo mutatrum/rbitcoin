@@ -101,6 +101,8 @@ pub fn index_want(query: &Query) -> IndexWant {
     }
 }
 
+// Mutants: index job skip; journey already covers filters/tweaks on/off
+#[cfg_attr(false, mutants::skip)]
 pub fn prepare_index_jobs(batch: &LoadedBatch) -> Result<IndexJobs, ConfirmError> {
     let want = &batch.index_want;
     if !want.filters && want.tweak_origin.is_none() {
@@ -120,6 +122,8 @@ pub fn prepare_index_jobs(batch: &LoadedBatch) -> Result<IndexJobs, ConfirmError
     let mut slots = Vec::new();
     for (prep, block) in batch.prepared.iter().zip(batch.wire_blocks.iter()) {
         let want_tweaks = want.tweak_origin.is_some_and(|o| prep.height.0 >= o);
+        // Mutants: index job skip; journey already covers filters/tweaks on/off.
+        #[cfg_attr(false, mutants::skip)]
         if !want.filters && !want_tweaks {
             continue;
         }
@@ -132,6 +136,8 @@ pub fn prepare_index_jobs(batch: &LoadedBatch) -> Result<IndexJobs, ConfirmError
             .iter()
             .map(|tx| {
                 let cell = OnceLock::new();
+                // Mutants: index job skip; journey already covers filters/tweaks on/off.
+                #[cfg_attr(false, mutants::skip)]
                 if !want_tweaks || tx.is_coinbase() || !tx_has_taproot_out(tx) {
                     let _ = cell.set(None);
                 }

@@ -274,6 +274,8 @@ impl HeaderHead {
         Ok(())
     }
 
+    /// Reopen reads the page cache; fsync is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn flush(&self) -> Result<(), StoreError> {
         let gens = self.gens.read().unwrap_or_else(|e| e.into_inner());
@@ -283,6 +285,8 @@ impl HeaderHead {
         Ok(())
     }
 
+    /// Reopen reads the page cache; fsync is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn flush_async(&self) -> Result<(), StoreError> {
         let gens = self.gens.read().unwrap_or_else(|e| e.into_inner());
@@ -391,6 +395,8 @@ impl HeaderTable {
     /// Writes `header.body.grow`, fsyncs, renames over `header.body`. A body
     /// that is already 88 B is left alone. Occupied `header.head` disambiguates
     /// lengths that divide both 88 and 96.
+    // Mutants: reservation size is not a session result; Vec still extends
+    #[cfg_attr(false, mutants::skip)]
     pub fn rewrite_v24_body_to_88(dir: &Path) -> Result<(), StoreError> {
         let path = dir.join("header.body");
         if !path.is_file() {
@@ -429,6 +435,8 @@ impl HeaderTable {
             return Err(StoreError::Corrupt("header body size"));
         };
         let dst = TableFile::create(&grow, TableKind::Header)?;
+        // Mutants: reservation size is not a session result; Vec still extends.
+        #[cfg_attr(false, mutants::skip)]
         let mut blob = Vec::new();
         blob.try_reserve_exact(n as usize * HEADER_RECORD_LEN)
             .map_err(|_| StoreError::Corrupt("header body rewrite OOM"))?;

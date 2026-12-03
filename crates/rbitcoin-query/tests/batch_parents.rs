@@ -1,4 +1,5 @@
 use rbitcoin_primitives::Fk;
+use rbitcoin_query::archive::CreatePinInner;
 use rbitcoin_query::batch_parents::*;
 use rbitcoin_store::{OutputRecord, TxRecord};
 use std::sync::Arc;
@@ -259,6 +260,21 @@ fn sparse_spender_rels_skips_unknown() {
         &[0, 2]
     ));
     assert!(!layout_covers_need(None, &[(0, 10)], &[0]));
+    assert!(
+        !layout_covers_need(None, &[], &[]),
+        "no body range is not coverage even with empty need"
+    );
+    assert!(layout_covers_need(Some((0, 8)), &[], &[]));
+    assert!(!layout_covers_need(
+        Some((0, 100)),
+        &[(0, 10), (1, SPENDER_REL_UNKNOWN)],
+        &[0, 1]
+    ));
+    assert!(!layout_covers_need(
+        Some((0, 100)),
+        &[(0, 10), (2, 30)],
+        &[0, 1]
+    ));
 }
 
 #[test]
@@ -788,4 +804,154 @@ fn extend_from_carries_the_spent_range() {
     kept.extend_from(later);
     assert!(kept.has_abs_layout(Fk(1)));
     assert_eq!(kept.get_spender_abs(Fk(1), 0), Some(2000));
+}
+
+/// Clone keeps the pins. `Default` would drop them.
+#[test]
+fn clone_keeps_the_pins() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1))],
+        vec![0],
+        Some(false),
+        Some((10, 8)),
+        vec![(0, 0)],
+    );
+    let cloned = bp.clone();
+    assert!(cloned.has_parent_out(Fk(1), 0));
+    assert_eq!(cloned.len(), 1);
+}
+
+/// A full pin that is missing a live vout becomes sparse. Deleting `!`
+/// would keep Full and drop that script.
+#[test]
+fn compose_full_with_an_extra_vout_goes_sparse() {
+    let pin = CreatePinInner::records(tx(9), vec![OutputRecord::unspent(1, vec![0x51])]);
+    let full = PinOuts::full(pin, vec![0]);
+    let extra = vec![(1, out(2))];
+    let next = full.compose(&extra, &[0, 1]);
+    match next {
+        PinOuts::Sparse { outs, checked } => {
+            assert_eq!(outs.len(), 2);
+            assert_eq!(checked, vec![0, 1]);
+        }
+        PinOuts::Full { .. } => panic!("extra live vout must leave Full"),
+    }
+}
+
+/// Occupied insert with a wider checked list applies the pin. Deleting `!`
+/// would skip the extra vout.
+#[test]
+fn insert_create_pin_widens_checked() {
+    let pin = CreatePinInner::records(
+        TxRecord {
+            output_count: 2,
+            ..tx(9)
+        },
+        vec![
+            OutputRecord::unspent(1, vec![0x51]),
+            OutputRecord::unspent(2, vec![0x52]),
+        ],
+    );
+    let mut bp = BatchParents::new();
+    bp.insert_create_pin(
+        Fk(9),
+        Arc::clone(&pin),
+        vec![0],
+        Some(false),
+        None,
+        Vec::new(),
+    );
+    bp.insert_create_pin(Fk(9), pin, vec![0, 1], None, None, Vec::new());
+    assert!(bp.pin_covered(Fk(9), &[0, 1]));
+    assert!(bp.has_parent_out(Fk(9), 1));
+}
+
+/// Unsorted live outs are ordered. `>` inverted leaves them reversed.
+#[test]
+fn ensure_outs_sorts_descending_vouts() {
+    let got = ensure_outs_sorted(vec![(2, out(2)), (1, out(1)), (0, out(0))]);
+    assert_eq!(
+        got.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+}
+
+/// Duplicate checked vouts are dropped. `==` to `!=` would keep them.
+#[test]
+fn ensure_checked_sorts_and_dedups() {
+    assert_eq!(ensure_checked_sorted(vec![2, 1, 0]), vec![0, 1, 2]);
+    assert_eq!(ensure_checked_sorted(vec![1, 1, 1]), vec![1]);
+}
+
+/// Dense layout with empty checked grows the list from the rels. `&&` to
+/// `||` would skip that fill when extra_need is also empty.
+#[test]
+fn set_layout_for_need_fills_empty_checked_from_dense() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1))],
+        Vec::new(),
+        None,
+        None,
+        Vec::new(),
+    );
+    bp.set_layout_for_need(Fk(1), (100, 50), &[10, 20], &[]);
+    assert!(bp.pin_covered(Fk(1), &[0, 1]));
+    assert_eq!(bp.get_body_range(Fk(1)), Some((100, 50)));
+}
+
+/// Sparse extra_need widens checked. Deleting `!` skips the widen.
+#[test]
+fn set_layout_sparse_widens_extra_need() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1)), (1, out(2))],
+        vec![0],
+        None,
+        None,
+        Vec::new(),
+    );
+    bp.set_layout_sparse(Fk(1), (8, 16), vec![(0, 0), (1, 8)], &[1]);
+    assert!(bp.pin_covered(Fk(1), &[0, 1]));
+}
+
+/// Needed vouts that are only on the checked list, not live, report covered.
+/// Deleting `!` on empty checked would claim coverage.
+#[test]
+fn get_parent_outs_needed_uses_checked_coverage() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    let (rec, live, covered) = bp.get_parent_outs_needed(Fk(1), &[0]).expect("need");
+    assert_eq!(rec.txid[0], 1);
+    assert_eq!(live.len(), 1);
+    assert!(covered);
+    let mut empty = BatchParents::new();
+    empty.insert_owned(
+        Fk(2),
+        tx(2),
+        vec![(0, out(1))],
+        Vec::new(),
+        None,
+        None,
+        Vec::new(),
+    );
+    let (_, _, covered) = empty
+        .get_parent_outs_needed(Fk(2), &[0])
+        .expect("live without checked");
+    assert!(!covered, "empty checked is not coverage");
 }

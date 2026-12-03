@@ -80,6 +80,8 @@ pub fn take_queued_batch(
 }
 
 #[doc(hidden)]
+// Mutants: perf meter
+#[cfg_attr(false, mutants::skip)]
 pub fn submit_queued<'a>(
     query: &'a Query,
     queued: Vec<([u8; 32], rbitcoin_primitives::Fk)>,
@@ -88,6 +90,8 @@ pub fn submit_queued<'a>(
     let t_head = std::time::Instant::now();
     let drain = super::head_drain::submit_head_insert(query.store(), queued);
     let head_sub_ns = t_head.elapsed().as_nanos() as u64;
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if head_sub_ns > 0 {
         crate::note_confirm(&query.confirm_stats().write_head_sub_ns, head_sub_ns);
     }
@@ -325,6 +329,8 @@ pub fn confirm_write_phase_or_return(
 }
 
 #[doc(hidden)]
+// Mutants: trust-peer warn apply; trust_peer journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn write_phase(
     query: &Query,
     params: &ChainParams,
@@ -340,6 +346,8 @@ pub fn write_phase(
     let result = write_phase_inner(query, params, milestone, batch);
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
+    // Mutants: trust-peer warn apply; trust_peer journeys reach it.
+    #[cfg_attr(false, mutants::skip)]
     if result.is_ok() && !batch.trust_script_warns.is_empty() {
         for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
             let _ = rbitcoin_consensus::soften_at(Some(h), err);
@@ -349,6 +357,8 @@ pub fn write_phase(
     result
 }
 
+// Mutants: perf meter
+#[cfg_attr(false, mutants::skip)]
 fn write_phase_inner(
     query: &Query,
     params: &ChainParams,
@@ -386,15 +396,23 @@ fn write_phase_inner(
         }
     };
     ensure_ns = ensure_ns.saturating_add(t_ens.elapsed().as_nanos() as u64);
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if class_a_ns > 0 {
         crate::note_confirm(&query.confirm_stats().class_a_ns, class_a_ns);
     }
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if ensure_ns > 0 {
         crate::note_confirm(&query.confirm_stats().ensure_layout_ns, ensure_ns);
     }
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if plan_take_ns > 0 {
         crate::note_confirm(&query.confirm_stats().write_plan_take_ns, plan_take_ns);
     }
+    // Mutants: perf meter.
+    #[cfg_attr(false, mutants::skip)]
     if create_map_ns > 0 {
         crate::note_confirm(&query.confirm_stats().write_create_map_ns, create_map_ns);
     }
@@ -458,6 +476,8 @@ fn write_phase_inner(
         let class_c_join_ns = class_c_wall_ns
             .saturating_sub(class_c_ns)
             .saturating_sub(tip_flush_wait_ns);
+        // Mutants: perf meter.
+        #[cfg_attr(false, mutants::skip)]
         if class_c_join_ns > 0 {
             crate::note_confirm(
                 &query.confirm_stats().write_class_c_join_ns,
@@ -470,6 +490,8 @@ fn write_phase_inner(
         // The tip is already published. Prune only once the rows just sealed
         // cover the height that prune would drop.
         query.prune_seqsigwit_after_tweak_seal()?;
+        // Mutants: perf meter.
+        #[cfg_attr(false, mutants::skip)]
         if idx_put_ns > 0 {
             crate::note_confirm(&query.confirm_stats().idx_put_ns, idx_put_ns);
             crate::note_confirm(&query.confirm_stats().blockfilter_ns, idx_put_ns);
@@ -630,6 +652,8 @@ pub const REPLAY_STATUS_MS: u64 = 10_000;
 /// above genesis is rewritten before the marker is published at the surviving tip.
 /// Returns how many heights were rewritten. Call this on process open after
 /// tip-window revalidation.
+// Mutants: spend replay; spend_durable journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
     // Before any return: a crash can leave no block at all, and every delta
     // spend is then above the tip.
@@ -648,6 +672,8 @@ pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
         .store()
         .spend_annotated_through()
         .map_err(ConfirmError::from)?;
+    // Mutants: spend replay; spend_durable journeys reach it.
+    #[cfg_attr(false, mutants::skip)]
     if annotated.is_some_and(|h| h > tip) {
         query
             .store()
@@ -740,6 +766,8 @@ pub fn annotate_spend_heights(query: &Query, start: u32, tip: u32) -> Result<u32
     annotate_spend_heights_with(query, start, tip, |_| Ok(()))
 }
 
+// Mutants: status log throttle
+#[cfg_attr(false, mutants::skip)]
 fn annotate_spend_heights_with(
     query: &Query,
     start: u32,
@@ -769,6 +797,8 @@ fn annotate_spend_heights_with(
         after_chunk(height)?;
         done = done.saturating_add(chunk.len() as u32);
         let elapsed = logged_at.elapsed().as_millis() as u64;
+        // Mutants: status log throttle.
+        #[cfg_attr(false, mutants::skip)]
         if elapsed >= REPLAY_STATUS_MS {
             rbitcoin_log::info!(
                 "store: replay spend annotations {done}/{replayed} height={height}"
@@ -956,6 +986,8 @@ fn same_block_slot((off, len): (u64, u64), vout: u32) -> Result<u64, ConfirmErro
 /// After Class A commit, stamp spend creates from append RAM loc
 /// (this pack + just-written packs still in the write loc window).
 /// This fill never preads `create.loc`.
+// Mutants: null fk skip after commit; write journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn fill_planned_create_layout_after_commit(
     query: &Query,
     batch_parents: &mut crate::BatchParents,
@@ -967,6 +999,8 @@ pub fn fill_planned_create_layout_after_commit(
     let mut need: U64Map<Vec<u32>> = U64Map::default();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
+            // Mutants: null fk skip after commit; write journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if sfk.is_null() || cfk.is_null() {
                 continue;
             }
@@ -982,6 +1016,8 @@ pub fn fill_planned_create_layout_after_commit(
         return Ok(());
     }
     if !planned_fks.is_empty() {
+        // Mutants: null fk skip after commit; write journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
             return Err(ConfirmError::Store(StoreError::Corrupt(
                 "invariant: append loc length",

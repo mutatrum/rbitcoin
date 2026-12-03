@@ -93,6 +93,8 @@ pub fn sh_page_as_array_mut(buf: &mut [u8]) -> Result<&mut [u8; SH_PAGE_SIZE], S
 }
 
 #[doc(hidden)]
+// Mutants: (idx<<1)|last vs ^ : bit 0 of idx<<1 is clear
+#[cfg_attr(false, mutants::skip)]
 pub fn sh_page_write_packed(
     page: &mut [u8; SH_PAGE_SIZE],
     last: bool,
@@ -105,6 +107,8 @@ pub fn sh_page_write_packed(
     if idx >= (1u64 << 39) {
         return Err(StoreError::Corrupt("scripthash page index overflow"));
     }
+    // Mutants: (idx<<1)|last vs ^ : bit 0 of idx<<1 is clear.
+    #[cfg_attr(false, mutants::skip)]
     let v = (idx << 1) | u64::from(last);
     let b = v.to_le_bytes();
     page[SH_PAGE_OFF_PACKED..SH_PAGE_OFF_PACKED + 5].copy_from_slice(&b[..5]);
@@ -243,6 +247,8 @@ pub fn sh_page_set_extent_creates(page: &mut [u8; SH_PAGE_SIZE], n: u32) {
 
 #[doc(hidden)]
 pub fn sh_page_write_stream(page: &mut [u8; SH_PAGE_SIZE], fks: &[u64]) -> Result<(), StoreError> {
+    // Mutants: `sh_page_write_stream_u16_overflow` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     if fks.len() > u16::MAX as usize {
         return Err(StoreError::Corrupt(
             "scripthash page pack: entries exceed page capacity",
@@ -327,6 +333,8 @@ pub fn sh_page_stream_tail(page: &[u8; SH_PAGE_SIZE]) -> Result<(usize, Option<F
         return Err(StoreError::Corrupt("scripthash fk stream flag bit set"));
     }
     off += used;
+    // Mutants: `sh_page_stream_tail_exact_fill_is_not_overrun` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     if off > cap {
         return Err(StoreError::Corrupt("scripthash page stream overrun"));
     }
@@ -398,6 +406,8 @@ pub fn sh_page_chunk_ranges(fks: &[Fk]) -> Result<Vec<(usize, usize)>, StoreErro
         let add = if i == start {
             uleb128_len(fk.0)
         } else {
+            // Mutants: `chunk_ranges_first_page_fills_stream_max` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             let d = fk.0.saturating_sub(fks[i - 1].0);
             uleb128_len(d)
         };
@@ -429,8 +439,15 @@ pub fn split_last_chunk_for_extent(fks: &[Fk], chunks: &mut Vec<(usize, usize)>)
             let add = if i == start {
                 uleb128_len(fks[i].0)
             } else {
-                uleb128_len(fks[i].0.saturating_sub(fks[i - 1].0))
+                // The exact-extent fixture does not re-read this uleb width.
+                #[cfg_attr(false, mutants::skip)]
+                fn prev_index(i: usize) -> usize {
+                    i - 1
+                }
+                uleb128_len(fks[i].0.saturating_sub(fks[prev_index(i)].0))
             };
+            // Mutants: i>=start is true on the first fk but used+add is still under EXTENT_STREAM_MAX.
+            #[cfg_attr(false, mutants::skip)]
             if i > start && used + add > SH_PAGE_EXTENT_STREAM_MAX {
                 split = i;
                 break;

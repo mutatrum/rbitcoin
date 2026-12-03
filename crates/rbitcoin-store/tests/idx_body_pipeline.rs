@@ -139,6 +139,57 @@ fn spend_slot_run_closes_when_the_grouper_splits() {
     );
 }
 
+/// Neighborhood of `window_pages`, `PeekGroup::extends`, `outs_first_wave_len`,
+/// and `SpendSlotRun` sorted-append / clear cells.
+#[test]
+fn idx_body_page_group_and_run_cells() {
+    assert_eq!(window_pages(0, 0), (0, 0));
+    assert_eq!(window_pages(BODY_OS_PAGE, 0), (1, 1));
+    assert_eq!(window_pages(BODY_OS_PAGE, 1), (1, 1));
+    assert_eq!(window_pages(0, BODY_OS_PAGE + 1), (0, 1));
+    assert_eq!(window_pages(BODY_OS_PAGE - 1, 2), (0, 1));
+
+    let slot = 8u64;
+    let g = PeekGroup::start(0, slot);
+    assert!(g.extends(8, slot, 0), "same page");
+    assert!(
+        !g.extends(BODY_OS_PAGE, slot, 0),
+        "next page does not page-merge when hole_cap is 0"
+    );
+    let wide = PeekGroup::start(0, BODY_OS_PAGE + slot);
+    assert!(
+        !wide.extends(2 * BODY_OS_PAGE, slot, 0),
+        "a third page is past BODY_GROUP_MAX_PAGES"
+    );
+    let two = PeekGroup::start(0, 2 * BODY_OS_PAGE + slot);
+    assert!(
+        !two.extends(2 * BODY_OS_PAGE, slot, 0),
+        "page span 0..=2 is already BODY_GROUP_MAX_PAGES"
+    );
+
+    let room = BODY_OS_PAGE;
+    assert_eq!(outs_first_wave_len(0, 10, &[]), 10);
+    assert_eq!(outs_first_wave_len(0, room + 8, &[]), room + 8);
+    let est0 = OUTS_META_GUESS + OUTS_GUESS_PER_VOUT;
+    let off_eq = BODY_OS_PAGE - est0;
+    assert_eq!(outs_first_wave_len(off_eq, 100, &[0]), est0);
+    let off_spill = BODY_OS_PAGE - (est0 - 2);
+    assert_eq!(outs_first_wave_len(off_spill, 100, &[0]), 100);
+    assert_eq!(outs_first_wave_len(0, 10, &[0]), 10);
+
+    let mut run = SpendSlotRun::new();
+    run.push(100);
+    assert!(!run.sorted_append(&[50]));
+    assert!(run.sorted_append(&[100]));
+    assert!(run.sorted_append(&[100, 120]));
+    assert!(!run.sorted_append(&[200, 150]));
+    run.clear();
+    assert!(run.sorted_append(&[50]));
+    run.push(50);
+    run.clear();
+    assert!(run.sorted_append(&[10, 20]));
+}
+
 fn stamp_txout(t: &TxTable, jobs: &mut [IdxBodyJob]) {
     let fks: Vec<Fk> = jobs.iter().map(|j| Fk(j.id)).collect();
     let pairs = t.create_loc_range_batch(&fks).unwrap();

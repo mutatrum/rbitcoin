@@ -2044,3 +2044,25 @@ fn assert_refuses_committed_cut(dir: &std::path::Path, attempt: u32) {
         ),
     }
 }
+
+/// Neighborhood of `TipRevalidateReport::is_clean`.
+#[test]
+fn tip_revalidate_report_is_clean_cells() {
+    let clean = TipRevalidateReport::default();
+    assert!(clean.is_clean());
+    let bad = TipRevalidateReport {
+        first_bad_height: Some(1),
+        ..TipRevalidateReport::default()
+    };
+    assert!(!bad.is_clean());
+    let shrunk = TipRevalidateReport {
+        tip_shrunk: true,
+        ..TipRevalidateReport::default()
+    };
+    assert!(!shrunk.is_clean());
+    let bodies = TipRevalidateReport {
+        bodies_cleared: 1,
+        ..TipRevalidateReport::default()
+    };
+    assert!(!bodies.is_clean());
+}

@@ -74,6 +74,8 @@ fn header_put_get_by_hash_open_flush() {
         HeaderRecord::decode(&[0u8; 10]),
         Err(StoreError::Corrupt(_))
     ));
+    assert_eq!(HEADER_RECORD_LEN, 88);
+    assert_eq!(HEADER_RECORD_LEN_V24, 96);
     t.flush().unwrap();
     t.flush_async().unwrap();
     drop(t);

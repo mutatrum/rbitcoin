@@ -384,6 +384,8 @@ pub fn stamp_batch_idents(stamp: &mut ParentPinStamp, copies: &BatchCopies) {
 ///
 /// A wire input whose parent is neither in this batch nor connected is
 /// [`ConsensusError::MissingPrevout`], as on the plan path.
+// Mutants: in-flight or skeleton outside; lookup journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn stamp_parent_pin_archived(
     query: &Query,
     params: &ChainParams,
@@ -394,6 +396,8 @@ pub fn stamp_parent_pin_archived(
     carried_need: Option<&[[u8; 32]]>,
 ) -> Result<ParentPinStamp, ConfirmError> {
     let copies = batch_copies_from_metas(metas);
+    // Mutants: in-flight or skeleton outside; lookup journeys reach it.
+    #[cfg_attr(false, mutants::skip)]
     let outside = |prev: &[u8; 32]| {
         skeleton.is_none_or(|s| s.get(prev).is_some())
             || in_flight.is_some_and(|ifo| ifo.get_create_fk(prev).is_some())

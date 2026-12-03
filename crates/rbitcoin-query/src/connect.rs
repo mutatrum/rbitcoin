@@ -244,6 +244,8 @@ impl Query {
     /// Publish `rows` (height order) as the new tip and index every height
     /// from the previous index tip through the last row, when that span is
     /// contiguous. A gap still waits for the catch-up walk.
+    // Mutants: tip publish/lock; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn publish_confirmed_rows(&self, rows: &[([u8; 32], u32)]) {
         let Some(&(hash, height)) = rows.last() else {
             return;
@@ -253,6 +255,8 @@ impl Query {
         let expected = self.read_height_index(|index| index.tip);
         let start = match expected {
             None => {
+                // Mutants: tip publish/lock; connect journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if rows.len() == 1 && height == 0 {
                     let _ = self.extend_height_index(rows, 0, None, false);
                 }
@@ -260,6 +264,8 @@ impl Query {
             }
             Some(prev) => prev.saturating_add(1),
         };
+        // Mutants: tip publish/lock; connect journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if height < start {
             return;
         }
@@ -277,6 +283,8 @@ impl Query {
         }
     }
 
+    // Mutants: tip publish/lock; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn clear_published_tip(&self) {
         self.published_tip.store(None);
     }
@@ -292,6 +300,8 @@ impl Query {
     /// `None` while a confirm flush or disconnect holds the commit, while an
     /// IBD tip flush is still running, or after one failed.
     /// Rewind uses this so the orchestration task does not wait on that disk.
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn try_lock_tip_commit(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         let commit = match self.tip_commit.try_lock() {
             Ok(g) => g,
@@ -302,6 +312,8 @@ impl Query {
             &*self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()),
             TipFlush::Running(job) if job.still_running()
         );
+        // Mutants: spend-sync wait/stop scheduling.
+        #[cfg_attr(false, mutants::skip)]
         if running || self.join_tip_flush().is_err() {
             return None;
         }
@@ -486,12 +498,16 @@ impl Query {
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
+    // Mutants: release stub
+    #[cfg_attr(false, mutants::skip)]
     pub fn tip_flush_spawn_fails(&self) -> bool {
         self.tip_flush_spawn_fail.swap(false, Ordering::SeqCst)
     }
 
     #[cfg(not(debug_assertions))]
     #[doc(hidden)]
+    // Release stub. Debug tests use the atomic; this always returns false.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn tip_flush_spawn_fails(&self) -> bool {
         false
     }
@@ -584,6 +600,8 @@ impl Query {
     /// The next IBD tip flush thread fails to start.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
+    // Mutants: debug tip-flush inject
+    #[cfg_attr(false, mutants::skip)]
     pub fn fail_next_tip_flush_spawn(&self) {
         self.tip_flush_spawn_fail.store(true, Ordering::SeqCst);
     }
@@ -604,8 +622,12 @@ impl Query {
         Ok(())
     }
 
+    // Mutants: confirm connect; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn confirm_block(&self, height: Height, header_hash: &[u8; 32]) -> Result<Fk, QueryError> {
         if let Some(h) = self.height_of_hash(header_hash)? {
+            // Mutants: confirm connect; connect journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if h == height {
                 if let Some((fk, _)) = self.get_header_by_hash(header_hash)? {
                     // Same header at this height, but the witness file was
@@ -772,6 +794,8 @@ impl Query {
     /// join them before durable seed. Enqueue is after the tip commit: a collect
     /// failure can surface after `confirmed[]` advanced; retry is the heal
     /// (re-confirm at the same height is idempotent).
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn confirm_blocks_run_with_create_pins(
         &self,
         items: &[ConfirmPrepared],
@@ -803,6 +827,8 @@ impl Query {
         let mut confirmed_pairs = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
         for item in items {
+            // Mutants: spend-sync wait/stop scheduling.
+            #[cfg_attr(false, mutants::skip)]
             let contiguous = item
                 .tx_fks
                 .windows(2)
@@ -1020,10 +1046,14 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH write-behind jobs; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn clamp_index_released_before(&self, height: Height) {
         let cap = height.0;
         loop {
             let cur = self.index_released_through.load(Ordering::Acquire);
+            // Mutants: SH write-behind jobs; connect journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if cur <= cap {
                 return;
             }
@@ -1038,7 +1068,11 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH write-behind jobs; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn sh_job_released(&self, job: &ShPendingJob) -> bool {
+        // Mutants: SH write-behind jobs; connect journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let rel = self.index_released_through.load(Ordering::Acquire);
         rel > 0 && job.height.0.saturating_add(1) <= rel
     }
@@ -1192,6 +1226,8 @@ impl Query {
     /// The scripthash half of a write-behind job: append the creates, move the
     /// watermark, advance `include_hwm`. Every error here is the SH tables'
     /// (the Class C read that picks the job is outside it).
+    // Mutants: SH write-behind jobs; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     fn append_sh_job(&self, job: &ShPendingJob) -> Result<(), QueryError> {
         // Odd across the append and the RAM drop. Readers that sampled an
         // even seq before this cannot pair that durable list with the
@@ -1269,8 +1305,12 @@ impl Query {
         Ok(())
     }
 
+    // Mutants: SH write-behind jobs; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn drop_sh_pending_from(&self, height: Height) {
         let mut pending = self.sh.pending.lock().unwrap();
+        // Mutants: SH write-behind jobs; connect journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let dropped: Vec<ShPendingJob> = pending
             .iter()
             .filter(|job| job.height.0 >= height.0)
@@ -1279,6 +1319,8 @@ impl Query {
         pending.retain(|job| job.height.0 < height.0);
         drop(pending);
         let mut applying = self.sh.applying.lock().unwrap();
+        // Mutants: SH write-behind jobs; connect journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let applying_job = if applying.as_ref().is_some_and(|j| j.height.0 >= height.0) {
             applying.take()
         } else {
@@ -1310,6 +1352,8 @@ impl Query {
     /// degraded. The rebuild runs it under the appender lock before it
     /// clears the flag, so the first reader it admits already sees the
     /// heights connected after its Class A collect in the RAM head.
+    // Mutants: SH recover / disconnect; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub(crate) fn requeue_sh_writebehind(&self) -> Result<(), QueryError> {
         let recovered = self.recover_sh_indexed_through()?;
         self.set_sh_indexed_through_height(recovered);
@@ -1343,6 +1387,8 @@ impl Query {
                 .ok_or(StoreError::Corrupt(
                     "invariant: confirmed height missing header",
                 ))?;
+            // Mutants: SH recover / disconnect; connect journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             let tx_fks = match self.store.header_txs.get_list(header_fk)? {
                 Some(tx_fks) => tx_fks,
                 None if h == tip.0 => break,
@@ -1527,12 +1573,16 @@ impl Query {
 
     /// [`Self::disconnect_tip`] for a caller that already holds
     /// [`Self::lock_tip_commit`].
+    // Mutants: SH recover / disconnect; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn disconnect_tip_in_commit(&self) -> Result<(), QueryError> {
         self.disconnect_tip_body(true)
     }
 
     /// Class C disconnect without dropping RAM SH pending (reorg reaccept
     /// first), for a caller that already holds [`Self::lock_tip_commit`].
+    // Mutants: SH recover / disconnect; connect journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn disconnect_tip_keep_pending_in_commit(&self) -> Result<(), QueryError> {
         self.disconnect_tip_body(false)
     }

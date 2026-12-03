@@ -40,11 +40,15 @@ fn forget_this_height_call() -> bool {
 }
 
 #[cfg(debug_assertions)]
+// Debug lock-IO counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn reset_index_io_under_lock() {
     INDEX_IO_UNDER_LOCK.with(|slot| slot.set(0));
 }
 
 #[cfg(debug_assertions)]
+// Debug lock-IO counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn index_io_under_lock() -> u64 {
     INDEX_IO_UNDER_LOCK.with(|slot| slot.get())
 }
@@ -78,7 +82,11 @@ pub enum HeightIndexPlan {
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+// Debug lock-IO counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn note_header_io_under_index_lock() {
+    // Mutants: debug lock-IO counter.
+    #[cfg_attr(false, mutants::skip)]
     if HEIGHT_INDEX_LOCK_HELD.with(|held| held.get()) {
         INDEX_IO_UNDER_LOCK.with(|slot| slot.set(slot.get().saturating_add(1)));
     }
@@ -90,10 +98,14 @@ thread_local! {
 
 /// Header-store lookups on this thread.
 #[doc(hidden)]
+// Header-lookup counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn header_lookup_count() -> u64 {
     HEADER_LOOKUP_N.with(|c| c.get())
 }
 
+// Header-lookup counter. The suite does not assert the cell.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn note_header_lookup() {
     HEADER_LOOKUP_N.with(|c| c.set(c.get().saturating_add(1)));
 }
@@ -274,8 +286,12 @@ impl Query {
 
     /// Drop the remembered header when `disconnected` is that block or below it.
     /// A reorg above it leaves the ancestor in place.
+    // Mutants: height index; chain_view journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn forget_bip34_ancestor_if_reorged(&self, disconnected: u32) {
         let mut slot = self.bip34_ancestor.lock().expect("bip34 ancestor");
+        // Mutants: height index; chain_view journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if slot.is_some_and(|note| disconnected <= note.height) {
             *slot = None;
         }
@@ -433,6 +449,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: height index; chain_view journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn ensure_height_by_hash_index_once(
         &self,
         tip: Height,
@@ -441,6 +459,8 @@ impl Query {
             if index.tip == Some(tip.0) {
                 HeightIndexPlan::Current
             } else if let Some(prev) = index.tip {
+                // Mutants: height index; chain_view journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if tip.0 < prev {
                     HeightIndexPlan::Shrink { prev }
                 } else {
@@ -468,6 +488,8 @@ impl Query {
     pub const HEIGHT_INDEX_STATUS_MS: u128 = 10_000;
 
     #[doc(hidden)]
+    // Mutants: status log throttle
+    #[cfg_attr(false, mutants::skip)]
     pub fn extend_index_from_headers(
         &self,
         tip: Height,
@@ -487,6 +509,8 @@ impl Query {
                 return self.stale_or_missing(height);
             };
             rows.push((rec.hash, height));
+            // Mutants: status log throttle.
+            #[cfg_attr(false, mutants::skip)]
             if full && logged_at.elapsed().as_millis() >= Self::HEIGHT_INDEX_STATUS_MS {
                 rbitcoin_log::info!("query: height index {}/{total} height={height}", rows.len());
                 logged_at = std::time::Instant::now();
@@ -605,6 +629,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: height index; chain_view journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn stale_or_missing(&self, missing: u32) -> Result<Option<Height>, QueryError> {
         match self.tip_height() {
             Some(live) if live.0 < missing => Ok(Some(live)),

@@ -1,6 +1,7 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::FILE_HEADER_LEN;
+use rbitcoin_store::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
 use rbitcoin_store::scripthash_head::*;
 use rbitcoin_store::scripthash_layout::{ShHeadValue, SH_HEAD_SLOT_SIZE};
 use std::time::Instant;
@@ -112,6 +113,11 @@ fn open_large_without_occ_skips_scan_not_empty() {
     );
     // Lookups still work (probe, not occupancy).
     assert_eq!(h2.get(&key).unwrap().unwrap().inline_fks(), vec![Fk(1)]);
+    assert!(
+        h2.load_ratio().is_none(),
+        "unknown occupancy is not a numeric load"
+    );
+    assert_eq!(h2.room_before_seal(), 0);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }
@@ -248,6 +254,12 @@ fn scripthash_head_insert_many_full_without_rehash() {
         }
         assert!(n < 16, "must not grow 8-slot ingest OA");
     }
+    assert_eq!(
+        n,
+        8 * MAX_LOAD_NUM / MAX_LOAD_DEN,
+        "FULL is the 7/8 load cap, not every slot"
+    );
+    assert_eq!(h.occupied(), n);
     let mut seen = 0u64;
     h.for_each_occupied(|_full, val| {
         assert!(!val.is_empty());
@@ -256,8 +268,9 @@ fn scripthash_head_insert_many_full_without_rehash() {
     })
     .unwrap();
     assert!(seen >= 1);
-    h.flush().unwrap();
-    h.flush_async().unwrap();
+    rbitcoin_store::io_handle::arm_fail_flush(h.file.io_handle(), 1);
+    assert!(h.flush().is_err(), "flush must surface fail_flush");
+    rbitcoin_store::io_handle::disarm_pwrite(h.file.io_handle());
     drop(h);
     let h2 = ScriptHashHead::open(&path).unwrap().expect("live head");
     let mut key = [0u8; 32];
@@ -637,4 +650,128 @@ fn bulk_fill_writes_each_run_of_adjacent_slots_once() {
         full[..SH_HEAD_KEY_LEN].copy_from_slice(key);
         assert_eq!(h.get(&full).unwrap().as_ref(), Some(val), "key {i}");
     }
+}
+
+fn key_at_slot(want: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
+    for i in 0u64.. {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&i.to_le_bytes());
+        if skip.contains(&key) {
+            continue;
+        }
+        if ScriptHashHead::hash_slot(&ScriptHashHead::to_key(&key), slots) == want {
+            return key;
+        }
+    }
+    unreachable!("no key hashed to slot {want}")
+}
+
+/// Probe wrap from the last slot. A one-key insert never executes
+/// `(slot + 1) & (slots - 1)`.
+#[test]
+fn value_word_offset_and_clear_wrap_from_last_slot() {
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-shhead-wrap-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let slots = 8u64;
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let last = slots - 1;
+    let a = key_at_slot(last, slots, &[]);
+    let b = key_at_slot(last, slots, &[a]);
+    let va = ShHeadValue::inline_one(Fk(11));
+    let vb = ShHeadValue::inline_one(Fk(22));
+    h.insert(&a, &va).unwrap();
+    h.insert(&b, &vb).unwrap();
+    let off_a = h.value_word_offset(&a).unwrap().unwrap();
+    let off_b = h.value_word_offset(&b).unwrap().unwrap();
+    assert_ne!(
+        off_a, off_b,
+        "wrapped key must not share the home slot word"
+    );
+    assert_eq!(off_b, ScriptHashHead::slot_file_off(0) + 16);
+    assert_eq!(h.get(&b).unwrap().unwrap(), vb);
+    assert!(h.clear_key(&b).unwrap());
+    assert!(h.get(&b).unwrap().is_none());
+    assert_eq!(h.get(&a).unwrap().unwrap(), va);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+}
+
+#[test]
+fn scan_occupied_walks_the_second_1024_slot_chunk() {
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-shhead-scan-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let slots = 2048u64;
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let mut keys = Vec::new();
+    for chunk in [0u64, 8] {
+        keys.push(key_in_chunk(chunk, slots, &[]));
+    }
+    for (i, key) in keys.iter().enumerate() {
+        h.insert(key, &ShHeadValue::inline_one(Fk(i as u64 + 1)))
+            .unwrap();
+    }
+    assert_eq!(scan_occupied(&h.file, slots).unwrap(), 2);
+    let mut seen = 0u64;
+    h.for_each_occupied(|_, _| {
+        seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, 2);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+}
+
+#[test]
+fn from_file_zero_and_short_body_are_head_size() {
+    assert_eq!(OCC_SCAN_BYTE_CAP, 16 * 1024 * 1024);
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-shhead-size-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let h = ScriptHashHead::create_with_slots(&path, 8).unwrap();
+    assert_eq!(h.room_before_seal(), 7);
+    assert_eq!(h.load_ratio().unwrap(), 0.0);
+    drop(h);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(FILE_HEADER_LEN as u64)
+        .unwrap();
+    match ScriptHashHead::open(&path) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("head size"), "{m}"),
+        _ => panic!("body==0 must be head size"),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((FILE_HEADER_LEN + 8) as u64)
+        .unwrap();
+    match ScriptHashHead::open(&path) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("head size"), "{m}"),
+        _ => panic!("short body must be head size"),
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }

@@ -168,6 +168,8 @@ impl SpenderTable {
         synced
     }
 
+    /// Length is already in RAM; fsync is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.body.flush_async()
     }

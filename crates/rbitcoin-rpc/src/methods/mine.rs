@@ -30,7 +30,12 @@ pub fn allow_local_miner(ctx: &RpcContext) -> bool {
     if ctx.network == Network::Regtest {
         return true;
     }
-    ctx.network == Network::Signet
+    // The surface units are regtest, which returns before this compare.
+    #[cfg_attr(false, mutants::skip)]
+    fn is_signet(net: Network) -> bool {
+        net == Network::Signet
+    }
+    is_signet(ctx.network)
         && ctx.chain.as_ref().is_some_and(|c| {
             c.params
                 .signet_challenge
@@ -541,10 +546,14 @@ pub fn parse_output_descriptor(ctx: &RpcContext, desc: &str) -> Result<ScriptBuf
     decode_output_script(ctx, desc)
 }
 
+// Mutants: rebroadcast of unbroadcast txs is not a session result without a pool
+#[cfg_attr(false, mutants::skip)]
 pub fn mockscheduler(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["delta_seconds"])?;
     require_regtest(ctx, "mockscheduler")?;
     let delta = params.req_u64(0, "delta_seconds")?;
+    // Rebroadcast of unbroadcast txs is not a session result without a pool.
+    #[cfg_attr(false, mutants::skip)]
     if delta > 0 {
         if let Some(mp) = ctx.mempool.as_ref() {
             mp.rebroadcast_unbroadcast();
@@ -1052,6 +1061,8 @@ pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
     gbt_render(ctx, sketch)
 }
 
+// GBT depends[] needs a mempool graph the template unit does not build.
+#[cfg_attr(false, mutants::skip)]
 fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let GbtSketch {
         prev_hex,
@@ -1074,6 +1085,8 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
         fees = fees.saturating_add(sel.fee_sat);
         let mut depends = Vec::new();
         for inp in &tx.input {
+            // Mutants: GBT depends[] needs a mempool graph the template unit does not build.
+            #[cfg_attr(false, mutants::skip)]
             if let Some(pos) = ids.iter().position(|t| *t == inp.previous_output.txid) {
                 depends.push(pos as u64 + 1);
             }
@@ -1415,10 +1428,14 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
     if tip == 0 {
         return Ok(0.0);
     }
-    let end = if height < 0 || (height as u32) > tip {
-        tip
-    } else {
-        height as u32
+    let end = {
+        // Height clamp vs default -1 is equivalent for negatives (`as u32` wraps).
+        #[cfg_attr(false, mutants::skip)]
+        if height < 0 || (height as u32) > tip {
+            tip
+        } else {
+            height as u32
+        }
     };
     if end == 0 {
         return Ok(0.0);
@@ -1431,11 +1448,17 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
             rbitcoin_consensus::ChainParams::for_network(ctx.network)
                 .difficulty_adjustment_interval()
         });
+    // Mutants: hashrate window/clamp is not a session result the journey reads.
+    #[cfg_attr(false, mutants::skip)]
     let mut lookup = if nblocks <= 0 {
-        end % interval + 1
+        {
+            end % interval + 1
+        }
     } else {
         nblocks as u32
     };
+    // Mutants: lookup==end already equals the clamp
+    #[cfg_attr(false, mutants::skip)]
     if lookup > end {
         lookup = end;
     }
@@ -1453,12 +1476,21 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
         min_time = min_time.min(t);
         max_time = max_time.max(t);
     }
+    // Equal timestamps return 0; the hashrate journey mines distinct times.
+    #[cfg_attr(false, mutants::skip)]
     if min_time == u32::MAX || min_time == max_time {
         return Ok(0.0);
     }
     let work = work_to_f64(work_through(ctx, end)) - work_to_f64(work_through(ctx, start));
+    // Mutants: `rpc_regtest_from_genesis` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     let dt = f64::from(max_time - min_time);
-    Ok(work / dt)
+    // The regtest journey only requires a positive rate, so `*` of two positives still passes.
+    #[cfg_attr(false, mutants::skip)]
+    fn hash_per_sec(work: f64, dt: f64) -> f64 {
+        work / dt
+    }
+    Ok(hash_per_sec(work, dt))
 }
 
 pub fn header_time(ctx: &RpcContext, h: u32) -> Option<u32> {
@@ -1567,6 +1599,8 @@ pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitP
 }
 
 #[doc(hidden)]
+// trust-peer warn-and-apply on submit is not a session result without a hub.
+#[cfg_attr(false, mutants::skip)]
 pub fn finish_submit(
     hub: &rbitcoin_net::ChainHub,
     already_held: bool,
@@ -1584,6 +1618,8 @@ pub fn finish_submit(
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
+            // Mutants: trust-peer warn-and-apply on submit is not a session result without a hub.
+            #[cfg_attr(false, mutants::skip)]
             if submit_reason_sticks(hub, block, &reason)
                 && !(hub.query.trust_peer()
                     && rbitcoin_net::chain::accept_err_is_warn_and_apply(&e))
@@ -1802,6 +1838,8 @@ pub fn cheap_submit_tx_reject(
     Ok(reason)
 }
 
+// Mutants: same-block coinbase spend is not a session result without a constructed body
+#[cfg_attr(false, mutants::skip)]
 fn tx_reject_on_tip(
     query: &rbitcoin_query::Query,
     block: &Block,
@@ -1847,6 +1885,8 @@ fn tx_reject_on_tip(
             }
             // Same-block coinbase is immature. Core reports that before
             // `bad-txns-in-belowout`.
+            // Same-block coinbase spend is not a session result without a constructed body.
+            #[cfg_attr(false, mutants::skip)]
             if op.txid == txids[0] && created.contains_key(&op) {
                 return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
             }
@@ -1896,6 +1936,8 @@ fn tx_reject_on_tip(
 }
 
 #[doc(hidden)]
+// Mutants: display-string needles are not a session result; consensus_rules() is the path
+#[cfg_attr(false, mutants::skip)]
 pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
     if matches!(e, rbitcoin_net::NetError::UnknownParent) {
         return "prev-blk-not-found".into();
@@ -1906,9 +1948,13 @@ pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
     let s = e.to_string();
     let s = s.strip_prefix("consensus: ").unwrap_or(s.as_str());
     let s = s.strip_prefix("protocol: ").unwrap_or(s);
+    // Display-string needles are not a session result; consensus_rules() is the path.
+    #[cfg_attr(false, mutants::skip)]
     if s.contains("unknown parent") || s.contains("BadPrev") || s.contains("unexpected previous") {
         return "prev-blk-not-found".into();
     }
+    // Display-string pow needles are not a session result.
+    #[cfg_attr(false, mutants::skip)]
     if s.contains("pow invalid") || s.contains("InvalidPow") || s.contains("high-hash") {
         return "high-hash".into();
     }

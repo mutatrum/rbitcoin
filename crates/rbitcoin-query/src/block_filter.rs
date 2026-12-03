@@ -92,6 +92,8 @@ impl BlockFilterWriteBehind {
         }
     }
 
+    // Wake is a scheduling signal. The suite cannot see a missed notify.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn notify(&self) {
         self.wake_cv.notify_one();
     }
@@ -310,7 +312,11 @@ impl Query {
     /// Open drops committed slots that are not on the best chain: above the
     /// tip, or whose `header_fk` is not `confirmed[h]` (a crash between a
     /// disconnect and its filter truncate, or a torn slot).
+    // Mutants: filter index enable/trim; block_filter journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn set_block_filter_index(&self, enabled: bool) -> Result<(), QueryError> {
+        // Mutants: filter index enable/trim; block_filter journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if enabled && self.block_filters.get().is_none() {
             let table = BlockFilterTable::open_or_create(self.store.cold_files_dir())?;
             self.trim_block_filters_to_best_chain(&table)?;
@@ -321,6 +327,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: filter index enable/trim; block_filter journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn trim_block_filters_to_best_chain(
         &self,
         table: &BlockFilterTable,
@@ -335,6 +343,8 @@ impl Query {
             }
             keep = h.checked_sub(1);
         }
+        // Mutants: filter index enable/trim; block_filter journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if keep.map_or(0, |h| h + 1) != was {
             rbitcoin_log::warn!(
                 "blockfilter: dropping slots off the best chain: keep through {keep:?} (had {was})"

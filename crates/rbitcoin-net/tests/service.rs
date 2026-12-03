@@ -1076,6 +1076,65 @@ async fn shutdown_finishes_without_the_dial_grace() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Neighborhood of `P2PNode::user_agent` and `wait_height`: the start
+/// argument is the advertised agent, a zero timeout is due, and a future
+/// deadline waits.
+#[tokio::test]
+async fn user_agent_and_wait_height_neighborhood() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    assert_ne!(default_user_agent(), "xyzzy");
+    assert!(!default_user_agent().is_empty());
+
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rbitcoin-ua-wait-{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let node = P2PNode::start_outbound_only(
+        Query::open_or_create_tiny(&dir).unwrap(),
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test/".into(),
+        0,
+        rbitcoin_net::socks::Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    assert_eq!(node.user_agent(), "/rbitcoin:test/");
+    assert_ne!(node.user_agent(), "");
+    assert_ne!(node.user_agent(), "xyzzy");
+
+    match tokio::time::timeout(
+        Duration::from_millis(200),
+        node.wait_height(1, Duration::ZERO),
+    )
+    .await
+    {
+        Ok(Err(NetError::Timeout)) => {}
+        other => panic!("a zero wait for a future height is due, got {other:?}"),
+    }
+
+    {
+        tokio::time::pause();
+        let wait = node.wait_height(1, Duration::from_secs(1));
+        tokio::pin!(wait);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(wait.as_mut().poll(&mut cx), Poll::Pending),
+            "a one-second deadline is still in the future"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(wait.as_mut().await, Err(NetError::Timeout)));
+    }
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// No IPv6 socket on this host: `socket(AF_INET6)` fails, or `[::]` is not
 /// an address the kernel will bind.
 fn ipv6_unavailable(e: &std::io::Error) -> bool {

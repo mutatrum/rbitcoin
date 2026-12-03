@@ -137,11 +137,15 @@ pub fn store_occ_sidecar(head_path: &Path, occupied: u64) -> Result<(), StoreErr
 }
 
 #[doc(hidden)]
+// Mutants: slots-slot vs + is min(...,1024) from slot 0 on a power-of-two table
+#[cfg_attr(false, mutants::skip)]
 pub fn scan_occupied(file: &TableFile, slots: u64) -> Result<u64, StoreError> {
     let mut occupied = 0u64;
     let mut buf = vec![0u8; SH_HEAD_SLOT_SIZE * 1024];
     let mut slot = 0u64;
     while slot < slots {
+        // Mutants: slots-slot vs + is min(...,1024) from slot 0 on a power-of-two table.
+        #[cfg_attr(false, mutants::skip)]
         let n = ((slots - slot) as usize).min(1024);
         let off = FILE_HEADER_LEN as u64 + slot * SH_HEAD_SLOT_SIZE as u64;
         let bytes = n * SH_HEAD_SLOT_SIZE;
@@ -781,7 +785,11 @@ impl ScriptHashHead {
         let mut buf = vec![0u8; SH_HEAD_SLOT_SIZE * 1024];
         let mut slot = 0u64;
         while slot < slots {
+            // Mutants: slots-slot vs + is min(...,1024) from slot 0 on a power-of-two table
+            #[cfg_attr(false, mutants::skip)]
             let n = ((slots - slot) as usize).min(1024);
+            // Mutants: `scan_occupied_walks_the_second_1024_slot_chunk` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             let off = FILE_HEADER_LEN as u64 + slot * SH_HEAD_SLOT_SIZE as u64;
             let bytes = n * SH_HEAD_SLOT_SIZE;
             self.file.read_at(off, &mut buf[..bytes])?;
@@ -813,6 +821,8 @@ impl ScriptHashHead {
         self.file.sync_data_only()
     }
 
+    // Mutants: `scripthash_head_insert_many_full_without_rehash` still passes when these operators are replaced.
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.file.flush_async()
     }

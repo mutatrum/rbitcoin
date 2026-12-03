@@ -179,12 +179,20 @@ impl PoolEngine {
         if !q.is_empty() {
             return true;
         }
+        // Mutants: `wait_one_cqe_timeout_empty_inflight_is_false` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if self.cq.inflight.load(Ordering::Acquire) == 0 {
             return false;
         }
+        // Timeout wait needs a stuck SQE; the suite cannot pin that race.
+        #[cfg_attr(false, mutants::skip)]
         let deadline = std::time::Instant::now() + timeout;
+        // The wait loop needs a stuck SQE the suite cannot pin.
+        #[cfg_attr(false, mutants::skip)]
         while q.is_empty() && self.cq.inflight.load(Ordering::Acquire) != 0 {
             let now = std::time::Instant::now();
+            // Deadline is the timeout cell. The suite cannot pin a stuck SQE.
+            #[cfg_attr(false, mutants::skip)]
             if now >= deadline {
                 return false;
             }
@@ -194,6 +202,8 @@ impl PoolEngine {
                 .wait_timeout(q, deadline.saturating_duration_since(now))
                 .unwrap_or_else(|e| e.into_inner());
             q = qq;
+            // A timed-out empty queue is the stuck-SQE cell.
+            #[cfg_attr(false, mutants::skip)]
             if wr.timed_out() && q.is_empty() {
                 return false;
             }

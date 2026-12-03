@@ -966,6 +966,13 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
     assert!(c.validate().is_ok(), "{:?}", c.validate());
     let err = c.apply_kv("listen", "127.0.0.1:18445").unwrap_err();
     assert!(err.to_string().contains("Duplicate binding"), "{err}");
+    c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
+        .unwrap();
+    assert_eq!(
+        c.listen.p2p_extra,
+        [v1],
+        "a second v1 grant on a listener already in p2p_extra does not push again"
+    );
 
     // The --listen port also carries Tor and I2P inbound from loopback.
     for (listen, bind) in [
@@ -1040,4 +1047,230 @@ fn v1_bind_needs_its_listener_and_inbound_slots() {
     c.apply_kv("max-inbound", "0").unwrap();
     let err = c.validate().unwrap_err().to_string();
     assert!(err.contains("--max-inbound greater than 0"), "{err}");
+}
+
+/// Neighborhood of `apply_kv` match arms, bounds, and onion bind a live
+/// node already parses; the catalog journey never sets these knobs.
+#[allow(clippy::cognitive_complexity)] // one apply_kv neighborhood
+#[test]
+fn apply_kv_neighborhood_of_operator_knobs() {
+    let mut c = NodeConfig::default();
+    assert_eq!(
+        c.apply_kv("tor_control_cookie", "/run/tor/control.authcookie")
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(
+        c.tor.cookie.as_deref(),
+        Some(std::path::Path::new("/run/tor/control.authcookie"))
+    );
+    assert!(c
+        .apply_kv("rpcuser", "alice")
+        .unwrap_err()
+        .to_string()
+        .contains("rpcuser/rpcpassword removed"));
+    assert!(c
+        .apply_kv("rpcpassword", "secret")
+        .unwrap_err()
+        .to_string()
+        .contains("rpcuser/rpcpassword removed"));
+    assert_eq!(
+        c.apply_kv("rpc_token_file", "/run/rbitcoin/rpc.token")
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(
+        c.rpc.token_file.as_deref(),
+        Some(std::path::Path::new("/run/rbitcoin/rpc.token"))
+    );
+    assert_eq!(
+        c.apply_kv("net_permission_relay", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(!c.net_permission_relay);
+    assert_eq!(
+        c.apply_kv("net_permission_force_relay", "1").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(c.net_permission_force_relay);
+    assert_eq!(
+        c.apply_kv("startup_notify", "/bin/true").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.startup_notify.as_deref(), Some("/bin/true"));
+    assert_eq!(
+        c.apply_kv("startup_notify", "").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.startup_notify.as_deref(), Some("/bin/true"));
+    assert_eq!(
+        c.apply_kv("alert_notify", "/bin/false").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.alert_notify.as_deref(), Some("/bin/false"));
+    assert_eq!(c.apply_kv("alert_notify", "").unwrap(), ConfApply::Applied);
+    assert_eq!(c.alert_notify.as_deref(), Some("/bin/false"));
+    assert_eq!(
+        c.apply_kv("limit_cluster_size", "101").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.mempool.limit_cluster_size_kvb, Some(101));
+    assert_eq!(c.apply_kv("mock_time", "0").unwrap(), ConfApply::Applied);
+    assert_eq!(c.mock_time, Some(0));
+    assert!(c
+        .apply_kv("mock_time", "-1")
+        .unwrap_err()
+        .to_string()
+        .contains("mock_time must be >= 0"));
+    assert_eq!(c.mock_time, Some(0));
+    assert_eq!(
+        c.apply_kv("block_version", "4").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.block_version, Some(4));
+    assert_eq!(
+        c.apply_kv("block_min_tx_fee", "0.00001000").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.block_min_tx_fee_btc.as_deref(), Some("0.00001000"));
+    assert_eq!(
+        c.apply_kv("discover_from_peers", "1").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(c.listen.discover_from_peers);
+    assert_eq!(
+        c.apply_kv("block_filter_index", "1").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(c.block_filter_index);
+    assert_eq!(
+        c.apply_kv("persist_mempool", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(!c.mempool.persist);
+    assert_eq!(c.apply_kv("rest", "1").unwrap(), ConfApply::Applied);
+    assert!(c.rpc.rest);
+    assert_eq!(c.apply_kv("seed_node", "").unwrap(), ConfApply::Applied);
+    assert!(c.listen.seednodes.is_empty());
+    assert_eq!(
+        c.apply_kv("seed_node", "127.0.0.1:8333").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
+
+    let cr = c
+        .apply_kv("tor_control_password", "a\rb")
+        .unwrap_err()
+        .to_string();
+    assert!(cr.contains("CR"), "{cr}");
+    let nul = c
+        .apply_kv("tor_control_password", "a\0b")
+        .unwrap_err()
+        .to_string();
+    assert!(nul.contains("NUL") || nul.contains("CR"), "{nul}");
+
+    c.rpc.cookie_file = Some(std::path::PathBuf::from("/tmp/rpc.cookie"));
+    assert_eq!(
+        c.rpc_cookie_path().as_deref(),
+        Some(std::path::Path::new("/tmp/rpc.cookie"))
+    );
+
+    let ua = NodeConfig::default().subversion().unwrap();
+    assert!(ua.starts_with("/rbitcoin:"), "{ua}");
+    assert_ne!(ua, "");
+    assert_ne!(ua, "xyzzy");
+
+    let mut signet = NodeConfig::default();
+    signet.network = Network::Signet;
+    signet.apply_kv("signet_challenge", "51").unwrap();
+    assert_eq!(
+        signet.chain_params().unwrap().btc.pow_target_spacing,
+        600,
+        "custom signet without signet_block_time is 10 minutes"
+    );
+
+    let mut rest = NodeConfig::default().with_datadir(tmp());
+    rest.apply_kv("rest", "1").unwrap();
+    let err = rest.validate().unwrap_err().to_string();
+    assert!(err.contains("--rest needs --rpc or --rpc-listen"), "{err}");
+    rest.apply_kv("rpc", "1").unwrap();
+    rest.validate().expect("rest with unix rpc");
+
+    let sixty_four = "0123456789abcdef".repeat(4);
+    assert_eq!(sixty_four.len(), 64);
+    let work = parse_minimum_chain_work(&sixty_four).unwrap();
+    assert_eq!(work[0], 0x01);
+    assert_eq!(work[31], 0xef);
+
+    assert!(parse_connect_target("connect", "host name:8333").is_err());
+    assert!(parse_connect_target("connect", "host/name:8333").is_err());
+    match parse_connect_target("connect", "example.org:8333") {
+        Ok(ParsedConnect::Dns(h)) => assert_eq!(h, "example.org:8333"),
+        Ok(ParsedConnect::Addr(_)) => panic!("expected a dns connect target"),
+        Err(err) => panic!("{err}"),
+    }
+
+    let mut onion = NodeConfig::default();
+    let unspec = onion
+        .apply_kv("listen", "0.0.0.0:18445=onion")
+        .unwrap_err()
+        .to_string();
+    assert!(unspec.contains("specific IP"), "{unspec}");
+    let port0 = onion
+        .apply_kv("listen", "127.0.0.1:0=onion")
+        .unwrap_err()
+        .to_string();
+    assert!(port0.contains("nonzero port"), "{port0}");
+    onion.apply_kv("listen", "127.0.0.1:18444").unwrap();
+    let dup = onion
+        .apply_kv("listen", "127.0.0.1:18444=onion")
+        .unwrap_err()
+        .to_string();
+    assert!(dup.contains("Duplicate binding"), "{dup}");
+
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    let mut budget = NodeConfig::default();
+    assert_eq!(
+        budget
+            .apply_kv("store_read_budget", &max.to_string())
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(budget.store_read_budget, Some(max));
+    assert!(budget
+        .apply_kv("store_read_budget", &(max + 1).to_string())
+        .unwrap_err()
+        .to_string()
+        .contains("store_read_budget"));
+    assert!(budget
+        .apply_kv("store_read_budget", "-1")
+        .unwrap_err()
+        .to_string()
+        .contains("store_read_budget"));
+    let mut inflight = NodeConfig::default();
+    assert_eq!(
+        inflight
+            .apply_kv("esplora_max_inflight", &max.to_string())
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(inflight.esplora_max_inflight, max);
+
+    let mut trust = NodeConfig::default().with_datadir(tmp());
+    trust.listen.p2p = P2pListen::Off;
+    trust.listen.max_inbound = 0;
+    trust.listen.use_seeds = false;
+    trust.trust_peer_host = Some("peer.example".into());
+    trust.listen.connect_dns.push("peer.example".into());
+    trust.validate().expect("one matching DNS connect");
+    trust.listen.connect_dns.push("other.example".into());
+    let clash = trust.validate().unwrap_err().to_string();
+    assert!(clash.contains("trust-peer"), "{clash}");
+    trust.listen.connect_dns = vec!["other.example".into()];
+    let clash = trust.validate().unwrap_err().to_string();
+    assert!(clash.contains("trust-peer"), "{clash}");
+    trust.listen.connect_dns.clear();
+    trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
+    let clash = trust.validate().unwrap_err().to_string();
+    assert!(clash.contains("trust-peer"), "{clash}");
 }

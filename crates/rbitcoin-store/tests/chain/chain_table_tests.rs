@@ -59,6 +59,10 @@ fn confirmed_tx_height_header_txs_surface() {
         .unwrap();
     c.set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
         .unwrap();
+    assert!(
+        c.l2_resident_bytes() > 1,
+        "confirmed L2 image is more than a stub"
+    );
     assert_eq!(c.tip_height(), Some(Height(1)));
     assert_eq!(c.get(Height(0)).unwrap(), Some(Fk(1)));
     c.set_many(&rbitcoin_store::ClassCWrite::for_test(), &[])
@@ -108,6 +112,10 @@ fn confirmed_tx_height_header_txs_surface() {
     assert!(ht.get_range(Fk(1)).unwrap().is_none());
     ht.put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(100), 3)
         .unwrap();
+    assert!(
+        ht.l2_resident_bytes() > 1,
+        "header_txs L2 image is more than a stub"
+    );
     assert_eq!(ht.get_range(Fk(1)).unwrap(), Some((Fk(100), 3)));
     assert_eq!(
         ht.get_list(Fk(1)).unwrap().unwrap(),

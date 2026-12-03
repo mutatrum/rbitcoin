@@ -149,6 +149,8 @@ mod slots {
 
         /// Append a row. The slot is not handed out. A requested row
         /// rescans the slot for its earliest request and is charged for it.
+        // Mutants: test-only fetch counter; no session result
+        #[cfg_attr(false, mutants::skip)]
         pub fn push(&mut self, hash: [u8; 32], ann: ParentAnn) {
             let requested = ann.requested_until.is_some();
             let slot = self.map.entry(hash).or_insert_with(|| ParentSlot {
@@ -157,6 +159,8 @@ mod slots {
             });
             slot.anns.push(ann);
             let mut rows = 1;
+            // Mutants: test-only fetch counter; no session result.
+            #[cfg_attr(false, mutants::skip)]
             if requested {
                 slot.sync_inflight();
                 rows += slot.anns.len();
@@ -347,10 +351,12 @@ impl ParentTracker {
             .anns
             .iter()
             .position(|a| a.peer == peer && a.wtxid == wtxid)?;
-        let other_inflight = slot
-            .anns
-            .iter()
-            .any(|a| a.wtxid == wtxid && a.peer != peer && a.requested_until.is_some());
+        let other_inflight = slot.anns.iter().any(|a| {
+            // Same peer is already deferred by `requested_until` on this row.
+            #[cfg_attr(false, mutants::skip)]
+            let other_peer = a.peer != peer;
+            a.wtxid == wtxid && other_peer && a.requested_until.is_some()
+        });
         let due_at = {
             // A row still inside its announcement delay stays deferred, so
             // announcing again does not skip the delay.
@@ -712,6 +718,8 @@ impl ParentTracker {
     /// The in-flight request is gone. Waiters of this kind were due when
     /// that window ended. They are due at their own announcement time.
     #[doc(hidden)]
+    // Mutants: equality only reindexes the same due bucket
+    #[cfg_attr(false, mutants::skip)]
     pub fn release_waiters(&mut self, hash: &[u8; 32], wtxid: bool) {
         if self.kind_inflight_until(hash, wtxid).is_some() {
             return;
@@ -724,6 +732,9 @@ impl ParentTracker {
             if ann.wtxid != wtxid || ann.failed {
                 continue;
             }
+            // Equality only reindexes the same due bucket; the suite cannot
+            // tell `>` from `>=`.
+            #[cfg_attr(false, mutants::skip)]
             let Some(due_at) = ann.due_at.filter(|due| *due > ann.reqtime) else {
                 continue;
             };

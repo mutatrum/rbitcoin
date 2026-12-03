@@ -586,3 +586,38 @@ async fn p2p_v1_tx_inv_follows_wtxidrelay() {
         .await
         .expect("p2p_v1_tx_inv_follows_wtxidrelay wall");
 }
+
+fn v1_len_head(len: u32) -> Vec<u8> {
+    let mut head = Vec::with_capacity(24);
+    head.extend_from_slice(&Magic::REGTEST.to_bytes());
+    head.extend_from_slice(&rbitcoin_net::v2::command_to_12("ping"));
+    head.extend_from_slice(&len.to_le_bytes());
+    head.extend_from_slice(&[0u8; 4]);
+    head
+}
+
+/// Neighborhood of `V1Reader::check_head`: Core's 4_000_000-byte payload
+/// cap, which the wallet-sync v1 journey already frames.
+#[tokio::test]
+async fn v1_reader_accepts_max_payload_and_rejects_one_past() {
+    use rbitcoin_net::codec::MAX_PROTOCOL_MESSAGE_LENGTH;
+    use rbitcoin_net::error::NetError;
+    use rbitcoin_net::v1::V1Reader;
+
+    let over = v1_len_head((MAX_PROTOCOL_MESSAGE_LENGTH + 1) as u32);
+    let mut reader = V1Reader::new(over.as_slice());
+    match reader
+        .read_frame(Magic::REGTEST, |_| Ok(()))
+        .await
+        .unwrap_err()
+    {
+        NetError::MessageTooLarge(n) => assert_eq!(n, MAX_PROTOCOL_MESSAGE_LENGTH + 1),
+        other => panic!("one past the cap must be MessageTooLarge, got {other:?}"),
+    }
+
+    let at = v1_len_head(MAX_PROTOCOL_MESSAGE_LENGTH as u32);
+    let mut reader = V1Reader::new(at.as_slice());
+    if let Err(NetError::MessageTooLarge(_)) = reader.read_frame(Magic::REGTEST, |_| Ok(())).await {
+        panic!("a payload at the cap must be read")
+    }
+}

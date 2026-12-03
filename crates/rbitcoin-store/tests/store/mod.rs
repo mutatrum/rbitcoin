@@ -3339,3 +3339,72 @@ fn kill_first_start_finished_index_survives_reopen() {
     assert_eq!(s.get_tx_full(fk).unwrap().0.txid, txid);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Neighborhood of store fence / unsynced-head / prune / seqsigwit-present cells.
+#[test]
+fn store_fence_and_seqsigwit_cells() {
+    let empty = tmp();
+    assert!(!seqsigwit_files_present(empty.path()));
+    std::fs::write(empty.path().join("seqsigwit.body"), b"x").unwrap();
+    assert!(seqsigwit_files_present(empty.path()));
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    assert_eq!(s.fence_max_connected_fk(), 0);
+    assert!(s.height_fence_snapshot().is_empty());
+    assert_eq!(s.height_fence_run_count(), 0);
+    assert!(!s.prune_seqsigwit_mode());
+    s.set_prune_seqsigwit_mode(true);
+    assert!(s.prune_seqsigwit_mode());
+    s.set_prune_seqsigwit_mode(false);
+    s.clear_durable_seqsigwit().unwrap();
+    let recs = [
+        TxRecord {
+            txid: [0x11; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        TxRecord {
+            txid: [0x22; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+    ];
+    let coin = vec![InputRecord::coinbase(u32::MAX, vec![], vec![])];
+    let out = vec![OutputRecord::unspent(1, vec![0x51])];
+    let fks = s
+        .put_tx_full_batch_indexed(
+            &[
+                (recs[0].clone(), coin.clone(), out.clone()),
+                (recs[1].clone(), coin, out),
+            ],
+            true,
+        )
+        .unwrap();
+    let hdr = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [0u8; 32],
+        hash: [2u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let hfk = s.put_header(&hdr).unwrap();
+    s.header_txs
+        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], 2)
+        .unwrap();
+    s.height_fence_extend(Height(0), hfk).unwrap();
+    assert_eq!(s.height_fence_run_count(), 1);
+    assert!(!s.height_fence_snapshot().is_empty());
+    assert_eq!(s.fence_max_connected_fk(), fks[1].0);
+    let mut keys = [[0x11; 32], [0x22; 32], [0x33; 32]];
+    keys.sort();
+    let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
+    assert_eq!(hits.len(), 2);
+}

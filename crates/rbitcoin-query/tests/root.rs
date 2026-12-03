@@ -1547,6 +1547,10 @@ fn a_load_pack_drops_milestone_hashes_the_store_tip_passed() {
 #[allow(clippy::cognitive_complexity)] // one fixture, many helper arms
 #[test]
 fn index_mode_helpers_and_batch_helpers() {
+    assert_eq!(
+        Query::DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES,
+        256 * 1024 * 1024
+    );
     assert!(IndexMode::Direct.is_direct());
     assert!(!IndexMode::Direct.is_tip());
     assert!(IndexMode::Tip.is_tip());

@@ -7747,6 +7747,33 @@ fn rpc_active_leave_removes_by_id_not_last() {
     assert_eq!(names, vec!["fast".to_string()]);
 }
 
+/// Neighborhood of `RpcActive` length and `ERR_DESERIALIZATION`.
+#[test]
+fn rpc_active_len_and_deserialization_code() {
+    assert_eq!(ERR_DESERIALIZATION, -22);
+    let mut active = RpcActive::default();
+    assert!(active.is_empty());
+    assert_eq!(active.len(), 0);
+    let _a = active.enter("a");
+    let _b = active.enter("b");
+    assert_eq!(active.len(), 2);
+    assert!(!active.is_empty());
+}
+
+/// Neighborhood of mixed named JSON-RPC: a named miss falls through to
+/// positional when `args` is present.
+#[test]
+fn rpc_params_named_miss_falls_through_to_positional() {
+    let mixed = RpcParams::from_json(&json!({"args": ["from-pos"], "verbose": true})).unwrap();
+    assert_eq!(
+        mixed.get(0, "hexstring").and_then(|v| v.as_str()),
+        Some("from-pos")
+    );
+    assert_eq!(mixed.opt_bool(1, "verbose").unwrap(), Some(true));
+    let named_only = RpcParams::named(json!({"verbose": true}).as_object().unwrap().clone());
+    assert!(named_only.get(0, "hexstring").is_none());
+}
+
 #[test]
 fn testmempoolaccept_rbf_does_not_evict_conflict() {
     use bitcoin::absolute::LockTime;
@@ -10939,6 +10966,131 @@ fn submitblock_reads_each_spent_parent_once_and_only_its_spent_outputs() {
         ctx.query.store().txs.sample_reset_outputs_decoded(),
         3,
         "only the three spent outputs decoded"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Neighborhood of service bit names, addpeeraddress port, REST hex, and
+/// local-miner gate. getpeerinfo already lists named services.
+#[test]
+#[allow(clippy::cognitive_complexity)] // one RPC surface, many method arms
+fn rpc_surface_neighborhood_units() {
+    use rbitcoin_rpc::methods::mine::allow_local_miner;
+    use rbitcoin_rpc::methods::net::services_names;
+    use rbitcoin_rpc::methods::rest::{dispatch_rest, hex_body, rpc_to_rest, MAX_GETUTXOS};
+    use rbitcoin_rpc::server::{parse_jsonrpc_ver, JsonRpcVer};
+
+    assert_eq!(services_names(8), vec!["WITNESS"]);
+    assert_eq!(services_names(64), vec!["COMPACT_FILTERS"]);
+    assert_eq!(services_names(0x800), vec!["P2P_V2"]);
+    assert!(services_names(1 | 8 | 64 | 0x800).contains(&"WITNESS"));
+
+    let (ctx, dir) = ctx_empty();
+    let over = dispatch(&ctx, "addpeeraddress", vec![json!("1.2.3.4"), json!(65536)]).unwrap_err();
+    assert_eq!(over["code"], ERR_INVALID_PARAMS);
+    assert!(
+        over["message"].as_str().unwrap().contains("out of range"),
+        "{over}"
+    );
+    let max = dispatch(&ctx, "addpeeraddress", vec![json!("1.2.3.4"), json!(65535)]).unwrap_err();
+    assert!(
+        max["message"].as_str().unwrap().contains("addrman"),
+        "{max}"
+    );
+
+    let with_nl = hex_body("ab\n");
+    assert_eq!(with_nl.body, b"ab\n");
+    let added = hex_body("ab");
+    assert_eq!(added.body, b"ab\n");
+
+    for code in [ERR_INVALID_PARAMETER, ERR_INVALID_PARAMS, ERR_TYPE_ERROR] {
+        let reply = rpc_to_rest(rpc_error(code, "bad"));
+        assert_eq!(reply.status, axum::http::StatusCode::BAD_REQUEST, "{code}");
+    }
+    let not_found = rpc_to_rest(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "missing"));
+    assert_eq!(not_found.status, axum::http::StatusCode::NOT_FOUND);
+
+    assert!(allow_local_miner(&ctx));
+    let (mut signet, signet_dir) = ctx_empty();
+    signet.network = Network::Signet;
+    assert!(
+        !allow_local_miner(&signet),
+        "signet without an OP_TRUE hub is not a local miner"
+    );
+    let _ = std::fs::remove_dir_all(&signet_dir);
+
+    let tprv = parse_generateblock_output(&ctx, "wpkh(tprvDEAD/0h/1)").unwrap_err();
+    assert!(
+        rpc_message(&tprv).contains("Cannot derive script without private keys"),
+        "{tprv}"
+    );
+    let xprv = parse_generateblock_output(&ctx, "wpkh(xprvDEAD/0h/1)").unwrap_err();
+    assert!(
+        rpc_message(&xprv).contains("Cannot derive script without private keys"),
+        "{xprv}"
+    );
+    let unhardened = parse_generateblock_output(&ctx, "wpkh(tprvDEAD/0/1)").unwrap_err();
+    assert!(
+        rpc_message(&unhardened).contains("Invalid address or descriptor"),
+        "{unhardened}"
+    );
+
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    assert!(submit_reason_is_mutated(&genesis, "bad-txnmrklroot"));
+    assert!(submit_reason_is_mutated(&genesis, "bad-txns-duplicate"));
+    assert!(!submit_reason_is_mutated(&genesis, "high-hash"));
+
+    let zero = bitcoin::Work::from_be_bytes([0; 32]);
+    assert_eq!(work_to_f64(zero), 0.0);
+    let mut wbytes = [0u8; 32];
+    wbytes[31] = 1;
+    assert_eq!(work_to_f64(bitcoin::Work::from_be_bytes(wbytes)), 1.0);
+    wbytes[30] = 1;
+    assert_eq!(work_to_f64(bitcoin::Work::from_be_bytes(wbytes)), 257.0);
+
+    let empty_pkg = dispatch(&ctx, "submitpackage", vec![json!([])]).unwrap_err();
+    assert!(
+        rpc_message(&empty_pkg).contains("between 1 and"),
+        "{empty_pkg}"
+    );
+    let over_pkg = dispatch(&ctx, "submitpackage", vec![json!(vec!["00"; 26])]).unwrap_err();
+    assert!(
+        rpc_message(&over_pkg).contains("between 1 and"),
+        "{over_pkg}"
+    );
+    let at_max_pkg = dispatch(&ctx, "submitpackage", vec![json!(vec!["00"; 25])]).unwrap_err();
+    assert!(
+        !rpc_message(&at_max_pkg).contains("between 1 and"),
+        "{at_max_pkg}"
+    );
+
+    match parse_jsonrpc_ver(&json!({"jsonrpc": "2.0"})) {
+        Ok(JsonRpcVer::V2) => {}
+        Ok(JsonRpcVer::V1) => panic!("2.0 must be V2"),
+        Err((code, msg)) => panic!("{code} {msg}"),
+    }
+    match parse_jsonrpc_ver(&json!({"jsonrpc": "1.0"})) {
+        Ok(JsonRpcVer::V1) => {}
+        Ok(JsonRpcVer::V2) => panic!("1.0 must be V1"),
+        Err((code, msg)) => panic!("{code} {msg}"),
+    }
+    match parse_jsonrpc_ver(&json!({"jsonrpc": "2.1"})) {
+        Err((code, _)) => assert_eq!(code, -32600),
+        Ok(JsonRpcVer::V1 | JsonRpcVer::V2) => panic!("2.1 must be rejected"),
+    }
+
+    let dummy = "0000000000000000000000000000000000000000000000000000000000000000-0";
+    let too_many: Vec<&str> = std::iter::repeat_n(dummy, MAX_GETUTXOS + 1).collect();
+    let path = format!("/rest/getutxos/{}.json", too_many.join("/"));
+    let reply = dispatch_rest(&ctx, &path, "", &[]);
+    assert_eq!(reply.status, axum::http::StatusCode::BAD_REQUEST);
+    let at_max: Vec<&str> = std::iter::repeat_n(dummy, MAX_GETUTXOS).collect();
+    let path = format!("/rest/getutxos/{}.json", at_max.join("/"));
+    let reply = dispatch_rest(&ctx, &path, "", &[]);
+    assert!(
+        !String::from_utf8_lossy(&reply.body).contains("max outpoints exceeded"),
+        "{}",
+        String::from_utf8_lossy(&reply.body)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -75,12 +75,18 @@ fn sh_mphf_two_keys_get_and_miss() {
     assert_eq!(std::fs::metadata(val_path(&base)).unwrap().len(), 16);
     let h2 = MphfHead::open(&base).unwrap();
     assert_eq!(h2.g_bytes_resident(), 0);
+    let occ = h2.occ_bytes_resident();
     assert!(
-        h2.occ_bytes_resident() > 0 && h2.occ_bytes_resident() < 64,
-        "open must keep supers, not copy occ"
+        occ > 1 && occ < 64,
+        "open must keep supers, not copy occ, got {occ}"
     );
     assert_eq!(h2.get(&key(1)).unwrap().unwrap(), a);
     assert!(h2.get(&key(7)).unwrap().is_none());
+    std::fs::remove_file(val_path(&base)).unwrap();
+    assert!(!MphfHead::exists(&base), "mphf without val must not exist");
+    std::fs::write(val_path(&base), [0u8; 8]).unwrap();
+    std::fs::remove_file(mphf_path(&base)).unwrap();
+    assert!(!MphfHead::exists(&base), "val without mphf must not exist");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -218,6 +224,8 @@ fn val_window_spans_split_on_gap() {
         val_window_spans(&words, 8),
         vec![(0, 0), (1, 1), (10, 10), (11, 11)]
     );
+    assert_eq!(VAL_REWRITE_FULL_MAX, 512 * 1024 * 1024);
+    assert_eq!(VAL_REWRITE_WINDOW, 1024 * 1024);
 }
 
 #[test]

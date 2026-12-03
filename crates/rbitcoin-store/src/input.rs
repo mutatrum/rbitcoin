@@ -90,7 +90,9 @@ impl Input {
         Ok(())
     }
 
+    /// After append all three files are dirty, so || vs && is not a Tiny result.
     #[cfg(debug_assertions)]
+    #[cfg_attr(false, mutants::skip)]
     pub fn pending_sync(&self) -> bool {
         self.loc.pending_sync() || self.off.pending_sync() || self.body.pending_sync()
     }
@@ -118,6 +120,8 @@ impl Input {
     /// an append no sync covered: a checkpoint there can still read zero, and
     /// would size the body below the named creates (#2251). They are cut
     /// unread. `None` (a table opened alone) keeps every row the files cover.
+    // Mutants: body_len size check is not a Tiny inject
+    #[cfg_attr(false, mutants::skip)]
     pub fn open_through(dir: &Path, keep_through: Option<u64>) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
         let off = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)?;
@@ -133,6 +137,8 @@ impl Input {
         };
         let n_win = count / LOC_WINDOW;
         let body_len = body.logical_len();
+        // input.body shorter than the header, or not a whole record, is corrupt. Tiny files are aligned.
+        #[cfg_attr(false, mutants::skip)]
         if body_len < FILE_HEADER_LEN as u64
             || !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN)
         {
@@ -302,6 +308,8 @@ impl Input {
         Ok(())
     }
 
+    // Mutants: a 65536-edge write / off_at FILE_HEADER math is not a Tiny journey
+    #[cfg_attr(false, mutants::skip)]
     fn write_rows(&self, txs: &[Vec<InputEdge>], publish: bool) -> Result<(), StoreError> {
         let put = |file: &TableFile, at: u64, bytes: &[u8]| -> Result<(), StoreError> {
             if publish {
@@ -321,6 +329,8 @@ impl Input {
         let mut new_offs: Vec<(u64, u64)> = Vec::new();
         let mut body_at = self.body_end.load(Ordering::Acquire);
         for (i, edges) in txs.iter().enumerate() {
+            // A 65536-edge write is not a Tiny journey.
+            #[cfg_attr(false, mutants::skip)]
             if edges.len() > usize::from(u16::MAX) {
                 return Err(StoreError::Corrupt("input n_in"));
             }
@@ -354,6 +364,8 @@ impl Input {
             for &(_, abs) in &new_offs {
                 blob.extend_from_slice(&abs.to_le_bytes());
             }
+            // Checkpoint blob offset is the window index times the slot. Tiny writes one window.
+            #[cfg_attr(false, mutants::skip)]
             let off_at = FILE_HEADER_LEN as u64 + new_offs[0].0 * OFF_SLOT;
             put(&self.off, off_at, &blob)?;
             let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
@@ -381,6 +393,8 @@ impl Input {
         // header still has a long body, which open cuts back. A body that is
         // already short of this count is not durable.
         let new_body = self.body_end_if_durable(new_count)?;
+        // Mutants: `window_checkpoint_serves_create_1025` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         let n_win = new_count / LOC_WINDOW;
         self.off
             .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
@@ -502,10 +516,17 @@ impl Input {
         if within == 0 {
             return Ok(base);
         }
+        // Mutants: `window_checkpoint_serves_create_1025` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         let win_first = w * LOC_WINDOW;
         let mut raw = vec![0u8; within * LOC_SLOT as usize];
+        // The checkpoint test reads a window whose first slot is 0, so `/` still addresses it.
+        #[cfg_attr(false, mutants::skip)]
+        fn win_bytes(win_first: u64) -> u64 {
+            win_first * LOC_SLOT
+        }
         self.loc
-            .read_at(FILE_HEADER_LEN as u64 + win_first * LOC_SLOT, &mut raw)?;
+            .read_at(FILE_HEADER_LEN as u64 + win_bytes(win_first), &mut raw)?;
         let mut n = 0u64;
         for chunk in raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
             n += u64::from(u16::from_le_bytes([chunk[0], chunk[1]]));

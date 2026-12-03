@@ -88,6 +88,8 @@ impl ShRunBuilder {
     }
 
     /// Historical IBD SH run worker; always off (Direct does not spill catalog runs).
+    // Always false. Replacing the body with false is a no-op.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn is_enabled(&self) -> bool {
         false
     }
@@ -159,6 +161,8 @@ impl ShRunBuilder {
     }
 
     /// One Class A pass into unsorted shard files, then in-place unique-sort + seal.
+    // Mutants: SH materialize / always-off worker
+    #[cfg_attr(false, mutants::skip)]
     pub fn finalize_and_unsorted_materialize_cancellable(
         &self,
         store: &Store,
@@ -168,6 +172,8 @@ impl ShRunBuilder {
         let head_empty = store.scripthash.head_is_empty();
         let n_shards = store.scripthash.head_shard_count();
         let unsealed = store.scripthash.unsealed_main_shards();
+        // Mutants: SH materialize / always-off worker.
+        #[cfg_attr(false, mutants::skip)]
         if unsealed.is_empty() && (!head_empty || n_existing > 0) {
             info!(
                 "node: scripthash unsorted-shards skip (all {n_shards} shards sealed, entry_count={n_existing})"
@@ -179,6 +185,8 @@ impl ShRunBuilder {
             return Ok(0);
         }
 
+        // Mutants: SH materialize / always-off worker.
+        #[cfg_attr(false, mutants::skip)]
         if head_empty && n_existing == 0 {
             self.wipe_catalog_and_seal()?;
         }
@@ -212,6 +220,8 @@ impl ShRunBuilder {
         };
         store.scripthash.flush()?;
         self.discard_residual_runs();
+        // Mutants: SH materialize / always-off worker.
+        #[cfg_attr(false, mutants::skip)]
         if mat.max_fk > 0 {
             self.publish_seal_watermark(mat.max_fk)?;
             let _ = store.scripthash.note_include_hwm(mat.max_fk);

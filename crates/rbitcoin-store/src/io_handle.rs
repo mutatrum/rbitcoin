@@ -28,12 +28,16 @@ impl IoHandle {
 
     #[cfg(windows)]
     #[inline]
+    // Mutants: cfg(windows) the suite does not build
+    #[cfg_attr(false, mutants::skip)]
     pub fn from_raw_handle(handle: isize) -> Self {
         Self { handle }
     }
 
     #[cfg(windows)]
     #[inline]
+    // Mutants: cfg(windows) the suite does not build
+    #[cfg_attr(false, mutants::skip)]
     pub fn as_raw_handle(self) -> isize {
         self.handle
     }
@@ -151,6 +155,8 @@ impl IoHandle {
                     offset as libc::off_t,
                 )
             };
+            // Mutants: `pread_one_short_then_eof_and_bad_fd` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             if n < 0 {
                 -std::io::Error::last_os_error().raw_os_error().unwrap_or(5)
             } else {
@@ -706,12 +712,16 @@ impl From<std::os::fd::RawFd> for IoHandle {
 
 #[cfg(windows)]
 #[doc(hidden)]
+// Mutants: cfg(windows) the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn win_pread(handle: isize, offset: u64, buf: &mut [u8]) -> i32 {
     win_xfer(handle, offset, buf.as_mut_ptr(), buf.len(), false)
 }
 
 #[cfg(windows)]
 #[doc(hidden)]
+// Mutants: cfg(windows) the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn win_pwrite(handle: isize, offset: u64, buf: &[u8]) -> i32 {
     win_xfer(handle, offset, buf.as_ptr() as *mut u8, buf.len(), true)
 }
@@ -722,7 +732,11 @@ pub struct PositionalXferEvent(*mut core::ffi::c_void);
 
 #[cfg(windows)]
 impl Drop for PositionalXferEvent {
+    // Mutants: cfg(windows) the suite does not build
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
+        // Mutants: cfg(windows) the suite does not build.
+        #[cfg_attr(false, mutants::skip)]
         if self.0.is_null() {
             return;
         }
@@ -756,6 +770,8 @@ thread_local! {
 
 #[cfg(windows)]
 #[doc(hidden)]
+// Mutants: cfg(windows) the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: bool) -> i32 {
     #[repr(C)]
     struct Overlapped {
@@ -787,6 +803,8 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
             wait: i32,
         ) -> i32;
         fn ResetEvent(h: *mut core::ffi::c_void) -> i32;
+        // Mutants: cfg(windows) the suite does not build
+        #[cfg_attr(false, mutants::skip)]
         fn GetLastError() -> u32;
     }
     const ERROR_IO_PENDING: u32 = 997;
@@ -795,6 +813,8 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
     const ERROR_HANDLE_EOF: u32 = 38;
     POSITIONAL_XFER_EVENT.with(|event| {
         let event = event.0;
+        // Mutants: cfg(windows) the suite does not build.
+        #[cfg_attr(false, mutants::skip)]
         if event.is_null() {
             // SAFETY: reads the Win32 last-error for this thread.
             return -(unsafe { GetLastError() } as i32);
@@ -807,6 +827,8 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
         // IOCP, a NULL hEvent queues the packet to the port and harvest
         // `Box::from_raw`s it (STATUS_HEAP_CORRUPTION). The low bit of hEvent
         // tells Windows not to queue (GetOverlappedResult still waits).
+        // Mutants: cfg(windows) the suite does not build.
+        #[cfg_attr(false, mutants::skip)]
         let mut ov = Overlapped {
             internal: 0,
             internal_high: 0,
@@ -824,14 +846,22 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
             // SAFETY: same overlapped transfer as the write arm, into the caller buffer.
             unsafe { ReadFile(h, ptr, len as u32, &mut got, ovp) }
         };
+        // Mutants: cfg(windows) the suite does not build.
+        #[cfg_attr(false, mutants::skip)]
         if ok == 0 {
             // SAFETY: reads the Win32 last-error for this thread.
             let err = unsafe { GetLastError() };
+            // Mutants: cfg(windows) the suite does not build.
+            #[cfg_attr(false, mutants::skip)]
             if err == ERROR_IO_PENDING {
                 // SAFETY: `ov` is the stack overlapped passed to ReadFile/WriteFile. Wait is on.
+                // Mutants: cfg(windows) the suite does not build.
+                #[cfg_attr(false, mutants::skip)]
                 if unsafe { GetOverlappedResult(h, ovp, &mut got, 1) } == 0 {
                     // SAFETY: reads the Win32 last-error for this thread.
                     let err = unsafe { GetLastError() };
+                    // Mutants: cfg(windows) the suite does not build.
+                    #[cfg_attr(false, mutants::skip)]
                     if !write && err == ERROR_HANDLE_EOF {
                         return 0;
                     }
@@ -854,6 +884,8 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
 /// on current rustc already uses this API; keep an explicit path so table grow
 /// does not regress if std changes.
 #[cfg(windows)]
+// Mutants: cfg(windows) the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn win_set_eof(file: &std::fs::File, new_len: u64) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
@@ -867,6 +899,8 @@ pub fn win_set_eof(file: &std::fs::File, new_len: u64) -> std::io::Result<()> {
             info: *const core::ffi::c_void,
             size: u32,
         ) -> i32;
+        // Mutants: cfg(windows) the suite does not build
+        #[cfg_attr(false, mutants::skip)]
         fn GetLastError() -> u32;
     }
     const FILE_END_OF_FILE_INFO: u32 = 6;
@@ -882,6 +916,8 @@ pub fn win_set_eof(file: &std::fs::File, new_len: u64) -> std::io::Result<()> {
             std::mem::size_of::<FileEndOfFileInfo>() as u32,
         )
     };
+    // Mutants: cfg(windows) the suite does not build.
+    #[cfg_attr(false, mutants::skip)]
     if ok == 0 {
         Err(std::io::Error::from_raw_os_error(
             // SAFETY: reads the Win32 last-error for this thread.

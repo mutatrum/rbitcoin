@@ -71,6 +71,16 @@ fn pwrite_batch_fail_unfilled_is_not_success() {
     assert_eq!(ops[0].result, -5);
     ops[0].result = 4;
     assert!(finish_pwrite_wave(&mut ops));
+    ops[0].result = -1;
+    assert!(
+        !finish_pwrite_wave(&mut ops),
+        "a negative result is a failed wave"
+    );
+    ops[0].result = 0;
+    assert!(
+        finish_pwrite_wave(&mut ops),
+        "a completed nonempty write of zero bytes is not errno"
+    );
 }
 
 /// Dense surface: empty ops, empty bufs, multi-worker fallback,
@@ -80,6 +90,25 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
     let _ = io_uring_enabled(); // may probe once
     let w = bulk_io_workers();
     assert!(w >= 1);
+    if std::env::var_os("RBITCOIN_BULK_IO_WORKERS").is_none()
+        && std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            > 1
+    {
+        assert!(
+            w >= 2,
+            "workers follow available_parallelism on a multi-core host, got {w}"
+        );
+    }
+    if session_wanted(parse_io_token())
+        && rbitcoin_store::uring_session::UringSession::try_open(32).is_ok()
+    {
+        assert!(
+            io_uring_enabled(),
+            "a session that opens must latch the probe on"
+        );
+    }
 
     pread_batch(&mut []);
     pwrite_batch(&mut []);
@@ -109,6 +138,29 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
     }];
     pread_batch(&mut ops);
     assert_eq!(ops[0].result, 0);
+
+    let mut mixed_empty = [];
+    let mut mixed_got = [0u8; 8];
+    {
+        let mut mixed = [
+            ReadOp {
+                fd,
+                offset: 0,
+                buf: &mut mixed_empty[..],
+                result: i32::MIN,
+            },
+            ReadOp {
+                fd,
+                offset: 16,
+                buf: &mut mixed_got[..],
+                result: i32::MIN,
+            },
+        ];
+        pread_batch(&mut mixed);
+        assert_eq!(mixed[0].result, 0);
+        assert_eq!(mixed[1].result, 8);
+    }
+    assert_eq!(&mixed_got, &data[16..24]);
 
     let mut wops = [WriteOp {
         fd,
@@ -145,6 +197,99 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
     };
     pread_one(&mut ro);
     assert_eq!(ro.result, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A short first pread then EOF uses `offset + got` for the second syscall.
+/// A bad fd is negated errno (`n < 0`), not a zero-length success.
+#[test]
+fn pread_one_short_then_eof_and_bad_fd() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-bulk-short-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let short = dir.join("short");
+    {
+        let mut sf = std::fs::File::create(&short).unwrap();
+        sf.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        sf.flush().unwrap();
+    }
+    let sf = std::fs::File::open(&short).unwrap();
+    let sfd = rbitcoin_store::io_handle::IoHandle::from_file(&sf);
+    let mut span0 = [0xFFu8; 16];
+    let mut r0 = ReadOp {
+        fd: sfd,
+        offset: 0,
+        buf: &mut span0,
+        result: i32::MIN,
+    };
+    pread_one(&mut r0);
+    assert_eq!(r0.result, 8, "offset 0 then EOF must not reread the file");
+    assert_eq!(&span0[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mid = dir.join("mid");
+    {
+        let mut mf = std::fs::File::create(&mid).unwrap();
+        let bytes: Vec<u8> = (0u8..18).collect();
+        mf.write_all(&bytes).unwrap();
+        mf.flush().unwrap();
+    }
+    let mf = std::fs::File::open(&mid).unwrap();
+    let mfd = rbitcoin_store::io_handle::IoHandle::from_file(&mf);
+    let mut span1 = [0xFFu8; 16];
+    let mut r1 = ReadOp {
+        fd: mfd,
+        offset: 10,
+        buf: &mut span1,
+        result: i32::MIN,
+    };
+    pread_one(&mut r1);
+    assert_eq!(
+        r1.result, 8,
+        "offset 10 then EOF must not rewind into the file"
+    );
+    assert_eq!(&span1[..8], &[10, 11, 12, 13, 14, 15, 16, 17]);
+
+    #[cfg(unix)]
+    {
+        let bad = IoHandle::from_raw_fd(-1);
+        let mut bbuf = [0u8; 4];
+        let mut bad_read = ReadOp {
+            fd: bad,
+            offset: 0,
+            buf: &mut bbuf,
+            result: i32::MIN,
+        };
+        pread_one(&mut bad_read);
+        assert!(
+            bad_read.result < 0,
+            "pread on a closed fd is negated errno, got {}",
+            bad_read.result
+        );
+        let payload = [1u8, 2, 3, 4];
+        let mut bad_write = WriteOp {
+            fd: bad,
+            offset: 0,
+            buf: &payload,
+            result: i32::MIN,
+        };
+        pwrite_one(&mut bad_write);
+        assert!(
+            bad_write.result < 0,
+            "pwrite on a closed fd is negated errno, got {}",
+            bad_write.result
+        );
+        let n = bad.pread(0, &mut bbuf);
+        assert!(n < 0, "IoHandle::pread on fd -1 is negated errno, got {n}");
+        let n = bad.pwrite(0, &payload);
+        assert!(n < 0, "IoHandle::pwrite on fd -1 is negated errno, got {n}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -519,12 +664,36 @@ fn pwrite_batch_roundtrip_tmpfile() {
     for op in &ops {
         assert!(op.result >= 50, "result={}", op.result);
     }
+    let empty_w = [];
+    let d3 = [9u8; 8];
+    {
+        let mut mixed = [
+            WriteOp {
+                fd,
+                offset: 0,
+                buf: &empty_w[..],
+                result: i32::MIN,
+            },
+            WriteOp {
+                fd,
+                offset: 200,
+                buf: &d3[..],
+                result: i32::MIN,
+            },
+        ];
+        pwrite_batch(&mut mixed);
+        assert_eq!(mixed[0].result, 0);
+        assert_eq!(mixed[1].result, 8);
+    }
     let mut got = vec![0u8; 150];
     let n = fd.pread(0, &mut got);
     assert_eq!(n, 150);
     assert_eq!(&got[0..50], &d0[..]);
     assert_eq!(&got[50..100], &d1[..]);
     assert_eq!(&got[100..150], &d2[..]);
+    let mut tail = [0u8; 8];
+    assert_eq!(fd.pread(200, &mut tail), 8);
+    assert_eq!(&tail, &d3[..]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

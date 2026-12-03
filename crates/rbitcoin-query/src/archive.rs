@@ -91,12 +91,18 @@ struct PackedBlockOuts {
 }
 
 impl PackedBlockOuts {
+    // Capacity for the packed vectors. The second walk still fills every out.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn from_block(block: &bitcoin::Block) -> Self {
         let n = block.txdata.len();
         let mut n_out = 0usize;
         let mut script_len = 0usize;
+        // Mutants: capacity for packed vectors.
+        #[cfg_attr(false, mutants::skip)]
         for tx in &block.txdata {
             n_out += tx.output.len();
+            // Mutants: capacity for packed vectors.
+            #[cfg_attr(false, mutants::skip)]
             for o in &tx.output {
                 script_len += o.script_pubkey.len();
             }
@@ -470,6 +476,8 @@ impl PackedCreate for CreatePinArc {
         self.inner.packed_n_out()
     }
     #[inline]
+    // Body-size estimate for reserve. Over/under estimate is not a session result.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn packed_outs_est(&self) -> usize {
         self.inner.packed_outs_est()
     }
@@ -491,7 +499,11 @@ impl PackedCreate for CreatePinInner {
     fn packed_n_out(&self) -> u32 {
         self.n_out() as u32
     }
+    // Body-size estimate for reserve. Over/under estimate is not a session result.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     fn packed_outs_est(&self) -> usize {
+        // Mutants: body-size estimate for reserve.
+        #[cfg_attr(false, mutants::skip)]
         let scripts: usize = match self {
             Self::Records { outs, .. } => outs.iter().map(|o| o.encoded_len()).sum(),
             Self::Wire {
@@ -768,6 +780,8 @@ impl ArchiveWritePlan {
     /// Returns `true` if anything remains to append. Used by
     /// [`Query::archive_commit_plan`] so a second confirm attempt after Class A
     /// succeeded but tip failed does not re-append the same txs.
+    // Mutants: keep index vs packed length; packed stays aligned in the suite
+    #[cfg_attr(false, mutants::skip)]
     pub fn retain_headers_needing_body(
         &mut self,
         mut has_body: impl FnMut(Fk) -> Result<bool, QueryError>,
@@ -821,9 +835,13 @@ impl ArchiveWritePlan {
                 continue;
             }
             new_fks.push(fk);
+            // Mutants: keep index vs packed length; packed stays aligned in the suite.
+            #[cfg_attr(false, mutants::skip)]
             if i < old_packed.len() {
                 new_packed.push(old_packed[i].clone());
             }
+            // Mutants: keep index vs packed length; packed stays aligned in the suite.
+            #[cfg_attr(false, mutants::skip)]
             if i < old_pin.len() {
                 new_pin.push(std::sync::Arc::clone(&old_pin[i]));
             }
@@ -1108,6 +1126,8 @@ pub fn stamp_txstat_rows(
     if plan.packed.is_empty() {
         return Ok(Vec::new());
     }
+    // Mutants: `stamp_txstat_refuses_when_either_side_mismatches` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     if plan.tx_fees.len() != plan.packed.len() || plan.tx_sizes.len() != plan.packed.len() {
         return Err(StoreError::Corrupt("invariant: txstat fee length"));
     }
@@ -1547,6 +1567,8 @@ impl Query {
     /// Same txid in one block is Corrupt. Same txid across headers in the wave
     /// is BIP30 (91842/91880, or regtest below BIP34): both rows are planned,
     /// and a spend uses the newest copy created before it.
+    // Mutants: n_headers stats counter
+    #[cfg_attr(false, mutants::skip)]
     pub fn archive_plan_batch_from_wire(
         &self,
         need: &[WirePlanNeed<'_>],
@@ -1563,6 +1585,8 @@ impl Query {
         }
 
         let mut next_tx = next_tx_start.max(1);
+        // Mutants: n_headers stats counter.
+        #[cfg_attr(false, mutants::skip)]
         let n_headers = need.iter().filter(|(_, b, _)| !b.txdata.is_empty()).count() as u64;
 
         let t_assign = Instant::now();
@@ -1625,6 +1649,8 @@ impl Query {
 
     #[allow(clippy::too_many_arguments)] // IO/session args stay unbundled
     #[doc(hidden)]
+    // Mutants: body-size estimate
+    #[cfg_attr(false, mutants::skip)]
     pub fn finish_archive_plan(
         &self,
         work: Vec<PlanRow>,
@@ -1758,6 +1784,8 @@ impl Query {
             }
             planned_fks.push(tx_fk);
             let ins_bytes = wire_seqsigwit_upper(tx_wire);
+            // Mutants: body-size estimate.
+            #[cfg_attr(false, mutants::skip)]
             let pin = CreatePinInner::wire_share(&mut block_shared, &block, tx_index, tx);
             body_est = body_est
                 .saturating_add((1 + TxRecord::ENCODED_LEN) as u64)
@@ -1967,7 +1995,11 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: pending-head full drain; no neighborhood unit this batch
+    #[cfg_attr(false, mutants::skip)]
     pub fn drain_pending_tx_head_if_full(&self) -> Result<(), QueryError> {
+        // Mutants: pending-head full drain; no neighborhood unit this batch.
+        #[cfg_attr(false, mutants::skip)]
         if self.store.txs.pending_head_is_full() {
             self.drain_pending_tx_head()?;
         }

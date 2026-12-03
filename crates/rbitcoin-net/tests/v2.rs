@@ -905,3 +905,86 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
         encode_v2_contents(NetworkMessage::Block(genesis_block(Network::Regtest))).unwrap()
     );
 }
+
+/// Neighborhood of BIP324 encode/parse: inv and locator caps, an unknown
+/// command, a payload at Core's 4_000_000-byte limit, and the 12-byte
+/// command terminator.
+#[test]
+fn v2_encode_parse_caps_and_unknown_command() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::p2p::message::CommandString;
+    use bitcoin::p2p::message_blockdata::{GetBlocksMessage, GetHeadersMessage, Inventory};
+    use bitcoin::{BlockHash, Txid};
+    use rbitcoin_net::codec::{MAX_INV_SIZE, MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH};
+
+    let hash = BlockHash::from_byte_array([7u8; 32]);
+    let tx = Inventory::Transaction(Txid::all_zeros());
+    encode_v2_contents(NetworkMessage::Inv(vec![tx; MAX_INV_SIZE])).unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::Inv(vec![tx; MAX_INV_SIZE + 1])),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_INV_SIZE + 1
+    ));
+    encode_v2_contents(NetworkMessage::GetData(vec![tx; MAX_INV_SIZE])).unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetData(vec![tx; MAX_INV_SIZE + 1])),
+        Err(NetError::MessageTooLarge(_))
+    ));
+
+    let loc_ok = vec![hash; MAX_LOCATOR_SZ];
+    let loc_over = vec![hash; MAX_LOCATOR_SZ + 1];
+    encode_v2_contents(NetworkMessage::GetHeaders(GetHeadersMessage::new(
+        loc_ok.clone(),
+        hash,
+    )))
+    .unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetHeaders(GetHeadersMessage::new(
+            loc_over.clone(),
+            hash,
+        ))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_LOCATOR_SZ + 1
+    ));
+    encode_v2_contents(NetworkMessage::GetBlocks(GetBlocksMessage::new(
+        loc_ok, hash,
+    )))
+    .unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetBlocks(GetBlocksMessage::new(
+            loc_over, hash,
+        ))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_LOCATOR_SZ + 1
+    ));
+
+    let cmd = CommandString::try_from("xyzzy").expect("command");
+    let contents = encode_v2_contents(NetworkMessage::Unknown {
+        command: cmd,
+        payload: vec![],
+    })
+    .unwrap();
+    assert_eq!(contents[0], 0);
+    assert_eq!(&contents[1..6], b"xyzzy");
+
+    let mut huge = vec![0u8; 1 + MAX_PROTOCOL_MESSAGE_LENGTH];
+    huge[0] = 18;
+    parse_v2_contents(signet_magic(), &huge).unwrap();
+    huge.push(0);
+    assert!(matches!(
+        parse_v2_contents(signet_magic(), &huge),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_PROTOCOL_MESSAGE_LENGTH + 1
+    ));
+
+    let over_body = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from("xyzzy").expect("command"),
+        payload: vec![0u8; MAX_PROTOCOL_MESSAGE_LENGTH + 1],
+    });
+    assert!(matches!(over_body, Err(NetError::MessageTooLarge(_))));
+    // Equality with the cap is a legal body. `>` to `>=` rejects it.
+    let at_cap = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from("xyzzy").expect("command"),
+        payload: vec![0u8; MAX_PROTOCOL_MESSAGE_LENGTH],
+    });
+    assert!(at_cap.is_ok(), "{at_cap:?}");
+
+    let verack = command_to_12("verack");
+    assert_eq!(command_from_12(&verack).unwrap(), "verack");
+}

@@ -287,6 +287,8 @@ confirm_window! {
 }
 
 impl ConfirmWindow {
+    // Window nanoseconds are a perf meter. The suite does not assert the sum.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn write_phases_sum_ns(&self) -> u64 {
         self.arch_write_reserve_ns
             .saturating_add(self.arch_write_body_ns)
@@ -296,6 +298,8 @@ impl ConfirmWindow {
             .saturating_add(self.arch_write_flush_ns)
     }
 
+    // Window nanoseconds are a perf meter. The suite does not assert the sum.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn resolve_ns(&self) -> u64 {
         self.arch_prep_inflight_ns
             .saturating_add(self.arch_prep_head_fk_ns)
@@ -313,7 +317,11 @@ impl ConfirmStats {
     }
 
     #[inline]
+    // SH part nanoseconds are a perf meter. Zero is a no-op add.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn add_sh_part(&self, part: &AtomicU64, ns: u64) {
+        // Mutants: perf meter.
+        #[cfg_attr(false, mutants::skip)]
         if ns == 0 {
             return;
         }

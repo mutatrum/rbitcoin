@@ -174,3 +174,53 @@ fn sorted_idx_roundtrip_and_short_file() {
         Ok(_) => panic!("a truncated idx entry opened"),
     }
 }
+
+/// Sorted idx samples one key per 170-rec page. `i < recs.len()` vs `<=` only
+/// differs when `recs.len()` is a multiple of the page.
+#[test]
+fn sorted_head_write_idx_lands_on_page_boundary() {
+    let path = tmp();
+    let n = SH_SORTED_RECS_PER_PAGE as u32;
+    let h = SortedHead::write(&path, &recs(n)).unwrap();
+    assert_eq!(h.count, u64::from(n));
+    assert_eq!(h.idx.len(), 1, "exactly one page of recs is one idx row");
+    assert_eq!(
+        h.get(&key_of(0)).unwrap().unwrap().inline_fks(),
+        vec![Fk(1)]
+    );
+    assert_eq!(
+        h.get(&key_of(n - 1)).unwrap().unwrap().inline_fks(),
+        vec![Fk(u64::from(n))]
+    );
+    let h2 = SortedHead::write(path.with_extension("plus"), &recs(n + 1)).unwrap();
+    assert_eq!(h2.idx.len(), 2, "one past a page opens a second idx row");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(idx_path(&path));
+    let _ = std::fs::remove_file(fuse_path(&path));
+}
+
+#[test]
+fn pread_file_empty_is_zero_not_error() {
+    let path = tmp();
+    std::fs::write(&path, b"").unwrap();
+    let f = std::fs::File::open(&path).unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(pread_file(&f, 0, &mut buf).unwrap(), 0);
+    #[cfg(unix)]
+    {
+        let dir = path.parent().unwrap();
+        let d = std::fs::File::open(dir).unwrap();
+        assert!(pread_file(&d, 0, &mut buf).is_err());
+    }
+}
+
+#[test]
+fn read_idx_exact_header_with_zero_rows() {
+    let path = tmp();
+    let mut hdr = vec![0u8; IDX_HEADER_LEN];
+    hdr[0..4].copy_from_slice(IDX_MAGIC);
+    hdr[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
+    hdr[6..10].copy_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, &hdr).unwrap();
+    assert!(read_idx(&path).unwrap().is_empty());
+}

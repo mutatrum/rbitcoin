@@ -29,6 +29,12 @@ fn key16_identity_hasher_is_xor_of_u64_halves() {
     let mut h2 = Key16IdentityHasher::default();
     k.hash(&mut h2);
     assert_eq!(h.finish(), h2.finish());
+    let mut w = Key16IdentityHasher::default();
+    w.write_u64(KEY16_LEN as u64);
+    assert_eq!(w.finish(), 0, "write_u64 of KEY16_LEN is a no-op");
+    w.write_u64(KEY16_LEN as u64 + 1);
+    assert_eq!(w.finish(), KEY16_LEN as u64 + 1);
+    assert_eq!(CLASS_A_CHUNK_FKS, 65536);
 }
 
 #[test]
@@ -37,6 +43,12 @@ fn key16_identity_try_insert_first_second_third_is_pack8_word() {
     let k = prefix_key(1);
     insert_key_pack(&mut map, k, Fk(10));
     assert_eq!(map.get(&k).copied(), Some(10));
+    insert_key_word(&mut map, k, 10);
+    assert_eq!(
+        map.get(&k).copied(),
+        Some(10),
+        "same-word repeat must keep the single"
+    );
     insert_key_pack(&mut map, k, Fk(11));
     assert_eq!(map.get(&k).copied(), Some(0));
     insert_key_pack(&mut map, k, Fk(12));
@@ -67,6 +79,9 @@ fn flush_collect_tally_matches_per_item_and_skips_zeros() {
         per: vec![3, 0],
     };
     flush_collect_tally(&mut batch, &batch_recs, Some(&batch_hits), Some(&batch_per));
+    assert_eq!(recs.load(Ordering::Relaxed), 3);
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    assert_eq!(per[0].load(Ordering::Relaxed), 3);
     assert_eq!(
         recs.load(Ordering::Relaxed),
         batch_recs.load(Ordering::Relaxed)
@@ -603,6 +618,17 @@ fn fold_posts_spill_bytes_reads_key_count_and_refuses_short() {
         }
         other => panic!("header without keys must truncate, got {other:?}"),
     }
+    let mut key_only = bytes[..POSTS_SPILL_HDR].to_vec();
+    key_only.extend_from_slice(&[0u8; KEY16_LEN]);
+    match fold_posts_spill_bytes(&mut PostPackMap::default(), &key_only) {
+        Err(StoreError::Corrupt(m)) => {
+            assert!(
+                m.contains("uleb"),
+                "a full key16 leftover is a uleb miss, got {m}"
+            );
+        }
+        other => panic!("key16 without uleb must not look truncated, got {other:?}"),
+    }
     match fold_posts_spill_bytes(&mut PostPackMap::default(), &bytes[..POSTS_SPILL_HDR - 1]) {
         Err(StoreError::Corrupt(m)) => {
             assert!(m.contains("wipe store/scripthash.unsorted"), "{m}");
@@ -656,5 +682,77 @@ fn phase_done_reads_the_last_fk_and_ignores_a_short_file() {
     assert_eq!(unsorted_done_last_fk(&dir, 2), None);
     std::fs::write(&path, b"SHKEYS02").unwrap();
     assert_eq!(unsorted_done_last_fk(&dir, 2), None);
+    write_phase_done(&dir, POST_DONE_NAME, POST_DONE_MAGIC, 7, &[]).unwrap();
+    let empty = read_phase_done(&dir, POST_DONE_NAME, POST_DONE_MAGIC, 0).unwrap();
+    assert_eq!(empty.last_fk, 7);
+    assert!(empty.counts.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_spill_seq_is_six_digits() {
+    assert_eq!(parse_spill_seq("000000"), Some(0));
+    assert_eq!(parse_spill_seq("000042"), Some(42));
+    assert_eq!(parse_spill_seq("12345"), None);
+    assert_eq!(parse_spill_seq("1234567"), None);
+    assert_eq!(parse_spill_seq("00000a"), None);
+}
+
+#[test]
+fn fks_strictly_increasing_rejects_equal_pair() {
+    assert!(fks_strictly_increasing(&[1, 2, 9]));
+    assert!(!fks_strictly_increasing(&[1, 1]));
+    assert!(!fks_strictly_increasing(&[4, 3]));
+    assert!(fks_strictly_increasing(&[7]));
+}
+
+/// Linear merge neighborhood: both runs, equals collapse, leftover tail.
+#[test]
+fn merge_sorted_unique_fks_collapses_equals_and_tails() {
+    let mut dst = vec![1u64, 3, 8];
+    merge_sorted_unique_fks(&mut dst, vec![2, 3, 9]);
+    assert_eq!(dst, vec![1, 2, 3, 8, 9]);
+    let mut only_dst = vec![4u64, 5];
+    merge_sorted_unique_fks(&mut only_dst, vec![]);
+    assert_eq!(only_dst, vec![4, 5]);
+    let mut only_src = vec![];
+    merge_sorted_unique_fks(&mut only_src, vec![1, 1, 2]);
+    assert_eq!(only_src, vec![1, 2]);
+}
+
+#[test]
+fn any_unsorted_keys_file_or_dir() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-any-keys").expect("temp");
+    assert!(!any_unsorted_keys(dir.path(), 1));
+    let file = unsorted_keys_path(dir.path(), 0);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"x").unwrap();
+    assert!(any_unsorted_keys(dir.path(), 1));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(any_unsorted_keys(dir.path(), 1));
+}
+
+#[test]
+fn chunk_ranges_empty_when_last_before_first() {
+    assert!(chunk_ranges(5, 4, 10).is_empty());
+    assert_eq!(chunk_ranges(5, 5, 10), vec![(5, 5)]);
+    assert_eq!(chunk_ranges(1, 10, CLASS_A_CHUNK_FKS), vec![(1, 10)]);
+}
+
+#[test]
+fn sh_extract_workers_honors_env() {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
+    std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", "4");
+    assert_eq!(sh_extract_workers(), 4);
+    assert_eq!(unsorted_collect_workers(), 4);
+    assert_eq!(unsorted_pack_workers(), 4);
+    std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", "0");
+    assert_eq!(sh_extract_workers(), 1);
+    match prev {
+        Some(v) => std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", v),
+        None => std::env::remove_var("RBITCOIN_SH_MERGE_WORKERS"),
+    }
 }

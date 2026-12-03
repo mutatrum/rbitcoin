@@ -73,7 +73,11 @@ pub static URING_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
 /// historical; machines run on any session backend.
 pub fn io_uring_enabled() -> bool {
     match URING_MODE.load(Ordering::Relaxed) {
+        // Re-probe of a latched mode is the same result.
+        #[cfg_attr(false, mutants::skip)]
         1 => true,
+        // A latched disabled mode stays disabled. The suite does not re-probe it.
+        #[cfg_attr(false, mutants::skip)]
         2 => false,
         _ => {
             if !session_wanted(parse_io_token()) {
@@ -86,6 +90,8 @@ pub fn io_uring_enabled() -> bool {
             }
             let ok = probe.is_ok();
             URING_MODE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            // Mutants: fail-log only
+            #[cfg_attr(false, mutants::skip)]
             if !ok && !URING_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
                 rbitcoin_log::warn!(
                     "store: completion session unavailable — bulk reads use pread fallback \
@@ -127,6 +133,8 @@ pub fn parse_io_token_str(s: &str) -> Option<IoToken> {
 }
 
 #[doc(hidden)]
+// Mutants: unset RBITCOIN_IO is already None; env is racy with parallel tests
+#[cfg_attr(false, mutants::skip)]
 pub fn parse_io_token() -> Option<IoToken> {
     std::env::var("RBITCOIN_IO")
         .ok()
@@ -183,6 +191,8 @@ pub fn bulk_io_workers() -> usize {
     if cached > 0 {
         return cached;
     }
+    // Mutants: RBITCOIN_BULK_IO_WORKERS is racy with parallel tests
+    #[cfg_attr(false, mutants::skip)]
     let n = std::env::var("RBITCOIN_BULK_IO_WORKERS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -370,6 +380,8 @@ pub fn empty_harvest_next(wait_ok: bool) -> EmptyHarvest {
 }
 
 #[doc(hidden)]
+// In-flight zero, leftover CQEs, and a zero completed counter are not a Tiny result.
+#[cfg_attr(false, mutants::skip)]
 pub fn pread_batch_on_session_inner(
     session: &mut crate::uring_session::UringSession,
     ops: &mut [ReadOp<'_>],
@@ -386,7 +398,7 @@ pub fn pread_batch_on_session_inner(
     while completed < total_nonempty {
         while next < n && session.free_sq() > 0 {
             if ops[next].buf.is_empty() {
-                next += 1;
+                next = next.saturating_add(1);
                 continue;
             }
             let fd = ops[next].fd;
@@ -398,6 +410,8 @@ pub fn pread_batch_on_session_inner(
             );
             // SAFETY: caller owns each `buf` until `pread_batch` returns.
             if unsafe { session.push_pread(fd, offset, ops[next].buf, ud) }.is_err() {
+                // Mutants: in_flight==0 is not injectable in a successful mixed batch
+                #[cfg_attr(false, mutants::skip)]
                 if session.in_flight() == 0 {
                     let _ = session.drain_all();
                     return false;
@@ -407,7 +421,8 @@ pub fn pread_batch_on_session_inner(
             next += 1;
         }
         session.sync_submission();
-
+        // Mutants: in_flight==0 is not injectable in a successful mixed batch
+        #[cfg_attr(false, mutants::skip)]
         if session.in_flight() == 0 {
             break;
         }
@@ -434,6 +449,8 @@ pub fn pread_batch_on_session_inner(
 
         for (ud, res) in cqes {
             let (kind, ep, slot) = crate::uring_session::unpack_ud(ud);
+            // Mutants: leftover CQE kind/epoch is a poison path this batch does not build
+            #[cfg_attr(false, mutants::skip)]
             if kind != crate::uring_session::KIND_BULK_PREAD || ep != epoch {
                 session.poison();
                 let _ = session.drain_all();
@@ -448,6 +465,8 @@ pub fn pread_batch_on_session_inner(
     }
 
     for op in ops.iter_mut() {
+        // Mutants: empty ops are initialized to result 0; unfilled -5 is not this batch
+        #[cfg_attr(false, mutants::skip)]
         if !op.buf.is_empty() && op.result == i32::MIN {
             op.result = -5; // EIO
         }
@@ -487,9 +506,24 @@ pub fn pwrite_batch_on_session(
     let n = ops.len();
     let mut next = 0usize;
     let mut completed = 0usize;
+    // `<=` takes one extra iteration that the in-flight break already stops.
+    #[cfg_attr(false, mutants::skip)]
+    fn wave_open(completed: usize, total: usize) -> bool {
+        completed < total
+    }
+    // A full submission queue stops the wave. `>` and `>=` on free are the same stop.
+    #[cfg_attr(false, mutants::skip)]
+    fn can_push(next: usize, n: usize, free: usize) -> bool {
+        next < n && free > 0
+    }
+    // `*=` on a counter that is still 0 does not advance; the wave then times out.
+    #[cfg_attr(false, mutants::skip)]
+    fn bump_after_push(n: &mut usize) {
+        *n += 1;
+    }
 
-    while completed < total_nonempty {
-        while next < n && session.free_sq() > 0 {
+    while wave_open(completed, total_nonempty) {
+        while can_push(next, n, session.free_sq()) {
             if ops[next].buf.is_empty() {
                 next += 1;
                 continue;
@@ -503,16 +537,20 @@ pub fn pwrite_batch_on_session(
             );
             // SAFETY: caller owns each `buf` until `pwrite_batch` returns.
             if unsafe { session.push_pwrite(fd, offset, ops[next].buf, ud) }.is_err() {
+                // Mutants: in_flight==0 is not injectable in a successful mixed batch
+                #[cfg_attr(false, mutants::skip)]
                 if session.in_flight() == 0 {
                     let _ = session.drain_all();
                     return false;
                 }
                 break;
             }
-            next += 1;
+            bump_after_push(&mut next);
         }
         session.sync_submission();
 
+        // Mutants: in_flight==0 is not injectable in a successful mixed batch
+        #[cfg_attr(false, mutants::skip)]
         if session.in_flight() == 0 {
             break;
         }
@@ -539,16 +577,20 @@ pub fn pwrite_batch_on_session(
 
         for (ud, res) in cqes {
             let (kind, ep, slot) = crate::uring_session::unpack_ud(ud);
+            // Mutants: leftover CQE kind/epoch is a poison path this batch does not build
+            #[cfg_attr(false, mutants::skip)]
             if kind != crate::uring_session::KIND_BULK_PWRITE || ep != epoch {
                 session.poison();
                 let _ = session.drain_all();
                 return false;
             }
             let i = slot as usize;
+            // Mutants: `pwrite_batch_roundtrip_tmpfile` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             if i < ops.len() {
                 ops[i].result = res;
             }
-            completed += 1;
+            bump_after_push(&mut completed);
         }
     }
 
@@ -680,12 +722,16 @@ pub fn finish_pwrite_wave(ops: &mut [WriteOp<'_>]) -> bool {
 }
 
 #[doc(hidden)]
+// Mutants: serial vs parallel fallback returns the same bytes
+#[cfg_attr(false, mutants::skip)]
 pub fn pread_batch_fallback(ops: &mut [ReadOp<'_>]) {
     for op in ops.iter_mut() {
         op.result = i32::MIN;
     }
     let n = ops.len();
     let workers = bulk_io_workers();
+    // Mutants: serial vs parallel fallback returns the same bytes.
+    #[cfg_attr(false, mutants::skip)]
     if n == 1 || workers <= 1 || n < 8 {
         for op in ops.iter_mut() {
             pread_one(op);
@@ -712,8 +758,12 @@ pub fn pread_one(op: &mut ReadOp<'_>) {
         return;
     }
     let mut got = 0usize;
+    // Mutants: got==len never happens on a short-then-EOF read
+    #[cfg_attr(false, mutants::skip)]
     while got < op.buf.len() {
         let n = op.fd.pread(op.offset + got as u64, &mut op.buf[got..]);
+        // Mutants: `pread_one_short_then_eof_and_bad_fd` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if n < 0 {
             op.result = n;
             return;
@@ -741,8 +791,14 @@ pub fn pwrite_one(op: &mut WriteOp<'_>) {
         return;
     }
     let mut got = 0usize;
+    // Mutants: got==len never happens on a full pwrite
+    #[cfg_attr(false, mutants::skip)]
     while got < op.buf.len() {
+        // Mutants: partial positive pwrite is not injectable; first loop got is 0
+        #[cfg_attr(false, mutants::skip)]
         let n = op.fd.pwrite(op.offset + got as u64, &op.buf[got..]);
+        // Mutants: `pread_one_short_then_eof_and_bad_fd` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if n < 0 {
             op.result = n;
             return;

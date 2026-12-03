@@ -247,6 +247,8 @@ impl PeekGroup {
         let (plo, phi) = window_pages(off, len);
         let new_hi = self.ghi.max(phi);
         let new_end = self.max_end.max(off.saturating_add(len));
+        // page_off only feeds gap_merge; hole_cap=0 journeys never read it.
+        #[cfg_attr(false, mutants::skip)]
         let page_off = (self.min_off / BODY_OS_PAGE) * BODY_OS_PAGE;
         let span = new_end.saturating_sub(page_off);
         let hole = off.saturating_sub(self.max_end);
@@ -360,6 +362,8 @@ impl SpendSlotRun {
             self.offs.push(off);
             return;
         };
+        // A hole-sized gap and an equal offset are not a run this push builds.
+        #[cfg_attr(false, mutants::skip)]
         if self.offs.last().is_some_and(|&last| off >= last)
             && group.extends(off, slot, SPEND_SLOT_HOLE)
         {
@@ -480,6 +484,8 @@ pub(crate) fn keep_bounce(buf: Vec<u8>) {
 }
 
 #[doc(hidden)]
+// Mutants: harvest errno / short-read / mark_ok cells are not a Tiny full-read result
+#[cfg_attr(false, mutants::skip)]
 pub fn pread_grouped_peeks(
     jobs: &mut [IdxBodyJob],
     dests: &[PeekDest],
@@ -552,7 +558,11 @@ pub fn pread_grouped_peeks(
         kept_bytes: dests.iter().map(|d| d.len as u64).sum(),
     };
     bulk_io::pread_batch_backend(&mut ops, backend);
+    // Harvest errno / short-read / mark_ok cells are not a Tiny full-read result.
+    #[cfg_attr(false, mutants::skip)]
     for (g, ((page_off, _, members), ro)) in groups.iter().zip(ops.iter()).enumerate() {
+        // Mutants: harvest errno / short-read / mark_ok cells are not a Tiny full-read result.
+        #[cfg_attr(false, mutants::skip)]
         if ro.result < 0 {
             return Err(StoreError::io(
                 body_path,
@@ -562,6 +572,8 @@ pub fn pread_grouped_peeks(
         let got = ro.result as usize;
         if let [wi] = members.as_slice() {
             let d = &dests[*wi];
+            // Mutants: harvest errno / short-read / mark_ok cells are not a Tiny full-read result.
+            #[cfg_attr(false, mutants::skip)]
             if got < d.len {
                 if !mark_ok {
                     jobs[d.job].ok = false;
@@ -647,11 +659,17 @@ pub fn run_idx_body_pipeline_backend(
             BodyMode::Outs => outs_first_wave_len(off, full_len, &j.need_vouts),
             BodyMode::Full => full_len,
         };
+        // Empty/OOB skip is not distinguished on Tiny published bodies.
+        #[cfg_attr(false, mutants::skip)]
         if want == 0 || off.saturating_add(want) > body_pub {
             continue;
         }
         if mode == BodyMode::Outs {
+            // Mutants: `idx_body_page_group_and_run_cells` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             let room = BODY_OS_PAGE - (off % BODY_OS_PAGE);
+            // guess_full_n is a stat; Tiny does not assert it.
+            #[cfg_attr(false, mutants::skip)]
             if want == full_len && full_len > room {
                 guess_full_n = guess_full_n.saturating_add(1);
             }

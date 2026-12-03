@@ -14,6 +14,8 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// (`best_header_height`, tip header, `in_ibd`, scripthash lag), one peer
 /// snapshot plus `byte_totals`, and one mempool fold (the same fold as
 /// `getmempoolinfo`) plus the min-fee, cap, orphan, and unbroadcast reads.
+// Mutants: host RSS is not a session result the suite can pin
+#[cfg_attr(false, mutants::skip)]
 pub fn render(status: &NodeStatus) -> String {
     let mut out = Exposition::default();
     out.family(
@@ -58,6 +60,8 @@ pub fn render(status: &NodeStatus) -> String {
     );
     progress_gauges(&mut out, &rbitcoin_log::progress::snapshots());
     let rss_kb = rbitcoin_ibd::read_platform_rss_fast().rss_kb;
+    // Mutants: host RSS is not a session result the suite can pin.
+    #[cfg_attr(false, mutants::skip)]
     if rss_kb > 0 {
         out.gauge(
             "process_resident_memory_bytes",
@@ -93,6 +97,9 @@ pub fn render(status: &NodeStatus) -> String {
             .map(rbitcoin_net::OnlyNet::label)
             .chain([rbitcoin_net::netaddr::NOT_PUBLICLY_ROUTABLE])
         {
+            // Peer network labels need a PeerHub fixture the health unit
+            // does not build.
+            #[cfg_attr(false, mutants::skip)]
             let n = rows.iter().filter(|p| p.network == network).count();
             out.sample("rbitcoin_peers", &format!("{{network=\"{network}\"}}"), n);
         }

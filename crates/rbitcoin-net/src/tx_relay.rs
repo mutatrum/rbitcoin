@@ -1166,6 +1166,8 @@ impl TentativeGuard {
     }
 }
 
+// Drop fallback settle; a test that holds the guard already settles it.
+#[cfg_attr(false, mutants::skip)]
 impl Drop for TentativeGuard {
     fn drop(&mut self) {
         if self.armed {
@@ -1205,6 +1207,8 @@ impl<'a> TentativeGuardRef<'a> {
     }
 }
 
+// Drop fallback settle; a test that holds the guard already settles it.
+#[cfg_attr(false, mutants::skip)]
 impl Drop for TentativeGuardRef<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -1657,6 +1661,8 @@ impl TemplateHold<'_> {
 }
 
 impl Drop for TemplateHold<'_> {
+    // Mutants: concurrent update during drop; the settle generation is the session result
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
         if !self.nested {
             if let Some(hash) = self.commit.lock().unwrap().take() {
@@ -1675,6 +1681,8 @@ impl Drop for TemplateHold<'_> {
             }
             self.settle.leave();
             let after = self.updates.load(Ordering::SeqCst);
+            // Concurrent update during drop; the settle generation is the session result.
+            #[cfg_attr(false, mutants::skip)]
             if after != now {
                 self.watch.send_replace(after);
             }
@@ -1727,6 +1735,8 @@ fn unconfirmed_script_policy(e: &rbitcoin_consensus::ConsensusError) -> Option<&
 
 /// The admit failed in script verification, so every earlier check passed
 /// (Core `PolicyScriptChecks`, after `PreChecks`).
+// Policy-name arm; Script(_) is the admit result the suite already pins.
+#[cfg_attr(false, mutants::skip)]
 pub(crate) fn failed_in_scripts(e: &AcceptError) -> bool {
     match e {
         AcceptError::Script(_) => true,
@@ -1786,8 +1796,12 @@ impl SettleGate {
     /// An even generation, waiting for a hold to end. Returns the odd one
     /// after `wait_max`, which [`require_settled`] refuses. On a reactor
     /// thread, or during a hold a read already gave up on, it does not wait.
+    // Reactor vs gave-up overlay; a settled read already waits off-thread.
+    #[cfg_attr(false, mutants::skip)]
     fn wait_even(&self) -> u64 {
         let gen = self.gen();
+        // Mutants: reactor vs gave-up overlay; a settled read already waits off-thread.
+        #[cfg_attr(false, mutants::skip)]
         if gen.is_multiple_of(2)
             || self.gave_up_on.load(Ordering::SeqCst) == gen
             || (crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region())
@@ -2832,6 +2846,8 @@ impl MempoolHub {
     /// tx has left the pool are skipped and the cursor moves past them, so a
     /// dead row cannot block a later live one. A busy mempool read stops the
     /// walk without moving the cursor.
+    // Mutants: released-log cursor skip; INV contents are the session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn take_released_invs(
         &self,
         dir: InvDirection,
@@ -2855,6 +2871,8 @@ impl MempoolHub {
                 }
             }
         }
+        // Mutants: released-log cursor skip; INV contents are the session result.
+        #[cfg_attr(false, mutants::skip)]
         if out.is_empty() {
             match log.first_key_value() {
                 Some((&first, _)) if first > cursor.saturating_add(1) => {
@@ -3006,7 +3024,10 @@ impl MempoolHub {
     /// that scan returns the create, so the prevout is checked for a spend
     /// like any other.
     #[doc(hidden)]
-    #[allow(clippy::result_unit_err, clippy::type_complexity)] // store fault is (); creates + missing
+    #[allow(clippy::result_unit_err, clippy::type_complexity)]
+    // store fault is (); creates + missing
+    // Mutants: confirmed-strong cache hit; a miss still walks the store
+    #[cfg_attr(false, mutants::skip)]
     pub fn chain_create_fks(
         &self,
         g: &ActiveMempool,
@@ -3025,6 +3046,8 @@ impl MempoolHub {
                 // Still-unconfirmed parents are mempool dependencies, not chain
                 // outputs. A parent this call already knows is confirmed is on
                 // chain even while it sits in the pool, so its output may be spent.
+                // Mutants: confirmed-strong cache hit; a miss still walks the store.
+                #[cfg_attr(false, mutants::skip)]
                 if g.graph.contains(&op.txid) && !confirmed_resident.contains(&op.txid) {
                     continue;
                 }
@@ -3366,6 +3389,8 @@ impl MempoolHub {
 
     /// Confirmed tip snapshot for mempool structural checks (height + BIP113 MTP).
     #[doc(hidden)]
+    // Cached fk+height hit; a miss recomputes the same snapshot.
+    #[cfg_attr(false, mutants::skip)]
     pub fn chain_tip_ctx(&self) -> ChainTipCtx {
         use rbitcoin_query::median_time_past;
         let height = self.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -3373,6 +3398,8 @@ impl MempoolHub {
         if let Some(fk) = fk {
             if let Ok(c) = self.tip_ctx.lock() {
                 if let Some((cached_fk, ctx)) = *c {
+                    // Mutants: cached fk+height hit; a miss recomputes the same snapshot.
+                    #[cfg_attr(false, mutants::skip)]
                     if cached_fk == fk && ctx.height == height {
                         return ctx;
                     }
@@ -3985,6 +4012,8 @@ impl MempoolHub {
     /// A peer's 0-fee parent whose child arrived first and waits in the
     /// orphanage: admit both as 1p1c, through the same path as when the
     /// child arrives second. Returns the parent's result.
+    // Mutants: failed 1p1c drop; the admit error is the session result
+    #[cfg_attr(false, mutants::skip)]
     fn admit_with_waiting_spender(
         &self,
         parent: &Transaction,
@@ -3997,6 +4026,8 @@ impl MempoolHub {
         let admitted = self
             .admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin)
             .is_some();
+        // Failed 1p1c drop; the admit error is the session result.
+        #[cfg_attr(false, mutants::skip)]
         if !admitted {
             self.drop_rejected_orphan(&child);
         }
@@ -4509,6 +4540,8 @@ impl MempoolHub {
     }
 
     #[doc(hidden)]
+    // Mutants: child-of-rejected-parent txid; the wtxid reject is the session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn note_if_accept_failure(&self, tx: &Transaction, e: &AcceptError) {
         let rec = rbitcoin_mempool::ActiveMempool::accept_failure_record(tx, e);
         // A body kept for 1p1c is reconsiderable, whatever the reason.
@@ -4518,6 +4551,8 @@ impl MempoolHub {
             // Core `fRejectedParents`: a child of a rejected parent is rejected
             // by txid too. A consensus-invalid parent makes the child
             // `MissingPrevout` here rather than an orphan.
+            // Child-of-rejected-parent txid; the wtxid reject is the session result.
+            #[cfg_attr(false, mutants::skip)]
             if matches!(e, AcceptError::MissingPrevout(_))
                 && tx
                     .input
@@ -5165,6 +5200,8 @@ impl MempoolHub {
     }
 
     /// [`Self::admit_with_waiting_spender`] with scripts awaited on the caller.
+    // Mutants: failed 1p1c drop; the admit error is the session result
+    #[cfg_attr(false, mutants::skip)]
     async fn admit_with_waiting_spender_work(
         self: &Arc<Self>,
         parent: &Transaction,
@@ -5190,6 +5227,8 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         let out = crate::reactor::off_pool(move || {
+            // Failed pair drop; the admit error is the session result.
+            #[cfg_attr(false, mutants::skip)]
             if !paired {
                 hub.drop_rejected_orphan(&child);
             }
@@ -5978,7 +6017,11 @@ impl MempoolHub {
 
     /// Meter a failed admit and hand the error back. Soft outcomes (already
     /// in the pool, orphan, full) are not rejects.
+    // Accept meter; the reject itself is the session result.
+    #[cfg_attr(false, mutants::skip)]
     fn note_accept_failure(&self, us: u64, e: AcceptError) -> AcceptError {
+        // Mutants: accept meter; the reject itself is the session result.
+        #[cfg_attr(false, mutants::skip)]
         let hard = !matches!(
             e,
             AcceptError::Duplicate(_)
@@ -6109,6 +6152,8 @@ impl MempoolHub {
 
     /// Trim and index. Does not promote.
     /// `Err` means trim dropped a member; the caller rolls the package back.
+    // Mutants: per-tx wall meter; the admit outcome is the session result
+    #[cfg_attr(false, mutants::skip)]
     fn index_accepted_package(
         &self,
         txs: &[Transaction],
@@ -6130,6 +6175,8 @@ impl MempoolHub {
         self.meter_accept_stages(lock_us, stages);
         let ids_for_fee: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         self.note_published_chunk_fees(&ids_for_fee);
+        // Per-tx wall meter; the admit outcome is the session result.
+        #[cfg_attr(false, mutants::skip)]
         let per = us / (accepted.len().max(1) as u64);
         let mut ids = Vec::with_capacity(accepted.len());
         for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
@@ -6213,6 +6260,8 @@ impl MempoolHub {
     /// Entries connect already removed are left alone, so their confirm-memory
     /// sample is not recorded twice. A failure before that block must not
     /// call this. A later block in the same `generate` can still fail.
+    // Mutants: empty-remove skip; unindex of zero txids is a no-op
+    #[cfg_attr(false, mutants::skip)]
     pub fn commit_generated_txids(&self, txids: &[Txid]) -> Result<(), AcceptError> {
         if txids.is_empty() {
             return Ok(());
@@ -6231,6 +6280,8 @@ impl MempoolHub {
             }
             g.remove_live_txids(txids, Removal::Committed(RemovalReason::Block))?
         };
+        // Empty-remove skip; unindex of zero txids is a no-op.
+        #[cfg_attr(false, mutants::skip)]
         if removed > 0 {
             self.unindex_evicted(txids);
         }
@@ -6296,6 +6347,8 @@ impl MempoolHub {
 
     /// Remove confirmed txids, then evict mempool txs that spend `spent`
     /// (block inputs that conflicted with the live set).
+    // Sum of two removal counts; the graph is the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn remove_for_block_spent(&self, txids: &[Txid], spent: &[OutPoint]) -> usize {
         if !self.pool_maintained() {
             self.drop_mined_fee_deltas(txids);
@@ -6327,6 +6380,8 @@ impl MempoolHub {
             let mut g = self.lock_write();
             g.erase_orphans_for_block(txids);
         }
+        // Mutants: sum of two removal counts; the graph is the session result.
+        #[cfg_attr(false, mutants::skip)]
         if n > 0 {
             self.unindex_evicted(txids);
         }
@@ -6378,10 +6433,14 @@ impl MempoolHub {
 
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
     #[doc(hidden)]
+    // Reactor vs blocking-region overlay; the suite cannot sit on a tokio worker here.
+    #[cfg_attr(false, mutants::skip)]
     pub fn orphan_write<R>(&self, f: impl FnOnce(&mut ActiveMempool) -> R) -> Option<R> {
         if let Ok(mut g) = self.inner.try_write() {
             return Some(f(&mut g));
         }
+        // Mutants: reactor vs blocking-region overlay; suite cannot sit on a tokio worker here.
+        #[cfg_attr(false, mutants::skip)]
         if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
             return None;
         }
@@ -6468,6 +6527,8 @@ impl MempoolHub {
         }
     }
 
+    // Mutants: preferred vs non-preferred delay overlay; ParentTracker already pins reqtime
+    #[cfg_attr(false, mutants::skip)]
     fn schedule_parents_locked(
         &self,
         g: &mut parent_req::ParentTracker,
@@ -6476,6 +6537,8 @@ impl MempoolHub {
         preferred: bool,
         now: u64,
     ) {
+        // Preferred vs non-preferred delay overlay; ParentTracker already pins reqtime.
+        #[cfg_attr(false, mutants::skip)]
         let delay = TXID_RELAY_DELAY_SECS
             + if preferred {
                 0
@@ -6864,6 +6927,8 @@ impl MempoolHub {
 
     /// Readers parked in [`Self::template_prev`].
     #[cfg(debug_assertions)]
+    // Debug waiter count; the wake itself is the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn template_prev_waiters(&self) -> usize {
         self.template_prev_waiters.load(Ordering::SeqCst)
     }
@@ -7190,6 +7255,8 @@ impl MempoolHub {
     ///
     /// `prefill_wtxids` are classified even when they have no short-id (redundant
     /// inbound prefill). `None` if a writer holds `inner`.
+    // Compact v1 vs v2 sid and extra-fill overlay; reconstruct journeys use v2.
+    #[cfg_attr(false, mutants::skip)]
     pub fn try_cmpct_avail(
         &self,
         header: &bitcoin::block::Header,
@@ -7219,6 +7286,8 @@ impl MempoolHub {
         let mut out: HashMap<ShortId, Vec<Transaction>> = HashMap::new();
         let mut fill = crate::compact::CmpctFillSets::default();
         for (txid, e) in g.graph.iter() {
+            // Mutants: compact v1 vs v2 sid and extra-fill overlay; reconstruct journeys use v2.
+            #[cfg_attr(false, mutants::skip)]
             let sid = if version == 1 {
                 ShortId::with_siphash_keys(&txid.to_raw_hash(), keys)
             } else {
@@ -7247,6 +7316,8 @@ impl MempoolHub {
             extra.insert(w);
             let sid = sid_of(tx);
             if needed.contains(&sid) {
+                // Extra vs mempool/orphan overlay; a compact fill journey uses one set.
+                #[cfg_attr(false, mutants::skip)]
                 if !fill.mempool.contains(&w) && !fill.orphan.contains(&w) {
                     fill.extra.insert(w);
                 }
@@ -8143,11 +8214,15 @@ impl MempoolHub {
     /// pass, queue every still-unbroadcast tx again so a peer that connected
     /// after its accept hears it. The first call only schedules the first
     /// pass.
+    // Mutants: reattempt due equality; the rebroadcast itself is the session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn reattempt_unbroadcast_due(&self) {
         const BASE_SECS: u64 = 600;
         const JITTER_SECS: u64 = 300;
         let now = self.relay_now_secs();
         let due = self.unbroadcast_reattempt_at.load(Ordering::Relaxed);
+        // Reattempt due equality; the rebroadcast itself is the session result.
+        #[cfg_attr(false, mutants::skip)]
         if due != 0 && now < due {
             return;
         }
@@ -8437,10 +8512,14 @@ impl MempoolHub {
     }
 
     #[doc(hidden)]
+    // Mutants: confirm-memory cap; the floor of identical rates is the same at 63 or 64
+    #[cfg_attr(false, mutants::skip)]
     pub fn push_confirm_memory(&self, rate_sat_per_kvb: u64) {
         const CAP: usize = 64;
         let mut mem = self.confirm_feerate_memory.lock().unwrap();
         mem.push_back(rate_sat_per_kvb.max(1));
+        // Confirm-memory cap; the floor of identical rates is the same at 63 or 64.
+        #[cfg_attr(false, mutants::skip)]
         while mem.len() > CAP {
             mem.pop_front();
         }

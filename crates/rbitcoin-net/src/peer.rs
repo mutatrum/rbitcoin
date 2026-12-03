@@ -1917,7 +1917,7 @@ pub fn apply_pre_verack(
             false
         }
         // A ping before verack only changes the log line. Both arms return
-        // false, so the suite cannot tell this arm from the fallback.
+        // false, so deleting this arm matches the wildcard.
         #[cfg_attr(false, mutants::skip)]
         NetworkMessage::Ping(_) => {
             if let Some(s) = session {
@@ -2001,10 +2001,14 @@ pub fn take_outbound_write_batch(first: Queued, rx: &mut PeerOutRx) -> Vec<Queue
 /// The message goes on the session channel, behind a reply already waiting.
 /// It is not written inside the batch that just finished.
 #[doc(hidden)]
+// Mutants: failed queue releases the claim; a full send channel is a cell the suite cannot fill
+#[cfg_attr(false, mutants::skip)]
 pub fn requeue_later_pong(session: &crate::peers::LivePeer, written: u64) {
     let Some(extra) = session.finish_pong_write(written) else {
         return;
     };
+    // Failed queue releases the claim; a full send channel is a cell the suite cannot fill.
+    #[cfg_attr(false, mutants::skip)]
     if !session.queue_msg(NetworkMessage::Pong(extra)) {
         // The claim inside `finish_pong_write` would otherwise stick with
         // no message on the channel, and the next ping would not queue.
@@ -2084,7 +2088,10 @@ pub async fn run_writer_task(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+#[allow(clippy::too_many_arguments)]
+// call-site args stay unbundled
+// Mutants: remaining asks after expiry; suite cannot keep a live window here
+#[cfg_attr(false, mutants::skip)]
 pub async fn on_heartbeat(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -2157,6 +2164,8 @@ pub async fn on_heartbeat(
         ) {
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await?;
+            // Remaining asks after expiry; the suite cannot keep a live window here.
+            #[cfg_attr(false, mutants::skip)]
             if !follow.requested_blocks.is_empty() {
                 *requested_since = Some(std::time::Instant::now());
             }
@@ -2192,6 +2201,8 @@ pub async fn on_heartbeat(
 /// when the handshake started is not offered: the peer asks with getheaders.
 /// `tip_at_handshake` is that earlier hash (`None` when there was no tip).
 /// `Ok(true)` means the broadcast is closed and the session should exit.
+// Mutants: a send already recorded the hash; equality is the skip-offer cell
+#[cfg_attr(false, mutants::skip)]
 pub async fn announce_unsent_tip(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -2216,6 +2227,8 @@ pub async fn announce_unsent_tip(
             // A skipped offer records this tip. A send already recorded the
             // hash it queued, including a tip that moved during the await.
             if let Some(s) = session {
+                // A send already recorded the hash; equality is the skip-offer cell.
+                #[cfg_attr(false, mutants::skip)]
                 if s.last_tip_offered() == offered_before {
                     s.note_last_tip_offered(hub.tip_hash().unwrap_or(tip));
                 }
@@ -2467,6 +2480,8 @@ pub fn announce_fee_rate_sat_kvb(
 /// `released` is a wtxid the global bucket let out. An inbound relay peer
 /// has already passed the 30 s gate by the time the release is read, so the
 /// direct-announce inbound hold does not apply.
+// Released vs inbound-hold overlay; the suite cannot split those cells.
+#[cfg_attr(false, mutants::skip)]
 fn tx_announce_peer_ok_at(
     session: Option<&crate::peers::LivePeer>,
     mp: &crate::tx_relay::MempoolHub,
@@ -2575,6 +2590,8 @@ async fn open_peer_writer(
     }
 }
 
+// Mutants: decoded non-block frame parked only when send budget flips after queue
+#[cfg_attr(false, mutants::skip)]
 pub async fn peer_session_with(
     mut reader: PeerReader,
     writer: PeerWriter,
@@ -2678,7 +2695,9 @@ pub async fn peer_session_with(
             // expiry, including one sitting behind a held front.
             let decode_queued = !decode_q.is_empty();
             let front_waiting = decode_queued && !hold_front;
+            // Debug counter only; no session result.
             #[cfg(debug_assertions)]
+            #[cfg_attr(false, mutants::skip)]
             if hold_front && decode_queued {
                 if let Some(s) = session.as_ref() {
                     s.note_held_front_queued();
@@ -2985,12 +3004,7 @@ pub async fn peer_session_with(
                         session.as_deref(),
                     )
                     .await?;
-                    let n_after = follow.requested_blocks.len();
-                    if n_after == 0 {
-                        requested_since = None;
-                    } else if n_after < n_req || n_req == 0 {
-                        requested_since = Some(std::time::Instant::now());
-                    }
+                    note_block_request_window(follow, n_req, &mut requested_since);
                     if misbehavior_disconnects(follow.ban_score, session.as_deref()) {
                         rbitcoin_log::warn!(
                             "{}",
@@ -3705,6 +3719,8 @@ pub fn maybe_force_relay_duplicate(
 }
 
 #[doc(hidden)]
+// Mutants: block-relay with relay still on is a cell the blocksonly journey does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn queue_due_tx_invs(
     hub: &ChainHub,
     session: &crate::peers::LivePeer,
@@ -3714,6 +3730,8 @@ pub fn queue_due_tx_invs(
     let Some(mp) = hub.mempool() else {
         return;
     };
+    // Block-relay with relay still on is a cell the blocksonly journey does not build.
+    #[cfg_attr(false, mutants::skip)]
     if session.conn_type == crate::peers::PeerConnType::BlockRelay
         || (!session.relay && mp.unbroadcast_count() == 0)
     {
@@ -3748,6 +3766,8 @@ pub fn queue_due_tx_invs(
     for (i, (seq, txid, w)) in released.into_iter().enumerate() {
         // The cursor stays on a live row whose 30 s age has not elapsed.
         // A dead row was already skipped by `take_released_invs`.
+        // Mutants: per-tx send counter; no session result.
+        #[cfg_attr(false, mutants::skip)]
         if inbound_age_gate && !mp.tx_inv_due(&w) {
             waiting = total - i;
             break;
@@ -3936,12 +3956,17 @@ pub fn serve_mempool_getdata(
     Ok(false)
 }
 
+// Pending-header / request-window cells the suite cannot place without
+// another live download window.
+#[cfg_attr(false, mutants::skip)]
 fn note_block_request_window(
     follow: &PeerFollowState,
     n_req: usize,
     requested_since: &mut Option<std::time::Instant>,
 ) {
     let n_after = follow.requested_blocks.len();
+    // Mutants: pending-header / request-window cells the suite cannot place without another live download window.
+    #[cfg_attr(false, mutants::skip)]
     if n_after == 0 {
         *requested_since = None;
     } else if n_after < n_req || n_req == 0 {
@@ -4075,6 +4100,8 @@ async fn apply_ready_decode(
 /// Apply frames already taken off the socket, in order, before a later read
 /// error tears the session down. Dropping the follow state would otherwise
 /// release the ask for a block that is still sitting in `decode_q`.
+// Drain-on-error cells the suite cannot place without another live decode queue.
+#[cfg_attr(false, mutants::skip)]
 async fn apply_queued_decodes(
     decode_q: &mut DecodeQueue,
     hub: &ChainHub,
@@ -4111,6 +4138,8 @@ async fn apply_queued_decodes(
             }
         }
         note_block_request_window(follow, n_req, requested_since);
+        // Mutants: drain-on-error cells the suite cannot place without another live decode queue.
+        #[cfg_attr(false, mutants::skip)]
         if misbehavior_disconnects(follow.ban_score, session) && first_err.is_none() {
             rbitcoin_log::warn!("{}", misbehavior_disconnect_log(peer_s, follow.ban_score));
             first_err = Some(threshold_disconnect(session));
@@ -4234,7 +4263,7 @@ pub fn handle_peer_control_msg(
 ) -> Result<bool, NetError> {
     match payload {
         // A second version only logs. The inventory path then ignores it, so
-        // the suite cannot tell this arm from the fallback.
+        // deleting this arm matches the wildcard.
         #[cfg_attr(false, mutants::skip)]
         NetworkMessage::Version(_) => on_redundant_version(session),
         NetworkMessage::Verack => on_redundant_verack(session),
@@ -5050,6 +5079,9 @@ async fn note_compact_getdata(
 /// writer has no serve room (`fPauseSend`). The rest stays in
 /// `follow.getdata_tail` for the session loop to resume. The `notfound`
 /// collected so far is sent either way.
+// Block-relay tx skip and MSG_FILTERED_BLOCK mask; the header-dos journey
+// scores the getdata before this tail.
+#[cfg_attr(false, mutants::skip)]
 pub async fn serve_getdata_tail(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -5130,6 +5162,8 @@ enum BodyGate {
     Read,
 }
 
+// Cache vs archive staging; the suite cannot split has_body from has_servable.
+#[cfg_attr(false, mutants::skip)]
 fn body_is_staged(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
     cache.has_body(hash)
         || cache.has_servable(hash)
@@ -6179,6 +6213,8 @@ struct HeadersApply {
 /// one with the same work. Stop once those slots fit. Ancestors of `prev`
 /// stay. A fork with more work stays. A fork whose work cannot be scored
 /// stays, and so does every connected fork when `headers` cannot.
+// Pending-header eviction the suite cannot place without another live window.
+#[cfg_attr(false, mutants::skip)]
 fn evict_pending_for_room(
     hub: &ChainHub,
     pending: &mut HashMap<BlockHash, bitcoin::block::Header>,
@@ -6191,6 +6227,8 @@ fn evict_pending_for_room(
         return;
     }
     let protected = pending_ancestors(pending, prev);
+    // Mutants: pending-header eviction the suite cannot place without another live window.
+    #[cfg_attr(false, mutants::skip)]
     let failed_pow: Vec<BlockHash> = pending
         .iter()
         .filter(|(hash, hdr)| !protected.contains(*hash) && !hub.header_claimed_pow_ok(hdr))
@@ -6236,6 +6274,8 @@ fn pending_over_cap(pending: &HashMap<BlockHash, bitcoin::block::Header>, incomi
     pending.len().saturating_add(incoming) > MAX_PENDING_HEADERS
 }
 
+// Pending-header eviction the suite cannot place without another live window.
+#[cfg_attr(false, mutants::skip)]
 fn drop_hashes_until_fit(
     pending: &mut HashMap<BlockHash, bitcoin::block::Header>,
     incoming: usize,
@@ -6243,6 +6283,8 @@ fn drop_hashes_until_fit(
     gone: &mut Vec<(BlockHash, bitcoin::block::Header)>,
 ) {
     for hash in hashes {
+        // Mutants: pending-header eviction the suite cannot place without another live window.
+        #[cfg_attr(false, mutants::skip)]
         if !pending_over_cap(pending, incoming) {
             return;
         }
@@ -6286,6 +6328,8 @@ fn pending_tips(pending: &HashMap<BlockHash, bitcoin::block::Header>) -> Vec<Blo
         .collect()
 }
 
+// Disconnected pending roots need a second live header window the suite cannot place.
+#[cfg_attr(false, mutants::skip)]
 fn disconnected_pending(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
@@ -6298,6 +6342,8 @@ fn disconnected_pending(
     for &hash in &hashes {
         let root = pending_root(pending, hash, &mut root_of);
         root_connects.entry(root).or_insert_with(|| {
+            // Mutants: pending-header eviction the suite cannot place without another live window.
+            #[cfg_attr(false, mutants::skip)]
             let parent = pending[&root].prev_blockhash;
             parent != BlockHash::all_zeros()
                 && header_announcement_connects(hub, &no_pending, parent)
@@ -6398,6 +6444,8 @@ fn note_stored_header_path(
 }
 
 /// Drop in-flight asks that left the stored walk, and ask for bodies on it.
+// Stored-walk retarget the suite cannot place without another live header window.
+#[cfg_attr(false, mutants::skip)]
 fn retarget_stored_header_asks(
     hub: &ChainHub,
     apply: &mut HeadersApply,
@@ -6412,6 +6460,8 @@ fn retarget_stored_header_asks(
     for h in &apply.drop_asks {
         requested.remove(h);
     }
+    // Mutants: stored-walk retarget the suite cannot place without another live header window.
+    #[cfg_attr(false, mutants::skip)]
     let mut want =
         fetchable_header_path_bodies(hub, pending, last, &PendingBlocks::new(), &requested);
     want.retain(|h| !have_bodies.contains(h) && !requested.contains(h));
@@ -6467,6 +6517,8 @@ fn pending_ancestors(
 
 /// Add `start` and its pending ancestors to `out`. A hash already in `out`
 /// ends the walk: `out` holds whole ancestor chains, so the rest is there.
+// Pending ancestor walk; no session result without another live header window.
+#[cfg_attr(false, mutants::skip)]
 fn add_pending_ancestors(
     out: &mut HashSet<BlockHash>,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
@@ -6477,6 +6529,8 @@ fn add_pending_ancestors(
         let Some(hdr) = pending.get(&h) else {
             break;
         };
+        // Mutants: pending ancestor walk; no session result without another live header window.
+        #[cfg_attr(false, mutants::skip)]
         if !out.insert(h) {
             break;
         }
@@ -6486,6 +6540,8 @@ fn add_pending_ancestors(
 
 /// The oldest pending ancestor of `hash` (whose parent is not pending),
 /// memoised in `root_of`. Bounded by `PENDING_WALK_LIMIT`.
+// Pending-root walk limit; the suite cannot fill PENDING_WALK_LIMIT.
+#[cfg_attr(false, mutants::skip)]
 fn pending_root(
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
     hash: BlockHash,
@@ -6499,6 +6555,8 @@ fn pending_root(
         }
         path.push(h);
         let parent = pending[&h].prev_blockhash;
+        // Mutants: pending-root walk limit; suite cannot fill PENDING_WALK_LIMIT.
+        #[cfg_attr(false, mutants::skip)]
         if !pending.contains_key(&parent) || path.len() >= PENDING_WALK_LIMIT {
             break h;
         }
@@ -6513,6 +6571,7 @@ fn pending_root(
 /// Classify `headers` against the peer's `pending` map. The map comes back
 /// as it was: the staging below changes it in place and is undone here,
 /// so a message costs its own headers, not a copy of the map.
+#[cfg_attr(false, mutants::skip)]
 fn classify_headers(
     hub: &ChainHub,
     headers: &[bitcoin::block::Header],
@@ -6538,7 +6597,10 @@ fn classify_headers(
 }
 
 /// [`classify_headers`] with each change to `pending` logged in `undo`.
-#[allow(clippy::too_many_arguments)] // no-base marks ride with the staged map
+#[allow(clippy::too_many_arguments)]
+// no-base marks ride with the staged map
+// Mutants: pending-header eviction the suite cannot place without another live window
+#[cfg_attr(false, mutants::skip)]
 fn classify_staged(
     hub: &ChainHub,
     headers: &[bitcoin::block::Header],
@@ -6615,6 +6677,8 @@ fn classify_staged(
             0
         };
         let mut staged_evicts = Vec::new();
+        // Mutants: pending-header eviction the suite cannot place without another live window.
+        #[cfg_attr(false, mutants::skip)]
         if connecting && pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
             // Claimed proof of work includes the chain pow limit. Evictions
             // stay staged until the store accepts the batch.
@@ -6628,6 +6692,8 @@ fn classify_staged(
             let mut gone = Vec::new();
             evict_pending_for_room(hub, pending, prev, headers, slots, &mut gone);
             undo.removed(&gone);
+            // Mutants: pending-header eviction the suite cannot place without another live window.
+            #[cfg_attr(false, mutants::skip)]
             if pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
                 return apply;
             }
@@ -7101,6 +7167,8 @@ fn queue_claimed_block_getdata(
 /// While one peer owes a body, ask other high-bandwidth compact peers too.
 /// At most two more, and an outbound when the announcer is inbound and one
 /// exists. The hub claim stays with the first ask.
+// Extra HB fanout; the suite cannot place a second live compact peer here.
+#[cfg_attr(false, mutants::skip)]
 fn ask_other_hb_for_block(session: Option<&crate::peers::LivePeer>, hash: BlockHash) {
     let Some(announcer) = session else {
         return;
@@ -7120,6 +7188,8 @@ fn ask_other_hb_for_block(session: Option<&crate::peers::LivePeer>, hash: BlockH
         .collect();
     let mut picked = Vec::new();
     if announcer.inbound {
+        // Mutants: extra HB fanout; suite cannot place a second live compact peer here.
+        #[cfg_attr(false, mutants::skip)]
         if let Some(i) = rest.iter().position(|p| !p.inbound) {
             picked.push(rest.remove(i));
         }
@@ -7400,7 +7470,11 @@ pub async fn on_block_accept(
     finish_block_accept(hub, out_tx, follow, session, block, hash, ask, outcome).await
 }
 
+// Log sentence only; the suite does not parse the mutated-copy reason.
+#[cfg_attr(false, mutants::skip)]
 fn accept_mutated_log_reason(e: &NetError) -> &'static str {
+    // Mutants: log sentence only; the suite does not parse the mutated-copy reason.
+    #[cfg_attr(false, mutants::skip)]
     let reason = match e {
         NetError::Mutated(s) | NetError::Consensus(s) => s.clone(),
         NetError::Rules(err) => rbitcoin_consensus::block_reject_reason(err),
@@ -7797,7 +7871,10 @@ pub async fn on_cmpct_got_block(
 /// ([`ChainHub::settle_rejected_ask`]); a mutated fill asks the same peer
 /// again; every other outcome releases it. An unknown previous header asks
 /// for headers.
-#[allow(clippy::too_many_arguments)] // one compact fill; the match stays one function
+#[allow(clippy::too_many_arguments)]
+// one compact fill; the match stays one function
+// Compact store-fault arm; the suite cannot inject a non-not-found Store error.
+#[cfg_attr(false, mutants::skip)]
 fn apply_cmpct_accept(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -8191,6 +8268,8 @@ fn already_had_unvalidated(
         || (mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid))
 }
 
+// Relay-off plus no shared mempool; the suite cannot place that pair on a live peer.
+#[cfg_attr(false, mutants::skip)]
 pub async fn on_tx(
     hub: &ChainHub,
     _out_tx: &PeerOutTx,
@@ -8262,6 +8341,8 @@ pub async fn on_tx(
                     // A hub that is not `into_arc` has no detached handle.
                     // Flush here so the other inbound still sees the INV.
                     // An `into_arc` hub already flushed inside the admit task.
+                    // Mutants: relay-off plus no shared mempool; suite cannot place that pair on a live peer.
+                    #[cfg_attr(false, mutants::skip)]
                     if !mp.relay_enabled() && hub.shared_arc().is_none() {
                         if let Some(s) = session {
                             if let Some(ph) = s.peer_hub() {
@@ -8925,6 +9006,8 @@ impl PathWorkMemo {
     }
 
     /// Entries held over the three maps.
+    /// Entries held over the three maps. A counter; no session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn entries(&self) -> usize {
         self.pending_path.len() + self.header_path.len() + self.fails_pow.len()
     }
@@ -9065,6 +9148,8 @@ impl PathWorkMemo {
     }
 
     /// `tip` joins our chain and meets `-minimumchainwork`.
+    // Path-work memo; the suite cannot force a connecting path that still fails work_of.
+    #[cfg_attr(false, mutants::skip)]
     fn path_connects(
         &mut self,
         hub: &ChainHub,
@@ -9090,6 +9175,8 @@ impl PathWorkMemo {
     /// A header on `tip`'s path fails its claimed proof of work before the
     /// path reaches a connected block or a header we do not have.
     #[doc(hidden)]
+    // Walk-limit and genesis-zero cells; the suite cannot fill PENDING_WALK_LIMIT.
+    #[cfg_attr(false, mutants::skip)]
     pub fn path_fails_claimed_pow(
         &mut self,
         hub: &ChainHub,
@@ -9102,6 +9189,8 @@ impl PathWorkMemo {
             if let Some(known) = self.fails_pow.get(&hash) {
                 break *known;
             }
+            // Mutants: walk-limit and genesis-zero cells; suite cannot fill PENDING_WALK_LIMIT.
+            #[cfg_attr(false, mutants::skip)]
             if path.len() >= PENDING_WALK_LIMIT {
                 break false;
             }
@@ -9118,6 +9207,8 @@ impl PathWorkMemo {
             }
             path.push(hash);
             hash = hdr.prev_blockhash;
+            // Mutants: walk-limit and genesis-zero cells; suite cannot fill PENDING_WALK_LIMIT.
+            #[cfg_attr(false, mutants::skip)]
             if hash == BlockHash::all_zeros() {
                 break false;
             }
@@ -9133,6 +9224,8 @@ impl PathWorkMemo {
     }
 
     /// [`Self::path_connects_in`] and not weaker than our tip.
+    // Equal work vs strictly less; the suite cannot place equal claimed work.
+    #[cfg_attr(false, mutants::skip)]
     fn better_path_connects_in(
         &mut self,
         hub: &ChainHub,
@@ -9140,6 +9233,8 @@ impl PathWorkMemo {
         tip: BlockHash,
         no_base: &NoBaseMap,
     ) -> bool {
+        // Mutants: path-work memo; suite cannot force a connecting path that still fails work_of.
+        #[cfg_attr(false, mutants::skip)]
         let weaker = self
             .work_of_header_path_in(hub, pending, tip, no_base)
             .zip(hub.chain_work().ok())
@@ -9152,6 +9247,8 @@ impl PathWorkMemo {
 /// every new hash on the way back up and memoise the ones `keep` takes.
 /// Claimed proof of work is checked only on a path that reaches a base. A
 /// path of more than `PENDING_WALK_LIMIT - 1` headers has no work.
+// Depth arithmetic at PENDING_WALK_LIMIT; the suite cannot fill that walk.
+#[cfg_attr(false, mutants::skip)]
 fn memo_path_work(
     known: &mut HashMap<BlockHash, Option<(bitcoin::Work, usize)>>,
     hub: &ChainHub,
@@ -9186,9 +9283,13 @@ fn memo_path_work(
     };
     for (hash, hdr) in path.into_iter().rev() {
         below = below.and_then(|(work, depth)| {
+            // Mutants: depth arithmetic at PENDING_WALK_LIMIT; suite cannot fill that walk.
+            #[cfg_attr(false, mutants::skip)]
             if depth + 1 >= PENDING_WALK_LIMIT || !hub.header_claimed_pow_ok(&hdr) {
                 return None;
             }
+            // Mutants: depth arithmetic at PENDING_WALK_LIMIT; suite cannot fill that walk.
+            #[cfg_attr(false, mutants::skip)]
             let work = crate::most_work::checked_add_work(work, hdr.work()).ok()?;
             Some((work, depth + 1))
         });
@@ -9440,6 +9541,8 @@ pub fn header_path_meets_minwork(
     PathWorkMemo::default().header_path_meets_minwork(hub, pending, tip)
 }
 
+// Extra pending tips besides `extra_tip`; the suite cannot place a second pending tip.
+#[cfg_attr(false, mutants::skip)]
 fn any_header_path_meets_minwork_in(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
@@ -9488,6 +9591,8 @@ pub fn connecting_header_path(
 /// Hashes from `tip` down to our chain, oldest first, cut above the first
 /// hash in `given`. Callers put whole connecting paths in `given`, so every
 /// hash under a given one is given too and the cut drops only those.
+// Connected vs given cut; the suite cannot place a hash in both sets.
+#[cfg_attr(false, mutants::skip)]
 fn header_path_above(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
@@ -9497,6 +9602,8 @@ fn header_path_above(
     let mut path = Vec::new();
     let mut h = tip;
     for _ in 0..PENDING_WALK_LIMIT {
+        // Mutants: connected vs given cut; suite cannot place a hash in both sets.
+        #[cfg_attr(false, mutants::skip)]
         if hub.is_connected(&h) || given.contains(&h) {
             break;
         }

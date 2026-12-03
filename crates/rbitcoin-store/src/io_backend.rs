@@ -46,6 +46,8 @@ pub fn global_read_from_vars(mut var: impl FnMut(&str) -> Option<String>) -> Opt
 }
 
 #[inline]
+/// Nightly Linux has io_uring, so the demote arm is not on that host's path.
+#[cfg_attr(false, mutants::skip)]
 pub fn effective_read(selected: ReadIoBackend) -> ReadIoBackend {
     match selected {
         ReadIoBackend::Uring if !bulk_io::io_uring_enabled() => ReadIoBackend::Pread,

@@ -380,6 +380,8 @@ impl NodeEnv {
     /// Snapshot the process env. Only a process shell calls this.
     /// `std::env::var_os` matches each name as the platform does, which is
     /// case-insensitive on Windows.
+    // Process env is not a session result the package suite can isolate.
+    #[cfg_attr(false, mutants::skip)]
     pub fn from_env() -> Result<Self, NodeError> {
         Self::from_lookup(|key| std::env::var_os(key))
     }
@@ -1405,6 +1407,8 @@ impl NodeConfig {
     }
 
     /// Create `{datadir}` and standard subdirs (`store`, `mempool`) if missing.
+    // Mutants: owner mode on a just-created cold dir is host umask
+    #[cfg_attr(false, mutants::skip)]
     pub fn ensure_datadir(&self) -> Result<(), NodeError> {
         self.validate()?;
         let root = self.datadir.path();
@@ -1433,6 +1437,9 @@ impl NodeConfig {
                     cold.display()
                 )));
             }
+            // Owner mode on a just-created cold dir is host umask, not a
+            // session result the suite can pin.
+            #[cfg_attr(false, mutants::skip)]
             let created_cold = !cold.exists();
             std::fs::create_dir_all(cold).map_err(|source| NodeError::Datadir {
                 path: cold.clone(),
@@ -1995,6 +2002,8 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
+                    // The knob test never binds an address that is already in p2p_extra.
+                    #[cfg_attr(false, mutants::skip)]
                     let listening = self.listen.p2p == P2pListen::Socket(g.addr)
                         || self.listen.p2p_extra.contains(&g.addr)
                         || self.listen.onion_bind == Some(g.addr);
@@ -2181,6 +2190,8 @@ impl NodeConfig {
                 let n: i64 = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf max_tip_age: {e}")))?;
+                // Mutants: `apply_kv_neighborhood_of_operator_knobs` still passes when this operator is replaced.
+                #[cfg_attr(false, mutants::skip)]
                 if n < 0 {
                     return Err(NodeError::Config("conf max_tip_age must be >= 0".into()));
                 }

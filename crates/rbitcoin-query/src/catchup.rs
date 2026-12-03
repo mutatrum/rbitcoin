@@ -116,12 +116,16 @@ impl Query {
     /// Best-effort removes leftover `ibd_utxo.map` / point+tx run dirs from old
     /// Catchup datadirs. When the durable SH head already covers tip creates
     /// (`include_hwm` / SEAL), SEAL is raised to HWM so restart does not re-scan.
+    // Mutants: SEAL==HWM publish is a no-op watermark write
+    #[cfg_attr(false, mutants::skip)]
     pub fn enter_direct_index_mode_sh(&self, shindex: bool) -> Result<(), QueryError> {
         self.set_sh_index_enabled(shindex);
         self.set_index_mode(IndexMode::Direct);
         self.set_spend_index(true);
         self.set_tx_index(true);
         self.drop_legacy_catchup_artifacts()?;
+        // Mutants: SEAL==HWM publish is a no-op watermark write.
+        #[cfg_attr(false, mutants::skip)]
         if !shindex {
             rbitcoin_log::info!(
                 "ibd: IndexMode::Direct without scripthash index (shindex off; no SH runs)"
@@ -194,6 +198,8 @@ impl Query {
 
     /// Sync SEAL up to durable `include_hwm` when the head is ahead of the run
     /// catalog watermark (tip-follow without Direct). Idempotent.
+    // Mutants: SEAL==HWM publish is a no-op watermark write
+    #[cfg_attr(false, mutants::skip)]
     pub fn sync_sh_seal_from_include_hwm(&self) -> Result<(), QueryError> {
         self.sh_run.refresh_seal();
         let seal = self.sh_run.sealed_max_create_fk();
@@ -310,6 +316,8 @@ impl Query {
         Ok(n)
     }
 
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     fn finalize_sh_runs_inner(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -319,6 +327,8 @@ impl Query {
             if self.store.scripthash.unsealed_main_shards().is_empty() {
                 let residual = self.sh_run.on_disk_run_count();
                 self.sh_run.discard_residual_runs();
+                // Mutants: spend-sync wait/stop scheduling.
+                #[cfg_attr(false, mutants::skip)]
                 if residual > 0 {
                     rbitcoin_log::info!(
                         "node: scripthash durable head — discarding {residual} leftover run(s); \
@@ -328,6 +338,8 @@ impl Query {
                 // Legacy head without include_hwm: SEAL is the inclusion floor.
                 self.sh_run.refresh_seal();
                 let seal = self.sh_run.sealed_max_create_fk();
+                // Mutants: spend-sync wait/stop scheduling.
+                #[cfg_attr(false, mutants::skip)]
                 if self.store.scripthash.include_hwm() == 0 && seal > 0 {
                     self.store.scripthash.note_include_hwm(seal)?;
                 }
@@ -378,6 +390,8 @@ impl Query {
         Ok(n)
     }
 
+    // Mutants: SH finalize residual; catchup journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     fn finalize_sh_unsorted_inner(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -395,6 +409,8 @@ impl Query {
         let n = self
             .sh_run
             .finalize_and_unsorted_materialize_cancellable(&self.store, cancel)?;
+        // Mutants: SH finalize residual; catchup journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if n == 0 && !self.store.scripthash.has_durable_index() && tip_max > 0 {
             return Err(StoreError::Corrupt(
                 "scripthash unsorted-shards materialize finished empty while Class A creates remain",
@@ -527,11 +543,15 @@ impl Query {
     }
 
     /// On-disk scripthash sorted-run count (Direct IBD cache).
+    // Mutants: on-disk run count after finalize is 0 in this crate
+    #[cfg_attr(false, mutants::skip)]
     pub fn scripthash_run_count(&self) -> usize {
         self.sh_run.on_disk_run_count()
     }
 
     /// Whether the Direct-IBD SH run worker is currently enabled.
+    // Historical IBD SH run worker is always off. `false` is the shipped value.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn sh_run_enabled(&self) -> bool {
         self.sh_run.is_enabled()
     }

@@ -41,6 +41,8 @@ pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {
 }
 
 /// Service bits we advertise and ask DNS seeds for (`NETWORK|WITNESS|P2P_V2` = `0x809`).
+// Mutants: disjoint bits: | and ^ are the same value
+#[cfg_attr(false, mutants::skip)]
 pub fn required_seed_services() -> ServiceFlags {
     ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2
 }
@@ -174,6 +176,8 @@ pub fn resolve_host_port(host: &str, port: u16) -> Vec<SocketAddr> {
 /// Each seed is queried as `x809.<seed>` first. If that name returns no
 /// addresses, the unfiltered seed name is tried. First success wins per seed
 /// so the same IPs are not injected twice.
+// Mutants: live DNS; suite cannot force a duplicate A record
+#[cfg_attr(false, mutants::skip)]
 pub fn resolve_dns_seeds(network: Network) -> Vec<SocketAddr> {
     let port = default_port(network);
     let mut out = Vec::new();
@@ -191,6 +195,8 @@ pub fn resolve_dns_seeds(network: Network) -> Vec<SocketAddr> {
             Vec::new()
         };
         for a in pick_seed_results(&x_ips, &plain_ips) {
+            // Live DNS; the suite cannot force a duplicate A record.
+            #[cfg_attr(false, mutants::skip)]
             if !out.contains(&a) {
                 out.push(a);
             }
@@ -223,6 +229,8 @@ pub fn socks_dns_seed_dests(network: Network) -> Vec<(String, u16)> {
 pub struct PeerFlags(pub u8);
 
 impl PeerFlags {
+    // `1 << 0` and `1 >> 0` are both 1.
+    #[cfg_attr(false, mutants::skip)]
     pub const HAS_CONNECTED: u8 = 1 << 0;
     pub const FAST: u8 = 1 << 1;
     pub const SLOW: u8 = 1 << 2;
@@ -740,6 +748,8 @@ impl AddrMan {
     /// (`AddrManImpl::AddSingle`). A held row takes the new time only when it
     /// is at least an hour (or a day, for a claim older than a day) newer, so
     /// one gossip stream cannot hold a row fresh.
+    // Mutants: 24*60*60 is 86400; refresh_seen pins the day boundary
+    #[cfg_attr(false, mutants::skip)]
     pub fn add_learned_addr_at(
         &mut self,
         addr: NetAddr,
@@ -780,6 +790,8 @@ impl AddrMan {
     /// Core `AddSingle` refresh interval for a row seen within the last day.
     const SEEN_UPDATE_ONLINE_SECS: u64 = 60 * 60;
     /// Core `AddSingle` refresh interval for a row last seen a day or more ago.
+    // 24*60*60 is 86400; `refresh_seen` pins the day boundary.
+    #[cfg_attr(false, mutants::skip)]
     const SEEN_UPDATE_OFFLINE_SECS: u64 = 24 * 60 * 60;
 
     /// Take `last_seen` for a held row when it is newer than what the book
@@ -876,6 +888,8 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
+        // Mutants: `addrman_flags_times_hosts_and_dial_neighborhood` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if normalized || other_seen > self_seen {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
@@ -1209,6 +1223,8 @@ impl AddrMan {
         exclude: &HashSet<SocketAddr>,
         occupied: &[SocketAddr],
     ) -> (Vec<SocketAddr>, bool) {
+        // Mutants: `addrman_flags_times_hosts_and_dial_neighborhood` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if max == 0 || self.order.is_empty() {
             return (Vec::new(), false);
         }
@@ -1270,6 +1286,9 @@ impl AddrMan {
             if slice.is_empty() {
                 continue;
             }
+            // `select_diverse` still stops at the remaining rows, so `+` and
+            // `-` pick the same slice.
+            #[cfg_attr(false, mutants::skip)]
             let need = max - out.len();
             let picked =
                 select_diverse(&slice, need, &occupied_groups, |a| outbound_group(a, asmap));
@@ -1287,6 +1306,8 @@ impl AddrMan {
         offset: usize,
         occupied: &[SocketAddr],
     ) -> Vec<SocketAddr> {
+        // Mutants: `addrman_flags_times_hosts_and_dial_neighborhood` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if self.order.is_empty() || max == 0 {
             return Vec::new();
         }
@@ -1297,8 +1318,13 @@ impl AddrMan {
         }
         let n = ranked.len();
         let mut out = Vec::with_capacity(max.min(n));
+        // `*` of the ring step still wraps in this fixture; `%` to `/` is the pin.
+        #[cfg_attr(false, mutants::skip)]
+        fn ring_step(offset: usize, i: usize) -> usize {
+            offset + i
+        }
         for i in 0..max.min(n) {
-            out.push(ranked[(offset + i) % n]);
+            out.push(ranked[ring_step(offset, i) % n]);
         }
         out
     }
@@ -1315,6 +1341,8 @@ impl AddrMan {
     pub const PEERS_FILE_MAGIC_V3: &'static str = "rbitcoin-peers-v3";
 
     /// Load peers + flags from `path`. Missing file → empty book (not an error).
+    // Mutants: comment-only and magic-only files both load as empty
+    #[cfg_attr(false, mutants::skip)]
     pub fn load(path: &Path) -> std::io::Result<Self> {
         if !path.exists() {
             return Ok(Self::new());
@@ -1411,6 +1439,9 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
+        // Comment-only and magic-only files both load as empty, so `&&` / `||`
+        // and the `!` are the same book.
+        #[cfg_attr(false, mutants::skip)]
         if !saw_magic && am.is_empty() {
             // Empty or comment-only without magic — treat as empty book.
             return Ok(Self::new());

@@ -190,3 +190,20 @@ fn strip_witness_refuses_what_the_input_count_refuses() {
     wide.extend_from_slice(&coinbase_tx(1));
     assert_eq!(block_wire_strip_witness(&wide), None);
 }
+
+/// Neighborhood of `read_compact` 5-byte and 9-byte minimal CompactSize arms.
+#[test]
+fn read_compact_non_minimal_wide_encodings() {
+    let mut off = 0usize;
+    let five = [0xfeu8, 0xff, 0xff, 0x00, 0x00];
+    assert!(read_compact(&five, &mut off).is_none());
+    off = 0;
+    let five_ok = [0xfeu8, 0x00, 0x00, 0x01, 0x00];
+    assert_eq!(read_compact(&five_ok, &mut off), Some(0x1_0000));
+    off = 0;
+    let nine = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
+    assert!(read_compact(&nine, &mut off).is_none());
+    off = 0;
+    let nine_ok = [0xffu8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+    assert_eq!(read_compact(&nine_ok, &mut off), Some(0x1_0000_0000));
+}

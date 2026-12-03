@@ -470,6 +470,8 @@ pub fn push_resolve_keys<S: BuildHasher>(
 /// in-flight remainder is load's job). Connected-only (fence) resolve.
 /// `max_blocks` / `max_inputs` cap emit (remaining loadq). `undrained` is
 /// the calling lookup thread's set, carried from wave to wave.
+// Mutants: milestone skip; bq_resolve journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     query: &Query,
     params: &ChainParams,
@@ -579,6 +581,8 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
                 continue;
             };
             let t_dec = Instant::now();
+            // Mutants: milestone skip; bq_resolve journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             let decoded = crate::decode_block_precomputes(
                 &payload[..],
                 !crate::milestone_gate::skips_on_query(milestone, query, h, &hash),

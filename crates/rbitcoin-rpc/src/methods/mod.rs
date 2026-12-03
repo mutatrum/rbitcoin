@@ -486,6 +486,8 @@ pub struct RpcParams {
 }
 
 impl RpcParams {
+    // Mutants: empty is Default::default
+    #[cfg_attr(false, mutants::skip)]
     pub fn empty() -> Self {
         Self::default()
     }

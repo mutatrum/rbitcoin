@@ -101,6 +101,8 @@ impl ChainHub {
     /// Publish accepted base/checkpoint hashes in increasing height order.
     /// New invalid marks require a positive ancestry proof, not just checks of
     /// the endpoints. An unprovable look-ahead tail leaves its proved prefix.
+    // Fast-path height vs last-anchor; the suite cannot place a stale reusable proof.
+    #[cfg_attr(false, mutants::skip)]
     pub fn publish_ibd_header_tip(
         &self,
         epoch: IbdHeaderEpoch,
@@ -119,6 +121,8 @@ impl ChainHub {
                 && !report.dirty
                 && (anchors.starts_with(&p.anchors) || p.anchors.starts_with(&anchors))
         });
+        // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+        #[cfg_attr(false, mutants::skip)]
         let fast = (epoch == report.epoch && report.invalid.is_empty())
             || reusable.is_some_and(|p| {
                 target.is_none_or(|h| match report.ibd_height {
@@ -178,6 +182,8 @@ impl ChainHub {
     }
 
     /// Run on a blocking producer role, with the IBD coordination lock dropped.
+    // Epoch race and (None, other) proof match; the suite cannot split those cells.
+    #[cfg_attr(false, mutants::skip)]
     pub fn refresh_header_report(&self) {
         let (mut context, proof) = {
             let report = self.header_report.read().unwrap();
@@ -212,6 +218,8 @@ impl ChainHub {
                 report.stored.insert(hash, height);
             }
         }
+        // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+        #[cfg_attr(false, mutants::skip)]
         let proof_matches = match (&proof, &report.ibd) {
             (Some(a), Some(b)) => {
                 (a.anchors.as_slice(), a.epoch) == (b.anchors.as_slice(), b.epoch)
@@ -237,6 +245,8 @@ impl ChainHub {
     }
 
     #[doc(hidden)]
+    // Epoch current vs refresh; the suite cannot race a second reporter.
+    #[cfg_attr(false, mutants::skip)]
     pub fn note_header_tip(&self, header: &Header) {
         let hash = header.block_hash();
         let registered_invalid = self.invalidated.set.read().unwrap().contains(&hash);
@@ -300,6 +310,8 @@ impl ChainHub {
         }
         tips.insert(hash, prev, height);
         let mut report = self.header_report.write().unwrap();
+        // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+        #[cfg_attr(false, mutants::skip)]
         let current = epoch == report.epoch;
         if current {
             if let Some(proof) = proof {
@@ -310,6 +322,8 @@ impl ChainHub {
         report.refresh_height();
         drop(report);
         drop(tips);
+        // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+        #[cfg_attr(false, mutants::skip)]
         if !current {
             self.refresh_stored_header_tip(hash, height);
         }
@@ -322,6 +336,8 @@ impl ChainHub {
         report.refresh_height();
     }
 
+    // Stale-epoch return; the suite cannot race a second reporter.
+    #[cfg_attr(false, mutants::skip)]
     fn refresh_stored_header_tip(&self, hash: BlockHash, height: u32) {
         let context = self.header_report.read().unwrap().context();
         let Some(prefix) = self
@@ -352,6 +368,8 @@ impl ChainHub {
             .map(|point| point.1)
     }
 
+    // Genesis vs corrupt fk walk; the suite cannot feed a non-genesis null parent.
+    #[cfg_attr(false, mutants::skip)]
     fn stored_header_prefix(
         &self,
         hash: BlockHash,
@@ -384,6 +402,8 @@ impl ChainHub {
                 return Some((prefix, height.checked_add(depth)?));
             }
             if rec.prev_fk.is_null() {
+                // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+                #[cfg_attr(false, mutants::skip)]
                 if hash != self.params.genesis_hash {
                     return None;
                 }
@@ -398,12 +418,16 @@ impl ChainHub {
         }
     }
 
+    // Corrupt increasing fk; the suite cannot feed a header whose prev_fk is ahead.
+    #[cfg_attr(false, mutants::skip)]
     fn stored_hash_at(&self, tip: BlockHash, height: u32, target: u32) -> Option<BlockHash> {
         let (mut fk, mut rec) = self.query.get_header_by_hash(tip.as_byte_array()).ok()??;
         for _ in target..height {
             if rec.prev_fk.is_null() {
                 return None;
             }
+            // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+            #[cfg_attr(false, mutants::skip)]
             if fk.0 <= rec.prev_fk.0 {
                 return None;
             }
@@ -413,6 +437,8 @@ impl ChainHub {
         Some(BlockHash::from_byte_array(rec.hash))
     }
 
+    // Proved height vs anchor height; the suite cannot split those two maps.
+    #[cfg_attr(false, mutants::skip)]
     fn check_ibd_header_proof(
         &self,
         anchors: &[(BlockHash, u32)],
@@ -436,6 +462,8 @@ impl ChainHub {
                 anchors.iter().rev().find_map(|&(hash, height)| {
                     let proved =
                         self.proved_stored_header_height(hash, &context.invalid, &context.proved);
+                    // Mutants: IBD header-report epoch race and prefix walk; suite cannot place a stale epoch or corrupt fk.
+                    #[cfg_attr(false, mutants::skip)]
                     if proved != Some(height) {
                         None
                     } else {

@@ -163,6 +163,8 @@ pub fn pack8(v: &ShHeadValue) -> Result<u64, StoreError> {
             if *off > SH8_OFF_MASK || u64::from(*class) > SH8_CLASS_MASK {
                 return Err(StoreError::Corrupt("sh pack8: slab field overflow"));
             }
+            // Mutants: | vs ^ on non-overlapping off/used/class bitfields is the same word
+            #[cfg_attr(false, mutants::skip)]
             Ok((1u64 << SH8_MODE_SHIFT)
                 | (*off & SH8_OFF_MASK)
                 | ((u64::from(*used) & SH8_USED_MASK) << SH8_USED_SHIFT)
@@ -172,6 +174,8 @@ pub fn pack8(v: &ShHeadValue) -> Result<u64, StoreError> {
             if *last_page > SH8_PAYLOAD62 || *last_page == 0 {
                 return Err(StoreError::Corrupt("sh pack8: last_page overflow"));
             }
+            // Mutants: | vs ^ of mode bits with a 62-bit last_page is the same word
+            #[cfg_attr(false, mutants::skip)]
             Ok((3u64 << SH8_MODE_SHIFT) | *last_page)
         }
         ShHeadValue::Inline { .. } => Err(StoreError::Corrupt("sh pack8: inline cap 1")),

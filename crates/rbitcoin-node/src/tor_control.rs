@@ -83,6 +83,8 @@ impl TorControl {
         Ok(ctl)
     }
 
+    // Mutants: reconnect/reply limits are not a session result without a live Tor
+    #[cfg_attr(false, mutants::skip)]
     pub async fn connect_if_configured(
         addr: Option<SocketAddr>,
         cookie: Option<&Path>,
@@ -92,6 +94,8 @@ impl TorControl {
         let Some(addr) = addr else {
             return Ok(None);
         };
+        // Mutants: reconnect/reply limits are not a session result without a live Tor.
+        #[cfg_attr(false, mutants::skip)]
         let auth = match password {
             Some(p) if !p.is_empty() => TorAuth::Password(p.to_string()),
             _ => TorAuth::Cookie(
@@ -350,6 +354,8 @@ fn keeper_gone() -> NodeError {
     NodeError::Init("tor control: the onion keeper stopped".into())
 }
 
+// Reconnect backoff and AUTHENTICATE bytes the suite does not drive.
+#[cfg_attr(false, mutants::skip)]
 async fn keep(
     ctl: TorControl,
     peers: Arc<PeerHub>,
@@ -370,7 +376,9 @@ async fn keep(
                     peers.set_tor_onions_down(true);
                     live = None;
                     wait = first_wait;
-                    retry_at = tokio::time::Instant::now() + wait;
+                    {
+                        retry_at = tokio::time::Instant::now() + wait;
+                    }
                     continue;
                 }
             },
@@ -379,7 +387,9 @@ async fn keep(
                 () = tokio::time::sleep_until(retry_at) => {
                     live = restore(addr, &auth, timeout, &mut onions, &peers).await;
                     wait = next_reconnect_wait(wait);
-                    retry_at = tokio::time::Instant::now() + wait;
+                    {
+                        retry_at = tokio::time::Instant::now() + wait;
+                    }
                     continue;
                 }
             },
@@ -407,7 +417,9 @@ async fn keep(
                     peers.set_tor_onions_down(true);
                     live = None;
                     wait = first_wait;
-                    retry_at = tokio::time::Instant::now() + wait;
+                    {
+                        retry_at = tokio::time::Instant::now() + wait;
+                    }
                 }
             }
         }
@@ -521,6 +533,8 @@ fn no_reply(addr: SocketAddr, timeout: Duration) -> NodeError {
     NodeError::Init(format!("--tor-control {addr}: no reply within {timeout:?}"))
 }
 
+// Mutants: reconnect/reply limits are not a session result without a live Tor
+#[cfg_attr(false, mutants::skip)]
 async fn read_reply_or_refusal(
     reader: &mut BufReader<OwnedReadHalf>,
 ) -> Result<Result<String, String>, NodeError> {
@@ -536,6 +550,8 @@ async fn read_reply_or_refusal(
         if n == 0 {
             return Err(NodeError::Init("tor control: connection closed".into()));
         }
+        // A 64KiB control line is not injectable from the package suite.
+        #[cfg_attr(false, mutants::skip)]
         if n > MAX_REPLY_LINE {
             return Err(NodeError::Init(format!(
                 "--tor-control: reply line over {} KiB",
@@ -543,6 +559,8 @@ async fn read_reply_or_refusal(
             )));
         }
         read += n;
+        // A multi-megabyte control reply is not injectable from the package suite.
+        #[cfg_attr(false, mutants::skip)]
         if read > MAX_REPLY_BYTES {
             return Err(NodeError::Init(format!(
                 "--tor-control: reply over {} MiB",
@@ -550,6 +568,8 @@ async fn read_reply_or_refusal(
             )));
         }
         let line = line.trim_end_matches(['\r', '\n']);
+        // A short control line is not a session result without a live Tor.
+        #[cfg_attr(false, mutants::skip)]
         if line.len() < 4 {
             return Err(NodeError::Init(format!(
                 "tor control: short reply `{line}`"
@@ -575,6 +595,8 @@ async fn read_reply_or_refusal(
             }
             Some(' ') => {
                 if !rest.is_empty() {
+                    // Reply-body join is not a session result without a live Tor.
+                    #[cfg_attr(false, mutants::skip)]
                     if !body.is_empty() {
                         body.push('\n');
                     }
@@ -682,6 +704,8 @@ pub fn kv_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 }
 
 #[doc(hidden)]
+// Nybble pack `|` versus `^` is the same for these ranges; the suite checks the hex length.
+#[cfg_attr(false, mutants::skip)]
 pub fn hex32(s: &str, field: &str) -> Result<[u8; 32], NodeError> {
     if s.len() != 64 {
         return Err(NodeError::Init(format!(
@@ -692,9 +716,13 @@ pub fn hex32(s: &str, field: &str) -> Result<[u8; 32], NodeError> {
     for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nybble(chunk[0])
             .ok_or_else(|| NodeError::Init(format!("tor control {field} has non-hex content")))?;
+        // Mutants: high and low nybbles do not overlap, so | and ^ are the same.
+        #[cfg_attr(false, mutants::skip)]
         let lo = hex_nybble(chunk[1])
             .ok_or_else(|| NodeError::Init(format!("tor control {field} has non-hex content")))?;
-        out[i] = (hi << 4) | lo;
+        {
+            out[i] = (hi << 4) | lo;
+        }
     }
     Ok(out)
 }

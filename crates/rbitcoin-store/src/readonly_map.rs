@@ -113,6 +113,8 @@ impl ReadonlyMap {
     }
 }
 
+/// Unmap on drop is not a session result the suite can observe.
+#[cfg_attr(false, mutants::skip)]
 impl Drop for ReadonlyMap {
     fn drop(&mut self) {
         unmap(self.ptr, self.map_len);
@@ -141,9 +143,13 @@ pub fn map_readonly(file: &File, len: usize) -> std::io::Result<*mut u8> {
     Ok(ptr as *mut u8)
 }
 
+/// Null/empty unmap is a no-op the suite cannot distinguish from a leak.
 #[cfg(unix)]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn unmap(ptr: *mut u8, len: usize) {
+    // Mutants: null/empty unmap is a no-op; Windows/non-unix bodies never compile on Linux.
+    #[cfg_attr(false, mutants::skip)]
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -153,7 +159,9 @@ pub fn unmap(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Windows map. The Linux suite never compiles this body.
 #[cfg(windows)]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn map_readonly(file: &File, len: usize) -> std::io::Result<*mut u8> {
     use std::os::windows::io::AsRawHandle;
@@ -177,9 +185,13 @@ pub fn map_readonly(file: &File, len: usize) -> std::io::Result<*mut u8> {
     Ok(view as *mut u8)
 }
 
+/// Windows unmap. The Linux suite never compiles this body.
 #[cfg(windows)]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn unmap(ptr: *mut u8, _len: usize) {
+    // Mutants: null/empty unmap is a no-op; Windows/non-unix bodies never compile on Linux.
+    #[cfg_attr(false, mutants::skip)]
     if ptr.is_null() {
         return;
     }
@@ -217,7 +229,9 @@ extern "system" {
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
+/// Non-unix/windows stub. The Linux suite never compiles this body.
 #[cfg(not(any(unix, windows)))]
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn map_readonly(_file: &File, _len: usize) -> std::io::Result<*mut u8> {
     Err(std::io::Error::new(

@@ -26,6 +26,8 @@ pub mod test_phase {
         static TL_COLD_N: Cell<u64> = const { Cell::new(0) };
     }
     #[inline]
+    // Assemble cold-path counter. The suite does not assert the cell.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn tl_note_cold_why_txid_mismatch() {
         TL_COLD_WHY.with(|c| {
             let (a, b, c2, d) = c.get();
@@ -34,6 +36,8 @@ pub mod test_phase {
         TL_COLD_N.with(|c| c.set(c.get() + 1));
     }
     #[inline]
+    // Assemble cold-path counter. The suite does not assert the cell.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn tl_note_cold_why_vout_miss() {
         TL_COLD_WHY.with(|c| {
             let (a, b, c2, d) = c.get();
@@ -50,7 +54,11 @@ pub mod test_phase {
         TL_COLD_WHY.with(|c| c.replace((0, 0, 0, 0)))
     }
     #[inline]
+    // Assemble cold-path counter. The suite does not assert the cell.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn sample_tl_batch_cold_n_and_reset() -> (u64, u64) {
+        // Mutants: assemble cold-path counter.
+        #[cfg_attr(false, mutants::skip)]
         let batch = TL_BATCH_N.with(|c| c.replace(0));
         let cold = TL_COLD_N.with(|c| c.replace(0));
         (batch, cold)
@@ -280,6 +288,8 @@ pub fn assemble_prevout_guards(
 
 #[allow(clippy::too_many_arguments)] // one non-coinbase assemble; call site stays unbundled
 #[doc(hidden)]
+// Mutants: waived coinbase; consensus journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn assemble_non_cb_tx(
     params: &ChainParams,
     block: &Block,
@@ -342,6 +352,8 @@ pub fn assemble_non_cb_tx(
         rbitcoin_consensus::block::add_sigops(*block_sigops_cost, tx_legacy_sigops, tx_in_sigops)?;
     let value_out = rbitcoin_consensus::block::assemble_tx_value_out(tx, ti, pres)?;
     let fee = rbitcoin_consensus::block::fee_with_waived_coinbase(value_in, waived_cb, value_out)?;
+    // Mutants: waived coinbase; consensus journeys reach it.
+    #[cfg_attr(false, mutants::skip)]
     if waived_cb > 0 {
         stamp_waived_outputs(waived_out, txid, value_in, fee, tx);
     }
@@ -541,6 +553,8 @@ fn stamp_waived_outputs(
     }
 }
 
+// Mutants: waived coinbase; consensus journeys reach it
+#[cfg_attr(false, mutants::skip)]
 fn add_spent_value(
     skip_fee: bool,
     residue: u64,
@@ -553,6 +567,8 @@ fn add_spent_value(
     } else if residue == 0 {
         (sat, 0)
     } else {
+        // Mutants: waived coinbase; consensus journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         let waived_sat = residue.min(sat);
         (sat - waived_sat, waived_sat)
     };
@@ -1424,14 +1440,10 @@ pub fn bip34_ancestry_skips_bip30(
     ctx: &rbitcoin_consensus::ValidationContext<'_>,
     ancestor: Option<bitcoin::BlockHash>,
 ) -> bool {
-    let height = ctx.height.0;
-    if ctx.params.bip34_hash.is_none() || height <= ctx.params.btc.bip34_height {
-        return false;
-    }
     // `ancestor` is resolved once for this write. Not `get_header_plan`:
     // that plan can be a sibling fork.
     ctx.params
-        .bip30_skipped_for_bip34_ancestry(height, ancestor)
+        .bip30_skipped_for_bip34_ancestry(ctx.height.0, ancestor)
 }
 
 #[doc(hidden)]

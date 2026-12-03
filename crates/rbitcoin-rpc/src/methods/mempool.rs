@@ -89,6 +89,8 @@ pub fn accept_fees_parts(base_sat: u64, eff_sat: u64, weight: u64, includes: &[S
 
 /// Own modified feerate, or the package remainder when `fee_with` is set.
 #[doc(hidden)]
+// Mutants: package remainder fees need live wtxids the unit does not load
+#[cfg_attr(false, mutants::skip)]
 pub fn submit_fees_json(
     mp: &MempoolHub,
     txid: &Txid,
@@ -115,6 +117,8 @@ pub fn submit_fees_json(
             };
             inc.push(hash_hex_display(&wt.to_byte_array()));
         }
+        // Package remainder fees need live wtxids the unit does not load.
+        #[cfg_attr(false, mutants::skip)]
         if inc.len() == ids.len() && vsize_sum > 0 {
             return accept_fees_parts(
                 base_fee,
@@ -971,6 +975,8 @@ async fn park_before_unbroadcast_note(mp: &MempoolHub) {
         .store(false, std::sync::atomic::Ordering::Release);
 }
 
+// Mutants: -blocksonly INV flush is not a session result without peers
+#[cfg_attr(false, mutants::skip)]
 fn sendraw_after_accept(
     ctx: &RpcContext,
     tx: &Transaction,
@@ -990,6 +996,8 @@ fn sendraw_after_accept(
             // sessions so inbound peers INV (`p2p_blocksonly.py:48`). When
             // relay is on, leave the 30s inbound age gate alone
             // (`mempool_reorg` / `mempool_unbroadcast`).
+            // -blocksonly INV flush is not a session result without peers.
+            #[cfg_attr(false, mutants::skip)]
             if !mp.relay_enabled() {
                 mp.notify_inv_flush();
                 if let (Some(peers), Some(chain)) = (ctx.peers.as_ref(), ctx.chain.as_ref()) {

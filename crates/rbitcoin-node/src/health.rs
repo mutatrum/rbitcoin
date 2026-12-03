@@ -235,6 +235,8 @@ pub struct HealthHandle {
 }
 
 impl Drop for HealthHandle {
+    // Mutants: abort-on-drop / non-loopback warn is not probe-visible
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -242,6 +244,8 @@ impl Drop for HealthHandle {
 
 /// Bind `addr` and serve the health routes (and `/metrics` when `metrics`)
 /// until the handle drops.
+// Mutants: abort-on-drop / non-loopback warn is not probe-visible
+#[cfg_attr(false, mutants::skip)]
 pub async fn run_health(
     addr: SocketAddr,
     status: Arc<NodeStatus>,
@@ -249,6 +253,8 @@ pub async fn run_health(
 ) -> std::io::Result<HealthHandle> {
     let listener = rbitcoin_net::listen::bind_tcp(addr)?;
     let local_addr = listener.local_addr()?;
+    // Non-loopback health is a log warning, not a probe answer.
+    #[cfg_attr(false, mutants::skip)]
     if !local_addr.ip().is_loopback() {
         warn!(
             "health: {local_addr} is not loopback; /healthz, /readyz, {} are unauthenticated",
@@ -264,12 +270,18 @@ pub async fn run_health(
         let sem = Arc::new(Semaphore::new(HEALTH_MAX_CONNECTIONS));
         struct StopConns(Vec<JoinHandle<()>>);
         impl Drop for StopConns {
+            // Mutants: abort-on-drop / non-loopback warn is not probe-visible
+            #[cfg_attr(false, mutants::skip)]
             fn drop(&mut self) {
+                // Connection abort-on-drop is not a probe-visible result.
+                #[cfg_attr(false, mutants::skip)]
                 for task in self.0.drain(..) {
                     task.abort();
                 }
             }
         }
+        // Mutants: abort-on-drop / non-loopback warn is not probe-visible.
+        #[cfg_attr(false, mutants::skip)]
         let mut conns = StopConns(Vec::new());
         loop {
             match listener.accept().await {

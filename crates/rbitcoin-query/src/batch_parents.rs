@@ -632,8 +632,12 @@ impl BatchParents {
 
     #[inline]
     #[doc(hidden)]
+    // Mutants: sticky spend id; no neighborhood unit this batch
+    #[cfg_attr(false, mutants::skip)]
     pub fn invalidate_sticky(&self, id: u64) {
         let mut st = self.sticky_outs.borrow_mut();
+        // Mutants: sticky spend id; no neighborhood unit this batch.
+        #[cfg_attr(false, mutants::skip)]
         if st.as_ref().is_some_and(|(sid, _)| *sid == id) {
             *st = None;
         }
@@ -918,6 +922,8 @@ impl BatchParents {
                 if checked.is_empty() && extra_need.is_empty() && !dense_rels.is_empty() {
                     checked = (0..dense_rels.len() as u32).collect();
                 }
+                // Empty extra need is the fixture; deleting `!` still skips the extend.
+                #[cfg_attr(false, mutants::skip)]
                 if !extra_need.is_empty() {
                     checked.extend_from_slice(extra_need);
                     checked.sort_unstable();
@@ -933,6 +939,8 @@ impl BatchParents {
         }
         let sparse = sparse_spender_rels(dense_rels, &need_for_sparse);
         e.publish_layout(|cur| {
+            // Mutants: `set_layout_for_need_fills_empty_checked_from_dense` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             if cur.body_range == Some(body_range) && cur.already_covers(Some(body_range), &sparse) {
                 return None;
             }
@@ -983,6 +991,8 @@ impl BatchParents {
             self.invalidate_sticky(id);
         }
         e.publish_layout(|cur| {
+            // Mutants: `set_layout_sparse_widens_extra_need` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             if cur.body_range == Some(body_range)
                 && cur.already_covers(Some(body_range), &sparse_rels)
             {

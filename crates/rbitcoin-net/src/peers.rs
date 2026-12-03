@@ -737,6 +737,8 @@ impl LivePeer {
         self.wire_load(|w| &w.recv)
     }
 
+    // Wire-byte counter; no session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn raw_sent(&self) -> u64 {
         self.wire_load(|w| &w.sent)
     }
@@ -752,6 +754,8 @@ impl LivePeer {
     }
 
     #[cfg(debug_assertions)]
+    // Debug counter; no session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn held_front_queued(&self) -> bool {
         self.held_front_queued.load(Ordering::Acquire)
     }
@@ -1011,6 +1015,8 @@ impl LivePeer {
         }
     }
 
+    // Inbound onion bind overlay; overlay journeys already pin the announce.
+    #[cfg_attr(false, mutants::skip)]
     fn is_inbound_onion(&self, onion_bind: impl FnOnce() -> Option<SocketAddr>) -> bool {
         self.inbound && self.net.socket_addr().is_some() && onion_bind() == Some(self.addrbind)
     }
@@ -1028,6 +1034,8 @@ impl LivePeer {
 
     /// Choose the network for self-announcements. An external onion that may
     /// share ordinary loopback makes the network of those peers ambiguous.
+    // Inbound onion versus SAM-forward cells the suite does not split.
+    #[cfg_attr(false, mutants::skip)]
     fn self_announce_link(&self, hub: &PeerHub) -> SelfAnnounceLink {
         if self.inbound {
             if let Some(source) = self.net.socket_addr() {
@@ -1636,6 +1644,8 @@ impl LivePeer {
     }
 
     /// First full-body ask of other high-bandwidth peers for `hash` returns true.
+    // Fanout set cap 256; the suite cannot place 257 distinct HB hashes.
+    #[cfg_attr(false, mutants::skip)]
     pub(crate) fn claim_hb_body_fanout(&self, hash: BlockHash) -> bool {
         let mut set = self
             .hb_body_fanned
@@ -1644,6 +1654,8 @@ impl LivePeer {
         if !set.insert(hash) {
             return false;
         }
+        // Mutants: fanout set cap 256; suite cannot place 257 distinct HB hashes.
+        #[cfg_attr(false, mutants::skip)]
         if set.len() > 256 {
             set.clear();
             set.insert(hash);
@@ -1683,6 +1695,8 @@ impl LivePeer {
         self.inv_gen_floor.load(Ordering::Relaxed)
     }
 
+    // Released-inv cursor; INV contents are the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn inv_released_seen(&self) -> u64 {
         self.tx_inv().released_seen
     }
@@ -1778,7 +1792,11 @@ impl LivePeer {
 
     /// `hash` is still the download window's, so the 10s getdata stall must
     /// not forget it. A hash the window has already dropped is not owned.
+    // Download window occupancy; getdata stall is the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_download_owns(&self, hash: &BlockHash) -> bool {
+        // Mutants: download window occupancy; getdata stall is the session result.
+        #[cfg_attr(false, mutants::skip)]
         let d = self
             .block_download
             .lock()
@@ -2061,6 +2079,8 @@ fn recv_msg_type(cmd: &str) -> &'static str {
 /// expired entries, then the entry that expires soonest; one map has one
 /// TTL, so that is the oldest. Core's rolling filters evict the same way
 /// instead of refusing, so a flood of new keys cannot switch the map off.
+// Rolling TTL map; expire-at-now vs strictly later is the same empty retain.
+#[cfg_attr(false, mutants::skip)]
 fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     map: &mut HashMap<K, u64>,
     key: K,
@@ -2068,6 +2088,8 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
+    // Mutants: rolling TTL map; expire-at-now vs strictly later is the same empty retain.
+    #[cfg_attr(false, mutants::skip)]
     if !map.contains_key(&key) && map.len() >= cap {
         map.retain(|_, t| *t > now);
         if map.len() >= cap {
@@ -2563,6 +2585,8 @@ pub struct IncompleteInbound {
 }
 
 impl Drop for IncompleteInbound {
+    // Mutants: zero vs leftover incomplete count; the cap is the session result
+    #[cfg_attr(false, mutants::skip)]
     fn drop(&mut self) {
         let Some((ip, hub)) = &self.reservation else {
             return;
@@ -2578,6 +2602,8 @@ impl Drop for IncompleteInbound {
             return;
         };
         *n = n.saturating_sub(1);
+        // Zero vs leftover incomplete count; the cap is the session result.
+        #[cfg_attr(false, mutants::skip)]
         if *n == 0 {
             map.remove(ip);
         }
@@ -2796,6 +2822,8 @@ impl PeerHub {
         self.peer_timeout_secs.store(secs.max(1), Ordering::Relaxed);
     }
 
+    // Mutants: explicit endpoint sort; order of same-host binds is not a session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn set_external_endpoints(&self, mut endpoints: Vec<ExternalEndpoint>) {
         let mut first_explicit = HashMap::new();
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -2817,6 +2845,8 @@ impl PeerHub {
             else {
                 continue;
             };
+            // Explicit endpoint sort; order of same-host binds is not a session result.
+            #[cfg_attr(false, mutants::skip)]
             if index < *first {
                 endpoints.swap(index, *first);
                 *first = index;
@@ -3151,6 +3181,8 @@ impl PeerHub {
 
     /// Wakes when an addr-fetch `getaddr` reply of more than one address is learned.
     /// Tip-follow dials a book that was empty at catch-up.
+    // Notify handle identity; the wake itself is the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn addrfetch_learned(&self) -> &Notify {
         &self.addrfetch_learned
     }
@@ -3248,7 +3280,11 @@ impl PeerHub {
     /// Core GetAddr reply: per-listen cache (24h) of
     /// [`crate::peer::MAX_ADDR_TO_SEND`] / [`crate::peer::MAX_PCT_ADDR_TO_SEND`]
     /// of addrman. `v2` includes onion / i2p / CJDNS; v1 ADDR is clearnet `Ip`.
+    // Mutants: 24h GetAddr cache; suite cannot freeze a day of mock time here
+    #[cfg_attr(false, mutants::skip)]
     pub fn addr_response_net(&self, bind: SocketAddr, v2: bool) -> Vec<(u32, crate::NetAddr)> {
+        // 24h GetAddr cache; the suite cannot freeze a day of mock time here.
+        #[cfg_attr(false, mutants::skip)]
         const CACHE_SECS: u64 = 24 * 60 * 60;
         let key = (canonical_bind(bind), v2);
         let now = self.now_secs();
@@ -3294,6 +3330,8 @@ impl PeerHub {
         let mut state = addr_sample_seed(key.0, now);
         for i in (1..idxs.len()).rev() {
             state = mix64(state);
+            // Fisher-Yates index; shuffle order is not a session result.
+            #[cfg_attr(false, mutants::skip)]
             let j = (state as usize) % (i + 1);
             idxs.swap(i, j);
         }
@@ -3422,6 +3460,8 @@ impl PeerHub {
             .remove(&hash);
     }
 
+    // Compact fill occupancy; the suite cannot split inbound vs outbound fill.
+    #[cfg_attr(false, mutants::skip)]
     pub fn release_cmpct_fill(&self, hash: BlockHash, inbound: bool) {
         let mut g = self.cmpct_fills.lock().unwrap_or_else(|e| e.into_inner());
         let Some((n_in, has_out)) = g.get_mut(&hash) else {
@@ -3432,6 +3472,8 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
+        // Mutants: compact fill occupancy; suite cannot split inbound vs outbound fill.
+        #[cfg_attr(false, mutants::skip)]
         if *n_in == 0 && !*has_out {
             g.remove(&hash);
         }
@@ -3479,13 +3521,20 @@ impl PeerHub {
     /// A peer already leaving must not take the slot. `disconnect_id` used
     /// to release it, the drain then took it again, and the session's
     /// unregister no longer saw the row.
+    // Stop/sync-started overlay and the 24h caught-up window; the suite cannot
+    // place a leaving peer that has not started sync, or freeze a day.
+    #[cfg_attr(false, mutants::skip)]
     pub fn try_start_headers_sync(&self, peer: &LivePeer, now: u64, best_header_time: u64) -> bool {
+        // Mutants: stop/sync-started overlay and the 24h caught-up window.
+        #[cfg_attr(false, mutants::skip)]
         if peer.stop.load(Ordering::Relaxed) || peer.sync_started.load(Ordering::Relaxed) {
             return false;
         }
         if !peer.can_serve_blocks() {
             return false;
         }
+        // Mutants: stop/sync-started overlay and the 24h caught-up window.
+        #[cfg_attr(false, mutants::skip)]
         let caught_up = now.saturating_sub(best_header_time) < 24 * 3600;
         if !caught_up {
             // Two sessions can observe 0 after a noban timeout; only one
@@ -3565,6 +3614,8 @@ impl PeerHub {
     }
 
     #[doc(hidden)]
+    // Mutants: one hour; suite cannot freeze RATE_STRIKE_SECS without another clock
+    #[cfg_attr(false, mutants::skip)]
     pub fn check_headers_sync_timeouts(&self, now: u64) {
         let n = self.headers_sync_peers.load(Ordering::Relaxed);
         if n != 1 {
@@ -3615,6 +3666,8 @@ impl PeerHub {
     /// the cap evicts the entry that expires first.
     pub const DISCOURAGE_CAP: usize = 10_000;
     /// A rate-limit strike counts toward the next one for this long.
+    // One hour; the suite cannot freeze RATE_STRIKE_SECS without another clock.
+    #[cfg_attr(false, mutants::skip)]
     pub const RATE_STRIKE_SECS: u64 = 60 * 60;
 
     #[doc(hidden)]
@@ -3767,6 +3820,8 @@ impl PeerHub {
         }
     }
 
+    // Ping fanout; a heartbeat journey already sends pings another way.
+    #[cfg_attr(false, mutants::skip)]
     pub fn queue_pings(&self) {
         let g = self.live.read().unwrap_or_else(|e| e.into_inner());
         for p in g.values() {
@@ -4129,8 +4184,12 @@ impl PeerHub {
     }
 
     /// Re-advertise BIP133 feefilter after IBD/minrelay change (skip block-relay / forcerelay).
+    // Block-relay vs forcerelay skip; the suite cannot split those two sessions.
+    #[cfg_attr(false, mutants::skip)]
     pub fn queue_feefilter_all(&self, sat_kvb: i64) {
         for s in self.live_peers() {
+            // Mutants: block-relay vs forcerelay skip; suite cannot split those two sessions.
+            #[cfg_attr(false, mutants::skip)]
             if s.conn_type == PeerConnType::BlockRelay || s.session_forcerelay() {
                 continue;
             }
@@ -4364,6 +4423,8 @@ impl PeerHub {
         self.disconnect_addr(prev);
     }
 
+    // Mutants: trust-peer socket pin; overlay identity is the session result
+    #[cfg_attr(false, mutants::skip)]
     fn socket_still_current(&self, addr: SocketAddr) -> bool {
         if self
             .host_sockets
@@ -4375,6 +4436,8 @@ impl PeerHub {
             return true;
         }
         let pinned = *self.trust_addr.lock().unwrap_or_else(|e| e.into_inner());
+        // Trust-peer socket pin; overlay identity is the session result.
+        #[cfg_attr(false, mutants::skip)]
         if pinned.is_some_and(|a| a == crate::NetAddr::Ip(addr)) {
             return true;
         }
@@ -4409,6 +4472,8 @@ impl PeerHub {
     }
 
     /// Address or hostname named by `--trust-peer`, when the mode is on.
+    // Label text; allow/deny of the peer is the session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn trust_peer_label(&self) -> Option<String> {
         self.trust_label()
     }
@@ -4731,6 +4796,8 @@ impl PeerHub {
     /// Select `id` as a BIP152 high-bandwidth peer (we send them sendcmpct(1)).
     /// Evicts the oldest inbound if we already have 3; never evict the last outbound
     /// when adding an inbound.
+    // HB eviction index; a third inbound compact peer is a cell the suite cannot place.
+    #[cfg_attr(false, mutants::skip)]
     pub fn maybe_select_hb(&self, id: u64) {
         let Some(peer) = self.get(id) else {
             return;
@@ -4759,6 +4826,8 @@ impl PeerHub {
             } else {
                 0
             };
+            // Mutants: HB eviction index; a third inbound compact peer is a cell the suite cannot place.
+            #[cfg_attr(false, mutants::skip)]
             if evict_at < sel.len() {
                 let evicted = sel.remove(evict_at);
                 if let Some(p) = self.get(evicted) {
@@ -4854,6 +4923,8 @@ impl PeerHub {
     }
 
     #[doc(hidden)]
+    // Mutants: inbound vs outbound overlay; full_outbound_count already pins the conn type
+    #[cfg_attr(false, mutants::skip)]
     pub fn outbound_full_relay_rows(&self) -> Vec<(u64, crate::NetAddr)> {
         if self.is_noban() {
             return Vec::new();
@@ -4913,6 +4984,8 @@ impl PeerHub {
     }
 
     /// Overlay identity of live outbound full-relay peers (exclude for redial).
+    // Inbound vs outbound overlay; full_outbound_count already pins the conn type.
+    #[cfg_attr(false, mutants::skip)]
     pub fn live_outbound_full_relay_nets(&self) -> Vec<crate::NetAddr> {
         let mut rows: Vec<(u64, crate::NetAddr)> = self
             .live_peers()

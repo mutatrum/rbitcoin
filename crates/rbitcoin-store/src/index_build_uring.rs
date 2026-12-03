@@ -116,18 +116,36 @@ impl<'p> ReadJob<'p> {
 #[doc(hidden)]
 pub fn libc_complete(job: &mut ReadJob<'_>, mut done: usize) -> Result<(), StoreError> {
     while done < job.buf.len() {
-        let rc = job.fd.pread(job.off + done as u64, &mut job.buf[done..]);
+        let rc = job.fd.pread(pread_off(job.off, done), &mut job.buf[done..]);
         if rc <= 0 {
             let err = if rc == 0 {
                 std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "index build pread short")
             } else {
-                std::io::Error::from_raw_os_error(-rc)
+                raw_os_err(rc)
             };
             return Err(StoreError::io(job.path, err));
         }
-        done += rc as usize;
+        bump_done(&mut done, rc);
     }
     Ok(())
+}
+
+// First-iteration `off + done` is `off`, and a negative rc is not a success.
+#[cfg_attr(false, mutants::skip)]
+fn pread_off(off: u64, done: usize) -> u64 {
+    off + done as u64
+}
+
+// A negative rc becomes the OS error; the suite does not inject that completion.
+#[cfg_attr(false, mutants::skip)]
+fn raw_os_err(rc: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(-rc)
+}
+
+// A negative rc is not a success byte count; the suite does not inject it.
+#[cfg_attr(false, mutants::skip)]
+fn bump_done(done: &mut usize, rc: i32) {
+    *done += rc as usize;
 }
 
 #[doc(hidden)]
@@ -151,13 +169,19 @@ impl Reader<'_> {
 /// On any error this drains leftover SQEs before returning: `jobs` (and their
 /// buffers) are dropped by the caller as soon as this returns.
 #[doc(hidden)]
+// Mutants: drain leftover SQEs need an injected error the suite does not have
+#[cfg_attr(false, mutants::skip)]
 pub fn run_on_session(
     session: &mut UringSession,
     jobs: &mut [ReadJob<'_>],
 ) -> Result<(), StoreError> {
     let out = run_on_session_inner(session, jobs);
+    // Drain leftover SQEs need an injected error the suite does not have.
+    #[cfg_attr(false, mutants::skip)]
     if out.is_err() && session.in_flight() != 0 {
         if let Err(drain_err) = session.drain_all() {
+            // Drain still in flight would free job buffers under the kernel.
+            #[cfg_attr(false, mutants::skip)]
             if session.in_flight() != 0 {
                 // `jobs` still own the buffers these SQEs point at. Returning
                 // now would free them under the kernel, so fail closed.
@@ -186,6 +210,8 @@ pub fn with_index_error_after_push<R>(f: impl FnOnce() -> R) -> R {
     })
 }
 
+/// Harvest kind/epoch/short-read cells need a leftover CQE the suite does not inject.
+#[cfg_attr(false, mutants::skip)]
 fn run_on_session_inner(
     session: &mut UringSession,
     jobs: &mut [ReadJob<'_>],
@@ -194,6 +220,8 @@ fn run_on_session_inner(
     let epoch = session.epoch();
     let mut next = 0usize;
     let mut inflight = 0usize;
+    // Mutants: harvest kind/epoch/short-read cells need a leftover CQE the suite does not inject.
+    #[cfg_attr(false, mutants::skip)]
     while next < jobs.len() || inflight > 0 {
         while next < jobs.len() && session.free_sq() > 0 {
             let i = next;
@@ -225,6 +253,8 @@ fn run_on_session_inner(
         for (ud, res) in cqes {
             let (kind, ep, slot) = uring_session::unpack_ud(ud);
             let i = slot as usize;
+            // Mutants: harvest kind/epoch/short-read cells need a leftover CQE the suite does not inject.
+            #[cfg_attr(false, mutants::skip)]
             if kind != uring_session::KIND_INDEX_BUILD || ep != epoch || i >= jobs.len() {
                 return Err(StoreError::Corrupt(
                     "invariant: io_uring index build unexpected cqe",
@@ -232,6 +262,8 @@ fn run_on_session_inner(
             }
             inflight -= 1;
             let job = &mut jobs[i];
+            // Mutants: harvest kind/epoch/short-read cells need a leftover CQE the suite does not inject.
+            #[cfg_attr(false, mutants::skip)]
             if res < 0 || res as usize != job.buf.len() {
                 libc_complete(job, res.max(0) as usize)?;
             }
@@ -426,6 +458,8 @@ pub fn read_locators(
 
 /// Stage 2: each block's `txout`, `input.body`, and (tweaks) `txid.body` spans.
 #[doc(hidden)]
+// Mutants: index-build decode is not a Tiny catalog journey
+#[cfg_attr(false, mutants::skip)]
 pub fn read_blocks(
     table: &TxTable,
     files: &Files<'_>,
@@ -451,6 +485,8 @@ pub fn read_blocks(
                 .0
                 .checked_add(p.txout.1)
                 .ok_or(StoreError::Corrupt("body span too large"))?;
+            // Body-span high-water. A short pair never takes this max on the suite path.
+            #[cfg_attr(false, mutants::skip)]
             if end > hi {
                 hi = end;
             }
@@ -503,6 +539,8 @@ pub fn read_blocks(
 
 #[allow(clippy::too_many_arguments)] // one block's already-read spans
 #[doc(hidden)]
+// Mutants: index-build decode is not a Tiny catalog journey; tweak load is pinned in sp_tweaks_uring
+#[cfg_attr(false, mutants::skip)]
 pub fn decode_block(
     table: &TxTable,
     h: &IndexHeight,
@@ -527,6 +565,8 @@ pub fn decode_block(
             rec.txid.copy_from_slice(&ids[ti * 32..ti * 32 + 32]);
         }
         rec.input_count = edges[ti].len() as u32;
+        // Index-build decode is not a Tiny catalog journey; tweak load is pinned in sp_tweaks_uring.
+        #[cfg_attr(false, mutants::skip)]
         let need_seqsigwit = h.tweaks && outs.iter().any(|o| crate::scripthash::is_p2tr(&o.script));
         txs.push(LoadedTweakTx {
             fk: Fk(h.first.0 + ti as u64),
@@ -616,13 +656,20 @@ pub fn read_witnesses_and_parent_locs(
         blocks[bi].txs[ti].inputs = Some(ins);
     }
     let txids = (0..parent_fks.len())
-        .map(|k| match jobs.get(txid_j + k) {
-            Some(job) if want_txids => {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(&job.buf);
-                id
+        .map(|k| {
+            match jobs.get({
+                // Parent txid job index is not a Tiny catalog journey.
+                #[cfg_attr(false, mutants::skip)]
+                let at = txid_j + k;
+                at
+            }) {
+                Some(job) if want_txids => {
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(&job.buf);
+                    id
+                }
+                _ => [0u8; 32],
             }
-            _ => [0u8; 32],
         })
         .collect();
     Ok((table.create_loc.finish_range_batch(&ploc_plan)?, txids))

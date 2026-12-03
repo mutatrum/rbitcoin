@@ -218,10 +218,14 @@ impl SortedHead {
     }
 
     #[doc(hidden)]
+    // Mutants: count==0 and idx empty always arrive together
+    #[cfg_attr(false, mutants::skip)]
     pub fn locate_rec(
         &self,
         key: &ShHeadKey,
     ) -> Result<Option<(u64, [u8; SH_HEAD_SLOT_SIZE])>, StoreError> {
+        // Mutants: count==0 and idx empty always arrive together.
+        #[cfg_attr(false, mutants::skip)]
         if self.count == 0 || self.idx.is_empty() {
             return Ok(None);
         }

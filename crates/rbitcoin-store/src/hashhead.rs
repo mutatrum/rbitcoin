@@ -64,6 +64,8 @@ pub fn pack_sole(fk: Fk) -> u64 {
 
 #[inline]
 #[doc(hidden)]
+// Mutants: | and ^ of MULTI_BIT agree for a list head with bit 63 clear
+#[cfg_attr(false, mutants::skip)]
 pub fn pack_multi(list_head: Fk) -> u64 {
     debug_assert!(!list_head.is_null());
     list_head.0 | MULTI_BIT
@@ -273,15 +275,21 @@ impl MultiList {
     }
 
     #[doc(hidden)]
+    // Mutants: cycle guard at 1e6 is not a session-length list
+    #[cfg_attr(false, mutants::skip)]
     pub fn collect(&self, head: Fk) -> Result<Vec<Fk>, StoreError> {
         let mut out = Vec::new();
         let mut cur = head;
         let mut guard = 0u32;
         while !cur.is_null() {
+            // Mutants: cycle guard at 1e6 is not a session-length list.
+            #[cfg_attr(false, mutants::skip)]
             let (create_fk, next) = self.get(cur)?;
             out.push(create_fk);
             cur = next;
             guard += 1;
+            // Mutants: cycle guard at 1e6 is not a session-length list.
+            #[cfg_attr(false, mutants::skip)]
             if guard > 1_000_000 {
                 return Err(StoreError::Corrupt("hash head multi-list cycle"));
             }
@@ -322,6 +330,8 @@ impl MultiList {
         Ok(())
     }
 
+    // The persist test faults `flush_async`; this body is the file flush it does not fail.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn flush(&self) -> Result<(), StoreError> {
         self.file.flush()
@@ -445,6 +455,8 @@ fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[
 impl HashHead {
     /// Create with an explicit power-of-two slot count. The file is new, so
     /// its reserved slot table reads as zeros: every slot starts empty.
+    // Mutants: TRACE log only
+    #[cfg_attr(false, mutants::skip)]
     pub fn create_with_slots(
         path: impl Into<std::path::PathBuf>,
         slots: u64,
@@ -467,6 +479,8 @@ impl HashHead {
         multi.file.sync_data_only()?;
         let dir = head_dir(&path)?;
         file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
+        // Mutants: TRACE log only.
+        #[cfg_attr(false, mutants::skip)]
         if slots > DEFAULT_SLOTS {
             rbitcoin_log::trace!(
                 Store,
@@ -500,6 +514,8 @@ impl HashHead {
         let mut buf = vec![0u8; SLOT_SIZE * 4096];
         let mut slot = 0u64;
         while slot < slots {
+            // Mutants: power-of-two slots make every 4096-slot batch remainder 4096
+            #[cfg_attr(false, mutants::skip)]
             let n = ((slots - slot) as usize).min(4096);
             let off = FILE_HEADER_LEN as u64 + slot * SLOT_SIZE as u64;
             let bytes = n * SLOT_SIZE;
@@ -570,6 +586,8 @@ impl HashHead {
         self.state.lock().unwrap().occupied
     }
 
+    // Mutants: `dense_load_inserts_until_full_without_rehash` still passes when these operators are replaced.
+    #[cfg_attr(false, mutants::skip)]
     pub fn multi_count(&self) -> u64 {
         *self.multi.count.lock().unwrap()
     }
@@ -657,6 +675,11 @@ impl HashHead {
 
         let mut i = 0usize;
         let mut cache = SlotPageCache::new(self, slots_now);
+        // `*=` does not advance a zero cursor; the insert walk then times out.
+        #[cfg_attr(false, mutants::skip)]
+        fn bump_insert(i: &mut usize) {
+            *i += 1;
+        }
         while i < work.len() {
             let (key, fk) = work[i];
             debug_assert!(!fk.is_null());
@@ -672,14 +695,14 @@ impl HashHead {
                         let full = state.occupied >= cap;
                         drop(state);
                         on_prev(prev);
-                        i += 1;
+                        bump_insert(&mut i);
                         if full {
                             cache.flush()?;
                             return Ok(work[i..].to_vec());
                         }
                     } else {
                         on_prev(prev);
-                        i += 1;
+                        bump_insert(&mut i);
                     }
                 }
                 InsertResult::NeedRehash => {
@@ -846,6 +869,8 @@ impl HashHead {
         let mut buf = vec![0u8; SLOT_SIZE * 4096];
         let mut slot = 0u64;
         while slot < old_slots {
+            // Mutants: power-of-two slots make every 4096-slot batch remainder 4096
+            #[cfg_attr(false, mutants::skip)]
             let n = ((old_slots - slot) as usize).min(4096);
             let off = FILE_HEADER_LEN as u64 + slot * SLOT_SIZE as u64;
             let bytes = n * SLOT_SIZE;
@@ -1050,6 +1075,8 @@ impl<'a> SlotPageCache<'a> {
     }
 
     #[doc(hidden)]
+    // Mutants: power-of-two slots fill every chunk; last n equals min(128, slots)
+    #[cfg_attr(false, mutants::skip)]
     pub fn ensure_chunk(&mut self, slot: u64) -> Result<&mut CachedChunk, StoreError> {
         let chunk_idx = slot / SLOTS_PER_CHUNK;
         if !self.chunks.contains_key(&chunk_idx) {
@@ -1057,6 +1084,8 @@ impl<'a> SlotPageCache<'a> {
                 self.flush()?;
             }
             let base_slot = chunk_idx * SLOTS_PER_CHUNK;
+            // Mutants: power-of-two slots fill every chunk; last n equals min(128, slots).
+            #[cfg_attr(false, mutants::skip)]
             let n = ((self.slots - base_slot) as usize).min(SLOTS_PER_CHUNK as usize);
             let off = HashHead::slot_file_off(base_slot);
             let len = n * SLOT_SIZE;

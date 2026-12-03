@@ -88,3 +88,54 @@ fn signet_challenge_applies_above_genesis() {
     );
     let _ = std::fs::remove_dir_all(&path);
 }
+
+fn prepared_at(height: u32, hash: [u8; 32]) -> Prepared {
+    Prepared {
+        height: Height(height),
+        header_fk: Fk(u64::from(height)),
+        tx_fks: Vec::new(),
+        jobs: Vec::new(),
+        spends: Vec::new(),
+        fees: 0,
+        check_scripts: false,
+        time: 0,
+        bits: bitcoin::CompactTarget::from_consensus(0),
+        hash,
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }
+}
+
+/// The BIP34 header is the in-write block at that height, inclusive on both
+/// ends. Below or above the span is a miss.
+#[test]
+fn bip34_header_in_write_neighborhood() {
+    let params = ChainParams::mainnet();
+    let h = params.btc.bip34_height;
+    let hash = [0x34u8; 32];
+    let at = prepared_at(h, hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&at)),
+        Some(bitcoin::BlockHash::from_byte_array(hash))
+    );
+    let below = prepared_at(h.saturating_sub(1), hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&below)),
+        None
+    );
+    let above = prepared_at(h.saturating_add(1), hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&above)),
+        None
+    );
+    let span = [
+        prepared_at(h.saturating_sub(1), [1; 32]),
+        prepared_at(h, hash),
+    ];
+    assert_eq!(
+        bip34_header_in_write(&params, &span),
+        Some(bitcoin::BlockHash::from_byte_array(hash))
+    );
+    let empty: [Prepared; 0] = [];
+    assert_eq!(bip34_header_in_write(&params, &empty), None);
+}

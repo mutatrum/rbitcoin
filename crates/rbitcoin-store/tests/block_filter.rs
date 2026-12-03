@@ -976,3 +976,24 @@ fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
     assert_eq!(t.next_height(), Height(2));
     assert_eq!(t.filter(Height(1)).unwrap(), Some((vec![1u8; 4], slot(1))));
 }
+
+/// Neighborhood of short meta and `truncate_through` keep-slot cells.
+#[test]
+fn block_filter_short_meta_and_truncate_keep() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 4);
+    t.truncate_through(Some(Height(2))).unwrap();
+    assert_eq!(t.next_height(), Height(3));
+    assert!(t.filter(Height(3)).unwrap().is_none());
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().1, slot(2));
+    drop(t);
+    let meta = BlockFilterTable::meta_path(dir.path());
+    let mut raw = fs::read(&meta).unwrap();
+    raw.truncate(HDR as usize + 2);
+    fs::write(&meta, &raw).unwrap();
+    assert!(matches!(
+        BlockFilterTable::open(dir.path()),
+        Err(StoreError::Corrupt(_))
+    ));
+}

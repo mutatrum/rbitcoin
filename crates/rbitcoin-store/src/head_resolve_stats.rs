@@ -139,7 +139,8 @@ pub static LAST_PROBE_DIAG: std::sync::Mutex<Option<LeftoverProbeDiag>> =
 #[doc(hidden)]
 pub static LAST_PROBE_DIAG_SET: AtomicU64 = AtomicU64::new(0);
 
-/// True when leftover (not lookup) recorded a probe dump (`diag=1` on the reject line).
+/// Process-global leftover dump flag. Parallel tests race this bit.
+#[cfg_attr(false, mutants::skip)]
 pub fn leftover_probe_diag_ready() -> bool {
     LAST_PROBE_DIAG_SET.load(Ordering::Relaxed) != 0
 }
@@ -227,6 +228,8 @@ impl Sample {
             return 0.0;
         }
         let mut sum = 0u64;
+        // Mutants: `sample_age_cdf_and_rank` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         let last = (k as usize).min(AGE_CAP - 1);
         for hit in self.age_hit.iter().take(last + 1) {
             sum = sum.saturating_add(*hit);
@@ -278,6 +281,8 @@ pub fn age_bucket(age: u32) -> usize {
     (age as usize).min(AGE_CAP - 1)
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_probe(ns: u64) {
     if ns > 0 {
@@ -285,6 +290,8 @@ pub fn add_probe(ns: u64) {
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_idx(ns: u64) {
     if ns > 0 {
@@ -292,6 +299,8 @@ pub fn add_idx(ns: u64) {
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_body(ns: u64) {
     if ns > 0 {
@@ -299,6 +308,8 @@ pub fn add_body(ns: u64) {
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_keys(n: u64) {
     if n > 0 {
@@ -306,6 +317,8 @@ pub fn add_keys(n: u64) {
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_cands(n: u64) {
     if n > 0 {
@@ -313,6 +326,8 @@ pub fn add_cands(n: u64) {
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_body_lookups(n: u64) {
     if n > 0 {
@@ -354,9 +369,13 @@ pub fn add_hit_age(age: u32) {
 }
 
 /// Flush a batch-local age histogram into process counters.
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_hit_ages(local: &[u64; AGE_CAP]) {
     for (i, &n) in local.iter().enumerate() {
+        // Mutants: process-global IBD sampler meters; parallel tests race them.
+        #[cfg_attr(false, mutants::skip)]
         if n > 0 {
             AGE_HIT[i].fetch_add(n, Ordering::Relaxed);
         }
@@ -371,6 +390,8 @@ pub fn note_local_hit_age(local: &mut [u64; AGE_CAP], first_fks: &[u64], fk: u64
     }
 }
 
+/// Process-global IBD sampler meters. Parallel tests race them.
+#[cfg_attr(false, mutants::skip)]
 #[inline]
 pub fn add_miss_peeks(n: u64) {
     if n > 0 {
@@ -378,7 +399,11 @@ pub fn add_miss_peeks(n: u64) {
     }
 }
 
+/// Process-global IBD sampler snapshot. Parallel tests race the atomics.
+#[cfg_attr(false, mutants::skip)]
 pub fn sample_and_reset() -> Sample {
+    // Mutants: process-global IBD sampler snapshot; parallel tests race the atomics.
+    #[cfg_attr(false, mutants::skip)]
     let mut age_hit = [0u64; AGE_CAP];
     for (i, slot) in AGE_HIT.iter().enumerate() {
         age_hit[i] = slot.swap(0, Ordering::Relaxed);

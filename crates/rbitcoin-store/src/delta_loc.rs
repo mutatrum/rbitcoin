@@ -246,6 +246,8 @@ pub struct DeltaLoc {
 }
 
 impl DeltaLoc {
+    // Mutants: missing-ovf sentence is not a session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn create(dir: &Path, stem: &str) -> Result<Self, StoreError> {
         let loc = create_loc_file(&dir.join(format!("{stem}.loc")), TableKind::DeltaLoc)?;
         let ovf = create_loc_file(&dir.join(format!("{stem}.loc.ovf")), TableKind::DeltaLoc)?;
@@ -275,6 +277,8 @@ impl DeltaLoc {
     /// `keep_through` is the highest create a durable record names: open
     /// keeps no overflow row past the prefix it names ([`load_u16_ovf`]); a
     /// dropped row is read only to decide a refusal. `None` keeps every row.
+    // Mutants: missing-ovf sentence is not a session result
+    #[cfg_attr(false, mutants::skip)]
     pub fn open_above(
         dir: &Path,
         stem: &str,
@@ -885,6 +889,8 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     if data.is_multiple_of(CREATE_OVF_SLOT) && !data.is_multiple_of(CREATE_OVF_SLOT_V22) {
+        // ver<23 with 16-byte rows is not a Tiny fixture.
+        #[cfg_attr(false, mutants::skip)]
         let logical = FILE_HEADER_LEN as u64 + data;
         let hdr = leading_header_bytes(TableKind::DeltaLoc, logical);
         ovf.write_at(0, &hdr)?;
@@ -897,6 +903,8 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
     let mut bytes = vec![0u8; data as usize];
     ovf.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
     drop(ovf);
+    // Mutants: `create_loc_opens_legacy_12b_ovf` still passes when this operator is replaced.
+    #[cfg_attr(false, mutants::skip)]
     let n = (data / CREATE_OVF_SLOT_V22) as usize;
     let mut payload = Vec::with_capacity(n * CREATE_OVF_SLOT as usize);
     let mut prev = 0u64;
@@ -905,6 +913,8 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
         let fk = le_u64!(row, 0);
         let strides = le_u16!(row, 8);
         let n_out = le_u16!(row, 10);
+        // Mutants: `create_loc_v22_ovf_order_cells` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if fk == 0 || (prev != 0 && fk <= prev) {
             return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
         }

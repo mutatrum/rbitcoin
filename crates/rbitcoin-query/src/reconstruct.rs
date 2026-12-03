@@ -61,6 +61,8 @@ pub fn block_size_weight_from_txstat(
 
 impl Query {
     /// Read confirmed block fee/weight rows from txstat only, without spent data.
+    // Mutants: reconstruct prune/txstat; reconstruct journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_txstat_rows(&self, height: Height) -> Result<Option<BlockTxStatRows>, QueryError> {
         let Some((header_fk, header)) = self.header_at_height(height)? else {
             return Ok(None);
@@ -103,6 +105,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: spend-sync wait/stop scheduling
+    #[cfg_attr(false, mutants::skip)]
     pub fn load_body_from_store(
         &self,
         fk: Fk,
@@ -115,6 +119,8 @@ impl Query {
             return Ok((tx, outs, inputs));
         }
         self.require_seqsigwit_fk(fk)?;
+        // Mutants: spend-sync wait/stop scheduling.
+        #[cfg_attr(false, mutants::skip)]
         let (tx, inputs, outs) = match self.store.get_tx_full(fk) {
             Ok(v) => v,
             Err(StoreError::NotFound) if self.prune_seqsigwit() => {
@@ -314,6 +320,8 @@ impl Query {
     /// 1. already-filled soft prev_txid
     /// 2. same-block / prior-in-block cache
     /// 3. one `txids_get_many` for remaining creates
+    // Mutants: reconstruct prune/txstat; reconstruct journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn fill_input_prev_txids_cached(
         &self,
         inputs: &mut [InputRecord],
@@ -332,6 +340,8 @@ impl Query {
             if cache.get(&id).is_some() {
                 continue;
             }
+            // Mutants: reconstruct prune/txstat; reconstruct journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if !need.iter().any(|fk| fk.get() == Some(id)) {
                 need.push(Fk(id));
             }

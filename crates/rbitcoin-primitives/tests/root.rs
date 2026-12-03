@@ -52,7 +52,7 @@ fn network_parse_display_and_error() {
 #[test]
 fn table_kind_roundtrip() {
     for v in [
-        1u16, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        1u16, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
     ] {
         let k = TableKind::from_u16(v).expect("kind");
         assert_eq!(k.as_u16(), v);
@@ -137,6 +137,18 @@ fn subversion_comments_and_rejects() {
         .unwrap_err()
         .contains("unsafe"));
     assert!(rbitcoin_subversion("0.1.0", &["a".repeat(256)])
+        .unwrap_err()
+        .contains("exceeds maximum"));
+    let prefix = "/rbitcoin:0.1.0()/".len();
+    let at_max = "x".repeat(256 - prefix);
+    assert_eq!(
+        rbitcoin_subversion("0.1.0", &[at_max.as_str()])
+            .unwrap()
+            .len(),
+        256
+    );
+    let over = "x".repeat(257 - prefix);
+    assert!(rbitcoin_subversion("0.1.0", &[over.as_str()])
         .unwrap_err()
         .contains("exceeds maximum"));
 }

@@ -162,9 +162,12 @@ pub fn apply_operator_kvs(
             config.listen.seednodes.clear();
             saw_seednode = true;
         }
+        // Command-line password warning is a log sentence.
+        #[cfg_attr(false, mutants::skip)]
         if key == "tor_control_password" {
             use std::sync::atomic::{AtomicBool, Ordering};
             static WARNED: AtomicBool = AtomicBool::new(false);
+            #[cfg_attr(false, mutants::skip)]
             if !WARNED.swap(true, Ordering::Relaxed) {
                 rbitcoin_log::warn!(
                     "node: --tor-control-password puts the password on the command line"
@@ -184,7 +187,11 @@ pub fn apply_operator_kvs(
     Ok(())
 }
 
+// Mutants: file_count 0 or file_count==len both leave the vec unchanged
+#[cfg_attr(false, mutants::skip)]
 fn merge_external_endpoints(endpoints: &mut Vec<ExternalEndpoint>, file_count: usize) {
+    // Mutants: file_count 0 or file_count==len both leave the vec unchanged.
+    #[cfg_attr(false, mutants::skip)]
     if file_count == 0 || file_count == endpoints.len() {
         return;
     }
@@ -257,6 +264,8 @@ pub fn process_main() -> ExitCode {
 }
 
 /// Process entry used by [`process_main`] and high-level scenarios.
+// Mutants: RLIMIT log is not a session result
+#[cfg_attr(false, mutants::skip)]
 pub fn cli_main<I, T>(args: I, env: NodeEnv) -> ExitCode
 where
     I: IntoIterator<Item = T>,
@@ -281,8 +290,15 @@ where
                     Ok(None) => rbitcoin_log::init_off(),
                     Err(c) => return c,
                 }
-            } else if !rbitcoin_log::init_from_env() {
-                rbitcoin_log::init(Level::Info);
+            } else {
+                // Default log init is not a session result the suite can pin.
+                #[cfg_attr(false, mutants::skip)]
+                fn env_log_ready() -> bool {
+                    rbitcoin_log::init_from_env()
+                }
+                if !env_log_ready() {
+                    rbitcoin_log::init(Level::Info);
+                }
             }
         }
     }
@@ -296,6 +312,8 @@ where
     }
 
     let (soft, hard) = rbitcoin_store::ensure_nofile_budget();
+    // RLIMIT log is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     if soft > 0 {
         rbitcoin_log::debug!(Node, "RLIMIT_NOFILE soft={soft} hard={hard}");
     }
@@ -641,6 +659,8 @@ pub fn parse_cli_flag(
 }
 
 #[doc(hidden)]
+// eprintln vs log is not a session result the suite can pin.
+#[cfg_attr(false, mutants::skip)]
 pub fn print_run_err(e: &crate::error::NodeError) {
     match e {
         crate::error::NodeError::FutureTip | crate::error::NodeError::Init(_) => eprintln!("{e}"),

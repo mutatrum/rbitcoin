@@ -464,3 +464,35 @@ fn archived_create_pairs_from_stamp_metas() {
         .expect("zero txid skipped")
         .is_empty());
 }
+
+/// In-batch later creates are not external unless `outside` names an earlier
+/// copy. Deleting `!` would ask the store for a parent this wave still holds.
+#[test]
+fn spend_needs_external_parent_neighborhood() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_query::TxidMap;
+    let prev = [1u8; 32];
+    let mut latest = TxidMap::default();
+    latest.insert(prev, 10);
+    let copies = BatchCopies {
+        latest,
+        repeats: TxidMap::default(),
+    };
+    assert!(
+        !spend_needs_external_parent(&copies, &prev, Fk(5), false),
+        "in-batch create after the spender is not an external parent"
+    );
+    assert!(
+        spend_needs_external_parent(&copies, &prev, Fk(5), true),
+        "an earlier copy outside the wave is still external"
+    );
+    let unknown = [2u8; 32];
+    assert!(
+        spend_needs_external_parent(&copies, &unknown, Fk(5), false),
+        "a txid this wave never created is external"
+    );
+    assert!(
+        !spend_needs_external_parent(&copies, &prev, Fk(20), false),
+        "a strictly earlier in-batch copy is already a coin"
+    );
+}

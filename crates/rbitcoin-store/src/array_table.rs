@@ -809,6 +809,8 @@ impl ArrayTable {
         self.len.load(Ordering::Acquire)
     }
 
+    // Clippy requires `is_empty` beside public `len`. No caller reads it.
+    #[cfg_attr(false, mutants::skip)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

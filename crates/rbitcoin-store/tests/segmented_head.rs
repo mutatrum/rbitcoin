@@ -798,3 +798,31 @@ fn open_tail_snapshot_footer_decides_before_load() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Neighborhood of slots / unsynced_first_fk / open_map_bytes / read_meta_buf.
+#[test]
+fn segmented_head_slot_and_meta_cells() {
+    let dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    assert_eq!(h.slots(), 1u64 << 10);
+    h.ensure_open_for(1).unwrap();
+    assert_eq!(h.unsynced_first_fk(), 1);
+    assert!(h.open_map_bytes() > 1);
+    assert_eq!(h.sealed_mphf_g_resident_bytes(), 0);
+    assert_eq!(h.sealed_fuse_resident_bytes(), 0);
+    let raw = std::fs::read(meta_path(&dir)).unwrap();
+    let (bits, descs) = read_meta_buf(&raw).unwrap();
+    assert_eq!(bits, 10);
+    assert_eq!(descs.len(), 1);
+    let mut bad_ver = raw.clone();
+    bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert!(matches!(
+        read_meta_buf(&bad_ver),
+        Err(StoreError::Corrupt(_))
+    ));
+    let mut short = raw.clone();
+    short.truncate(raw.len() - 1);
+    assert!(matches!(read_meta_buf(&short), Err(StoreError::Corrupt(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}

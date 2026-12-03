@@ -57,6 +57,38 @@ fn fuse8_segment_length_must_be_power_of_two() {
     }
 }
 
+/// Neighborhood of v2 `min_fp = segment_count_length + 2 * segment_length`.
+#[test]
+fn fuse8_fingerprints_shorter_than_hash_geometry() {
+    let segment_length = 4u32;
+    let segment_count_length = 4u32;
+    let min_fp = u64::from(segment_count_length) + 2 * u64::from(segment_length);
+    assert_eq!(min_fp, 12);
+    let mut ok = vec![0u8; 28 + min_fp as usize];
+    ok[8..12].copy_from_slice(&segment_length.to_le_bytes());
+    ok[12..16].copy_from_slice(&(segment_length - 1).to_le_bytes());
+    ok[16..20].copy_from_slice(&segment_count_length.to_le_bytes());
+    ok[20..28].copy_from_slice(&min_fp.to_le_bytes());
+    parse_v2_geometry(&ok).expect("exact min_fp");
+    let mut short = ok.clone();
+    let n = min_fp - 1;
+    short.truncate(28 + n as usize);
+    short[20..28].copy_from_slice(&n.to_le_bytes());
+    match parse_v2_geometry(&short) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("shorter"), "{msg}"),
+        _ => panic!("short geometry must be corrupt"),
+    }
+    let mut tiny = vec![0u8; 28 + 5];
+    tiny[8..12].copy_from_slice(&segment_length.to_le_bytes());
+    tiny[12..16].copy_from_slice(&(segment_length - 1).to_le_bytes());
+    tiny[16..20].copy_from_slice(&segment_count_length.to_le_bytes());
+    tiny[20..28].copy_from_slice(&5u64.to_le_bytes());
+    match parse_v2_geometry(&tiny) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("shorter"), "{msg}"),
+        _ => panic!("5-byte fingerprint must be corrupt"),
+    }
+}
+
 fn decode_body(payload: &[u8]) -> Result<BinaryFuse8, StoreError> {
     let geo = parse_v2_geometry(payload)?;
     let fingerprints = Fingerprints::Heap(

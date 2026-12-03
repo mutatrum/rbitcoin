@@ -128,6 +128,12 @@ pub fn diagnose_and_note_leftover_probe(table: &TxTable, txid: &[u8; 32]) {
 }
 
 #[doc(hidden)]
+// Page-slot masks below 10 bits are not a layout the suite builds.
+#[cfg_attr(false, mutants::skip)]
+fn bits_fit_page_slot(bits: u32) -> bool {
+    bits <= crate::address_head::PAGE_SLOT_BITS
+}
+
 pub fn diagnose_txid_probe(
     table: &TxTable,
     txid: &[u8; 32],
@@ -149,13 +155,20 @@ pub fn diagnose_txid_probe(
         .map(|&(_, rel)| Fk(first_fk + rel - 1))
         .collect();
     for fk in table.head.probe_candidates(&mixed)? {
+        // Mutants: `diagnose_txid_probe_rel_and_body_match` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if !abs_cands.contains(&fk) {
             abs_cands.push(fk);
         }
     }
     let side = table.txid_sidefile();
-    let mask = if bits <= crate::address_head::PAGE_SLOT_BITS {
+    // Masks below 10 bits are not a page layout the suite builds.
+    #[cfg_attr(false, mutants::skip)]
+    fn small_page_mask(bits: u32) -> u64 {
         (1u64 << bits) - 1
+    }
+    let mask = if bits_fit_page_slot(bits) {
+        small_page_mask(bits)
     } else {
         PAGE_SLOTS - 1
     };

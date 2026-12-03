@@ -105,7 +105,10 @@ fn append_tx_sizes_only_when_both_sides_match_packed() {
 
     let mut right_only = size_plan(1, false);
     right_only.append(size_plan(2, true));
-    assert_ne!(right_only.tx_sizes.len(), right_only.packed.len());
+    assert!(
+        right_only.tx_sizes.is_empty(),
+        "a size vector on only the right plan stays off the append"
+    );
 }
 
 fn coinbase_apply(i: u64) -> TxApply {
@@ -2205,4 +2208,156 @@ fn create_in_header_ranges_matches_the_block_of_the_spend() {
         }
     }
     assert!(!ArchiveWritePlan::create_in_header_ranges(&[], Fk(12), 12));
+}
+
+/// Newest in-batch create strictly before the spender. `<=` would pick a
+/// same-fk copy that is not yet a coin.
+#[test]
+fn batch_copy_before_is_strictly_earlier() {
+    use rbitcoin_query::archive::batch_copy_before;
+    assert_eq!(batch_copy_before(Some(Fk(5)), None, Fk(5)), None);
+    assert_eq!(batch_copy_before(Some(Fk(4)), None, Fk(5)), Some(Fk(4)));
+    let repeats = [Fk(2), Fk(4), Fk(7)];
+    assert_eq!(
+        batch_copy_before(Some(Fk(7)), Some(&repeats), Fk(5)),
+        Some(Fk(4))
+    );
+    assert_eq!(batch_copy_before(Some(Fk(7)), Some(&repeats), Fk(2)), None);
+}
+
+/// Append keeps index_tx if either side asked. `&=` would drop a true on
+/// an earlier false.
+#[test]
+fn append_or_index_tx_from_either_side() {
+    let mut a = size_plan(1, true);
+    a.index_tx = false;
+    let mut b = size_plan(2, true);
+    b.index_tx = true;
+    a.append(b);
+    assert!(a.index_tx);
+    let mut c = size_plan(3, true);
+    c.index_tx = true;
+    let mut d = size_plan(4, true);
+    d.index_tx = false;
+    c.append(d);
+    assert!(c.index_tx);
+}
+
+/// Fee rows append only when both sides match packed. `||` would concat a
+/// mismatched right onto a matching left.
+#[test]
+fn append_fees_only_when_both_sides_match_packed() {
+    let mut left = size_plan(1, true);
+    left.tx_fees = vec![1];
+    let mut right = size_plan(2, true);
+    right.tx_fees = vec![2, 9];
+    right.packed.truncate(1);
+    left.append(right);
+    assert_eq!(left.tx_fees, vec![1], "mismatched right must not concat");
+}
+
+/// Records pins have no retained wire blob. `Some(0)` / `Some(1)` would
+/// pretend they share one.
+#[test]
+fn records_pin_has_no_retained_outs_addr() {
+    let pin = rbitcoin_query::CreatePinInner::records(
+        TxRecord {
+            txid: [0x11; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    );
+    assert!(pin.retained_outs_addr().is_none());
+}
+
+/// Coinbase or a null prev txid is not an external parent.
+#[test]
+fn collect_plan_need_skips_coinbase_and_null_prev() {
+    use rbitcoin_query::archive::{collect_plan_need_external, PlanIn, PlanRow};
+    let work = [PlanRow {
+        tx_fk: Fk(1),
+        tx: TxRecord {
+            txid: [1u8; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 2,
+            output_count: 1,
+        },
+        ins: vec![
+            PlanIn {
+                prev_txid: [0u8; 32],
+                prev_index: u32::MAX,
+                is_coinbase: true,
+            },
+            PlanIn {
+                prev_txid: [0u8; 32],
+                prev_index: 0,
+                is_coinbase: false,
+            },
+        ],
+        block: Arc::new(bitcoin::blockdata::constants::genesis_block(
+            bitcoin::Network::Regtest,
+        )),
+        tx_index: 0,
+    }];
+    let need = collect_plan_need_external(
+        &work,
+        &rbitcoin_query::TxidMap::default(),
+        &rbitcoin_query::TxidMap::default(),
+        None,
+        |_| false,
+    );
+    assert!(need.is_empty());
+}
+
+/// Either fee or size length off packed is corrupt. `&&` would accept a
+/// one-sided mismatch.
+#[test]
+fn stamp_txstat_refuses_when_either_side_mismatches() {
+    let mut fees_only = size_plan(1, true);
+    fees_only.tx_fees = vec![1];
+    fees_only.tx_sizes.clear();
+    assert!(rbitcoin_query::archive::stamp_txstat_rows(&fees_only).is_err());
+    let mut sizes_only = size_plan(2, true);
+    sizes_only.tx_fees.clear();
+    assert!(rbitcoin_query::archive::stamp_txstat_rows(&sizes_only).is_err());
+}
+
+/// Wire vout must match the edge. `&&` would accept a txid hit with a
+/// wrong vout.
+#[test]
+fn wire_edges_match_rejects_vout_mismatch() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
+    use rbitcoin_query::SpendEdge;
+    let prev = [7u8; 32];
+    let tx = Transaction {
+        version: TxVersion::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array(prev),
+                vout: 1,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![],
+    };
+    let mut edge = SpendEdge {
+        prev_txid: prev,
+        vout: 0,
+        spend_fk: Fk(9),
+        create_fk: Fk(8),
+        vin: 0,
+    };
+    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_err());
+    edge.vout = 1;
+    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_ok());
 }

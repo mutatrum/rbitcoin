@@ -26,6 +26,8 @@ pub fn validate_header(
 }
 
 /// [`validate_header`] using a caller-computed header hash (lookup already hashed).
+// Mutants: log arm for Rules
+#[cfg_attr(false, mutants::skip)]
 pub fn validate_header_hashed(
     query: &Query,
     params: &ChainParams,
@@ -74,6 +76,8 @@ pub fn validate_header_hashed(
     .map_err(ConfirmError::from);
     if own_guard {
         let applied = result.is_ok();
+        // Mutants: log arm for Rules.
+        #[cfg_attr(false, mutants::skip)]
         let stopped = match &result {
             Err(ConfirmError::Rules(err)) => Some(err),
             _ => None,

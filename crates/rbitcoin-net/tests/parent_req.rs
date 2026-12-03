@@ -338,3 +338,108 @@ fn indexes_match_rows_after_every_call() {
     }
     assert!(t.by_hash.is_empty() && t.due_by_peer.is_empty() && t.inflight_by_peer.is_empty());
 }
+
+/// Neighborhood of schedule / rearm / select / forget that the parent
+/// GETDATA journey already reaches.
+#[test]
+fn parent_tracker_schedule_rearm_select_neighborhood() {
+    let hash = [0xab; 32];
+    let mut t = ParentTracker::new();
+    t.schedule(hash, 1, true, 1_000);
+    t.schedule(hash, 2, true, 1_000);
+    assert_eq!(t.announcements, 2, "a second peer's txid row is kept");
+    assert!(!t.by_hash.is_empty());
+
+    let mut t = ParentTracker::new();
+    assert_eq!(
+        t.note_inv(InvSource::new(1, false), hash, 1_000, true),
+        ParentNote::Deferred
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, false),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(
+            InvSource::new(1, false),
+            hash,
+            1_000 + NONPREF_PEER_TX_DELAY_SECS,
+            true
+        ),
+        ParentNote::RequestNow,
+        "a wtxid waiter is not blocked by another peer's txid request"
+    );
+
+    let mut t = ParentTracker::new();
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, true),
+        ParentNote::Deferred
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, true),
+        ParentNote::Deferred,
+        "another in-flight wtxid keeps this announcer waiting"
+    );
+
+    let mut t = ParentTracker::new();
+    t.schedule(hash, 1, true, 1_000);
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, false),
+        ParentNote::RequestNow,
+        "reqtime equal to now is due"
+    );
+
+    let mut t = ParentTracker::new();
+    let other = [0xcd; 32];
+    t.note_inv(InvSource::new(1, true), hash, 1_000, true);
+    t.note_inv(InvSource::new(1, true), other, 1_000, true);
+    t.note_not_found(1, hash);
+    assert!(t.slot_all_failed(&hash));
+    assert!(!t.slot_all_failed(&other));
+    assert!(!t.slot_all_failed(&[0xff; 32]));
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(2));
+    t.remove_hash(&hash);
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    assert!(t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&other)));
+
+    let mut t = ParentTracker::new();
+    t.note_inv(InvSource::new(1, true), hash, 1_000, true);
+    t.schedule(hash, 1, true, 1_000);
+    t.drop_kind(&hash, true);
+    assert!(
+        t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&hash)),
+        "the remaining txid row still owns the hash"
+    );
+
+    let mut t = ParentTracker::new();
+    t.note_inv(InvSource::new(1, true), hash, 2_000, true);
+    t.by_hash.get_mut(&hash).unwrap().anns[0].failed = true;
+    t.by_hash.get_mut(&hash).unwrap().anns[0].requested_until = None;
+    t.by_hash.get_mut(&hash).unwrap().anns[0].due_at = None;
+    assert_eq!(
+        t.note_inv(InvSource::new(2, false), hash, 2_000, true),
+        ParentNote::Deferred
+    );
+    assert_eq!(
+        t.select(2, 2_000 + NONPREF_PEER_TX_DELAY_SECS, &hash),
+        Some(true),
+        "a failed preferred announcer does not block a due inbound"
+    );
+
+    let mut t = ParentTracker::new();
+    t.note_inv(InvSource::new(1, true), hash, 3_000, true);
+    t.by_hash.get_mut(&hash).unwrap().anns[0].reqtime = 3_000 + NONPREF_PEER_TX_DELAY_SECS + 10;
+    t.by_hash.get_mut(&hash).unwrap().anns[0].requested_until = None;
+    t.by_hash.get_mut(&hash).unwrap().anns[0].due_at =
+        Some(3_000 + NONPREF_PEER_TX_DELAY_SECS + 10);
+    t.note_inv(InvSource::new(2, false), hash, 3_000, true);
+    assert_eq!(
+        t.select(2, 3_000 + NONPREF_PEER_TX_DELAY_SECS, &hash),
+        Some(true),
+        "a preferred announcer still in its delay does not win"
+    );
+}

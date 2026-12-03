@@ -1048,6 +1048,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "mimalloc-safe",
+ "mutants",
  "rbitcoin-consensus",
  "rbitcoin-electrum",
  "rbitcoin-esplora",
@@ -1071,6 +1072,7 @@ version = "0.10.99"
 dependencies = [
  "bitcoin_hashes 0.14.101",
  "hex-conservative 0.2.3",
+ "mutants",
 ]
 
 [[package]]
@@ -1097,6 +1099,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hyper",
  "hyper-util",
+ "mutants",
  "rbitcoin-consensus",
  "rbitcoin-log",
  "rbitcoin-net",

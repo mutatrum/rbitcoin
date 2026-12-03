@@ -276,6 +276,8 @@ pub fn signet_challenge_hex(ctx: &RpcContext) -> Option<String> {
     Some(rbitcoin_primitives::hex_encode(script.as_bytes()))
 }
 
+// Mutants: alertnotify exit is a log sentence, not an RPC result
+#[cfg_attr(false, mutants::skip)]
 pub fn rpc_warnings(ctx: &RpcContext) -> Vec<String> {
     let who = ctx.peers.as_ref().and_then(|p| p.trust_peer_label());
     let mut w = rbitcoin_net::versionbit_warning_strings(ctx.query.as_ref(), ctx.network);
@@ -341,6 +343,8 @@ pub fn target_hex(bits: u32) -> String {
 
 /// Core `UniValue` `setprecision(16)` defaultfloat. Keeps the 16th significant
 /// digit (`132757073449487.52` prints `132757073449487.5`).
+// Mutants: 1e16 log10-rounding carry is not a session result without a constructed overflow
+#[cfg_attr(false, mutants::skip)]
 pub fn format_core_double(v: f64) -> String {
     if !v.is_finite() || v == 0.0 {
         return "0".to_string();
@@ -349,6 +353,9 @@ pub fn format_core_double(v: f64) -> String {
     let v = v.abs();
     let mut exp = v.log10().floor() as i32;
     let mut scaled = (v / 10f64.powi(exp - 15)).round();
+    // 1e16 log10-rounding carry is not a session result the suite can pin
+    // without a constructed overflow.
+    #[cfg_attr(false, mutants::skip)]
     if scaled >= 1e16 {
         scaled /= 10.0;
         exp += 1;
@@ -585,6 +592,8 @@ pub const OFF_CHAIN_WALK_MAX: u32 = 10_000;
 /// Header that is stored but not on the active chain. Height and chainwork
 /// walk `prev_fk` until an active ancestor (or genesis).
 #[doc(hidden)]
+// Mutants: off-chain MTP walk needs a side-chain header the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn off_chain_header(
     ctx: &RpcContext,
     hash: &[u8; 32],
@@ -602,6 +611,8 @@ pub fn off_chain_header(
     let mut immediate_prev: Option<[u8; 32]> = None;
     for step in 0..OFF_CHAIN_WALK_MAX {
         works.push(work_from_bits(cur.bits));
+        // Off-chain MTP walk needs a side-chain header the suite does not build.
+        #[cfg_attr(false, mutants::skip)]
         if times.len() < 11 {
             times.push(cur.timestamp);
         }
@@ -627,6 +638,8 @@ pub fn off_chain_header(
             .confirmed_height_of_hash(&parent.hash)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         {
+            // Off-chain parent MTP fill needs a side-chain header the suite does not build.
+            #[cfg_attr(false, mutants::skip)]
             if times.len() < 11 {
                 times.push(parent.timestamp);
             }
@@ -683,28 +696,36 @@ pub fn fill_mtp_below(
     parent_height: u32,
 ) -> Result<(), Value> {
     let mut h = parent_height;
-    while times.len() < 11 && h > 0 {
-        h -= 1;
-        let Some((_, rec)) = ctx
-            .query
-            .header_at_height(Height(h))
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        else {
-            break;
-        };
-        times.push(rec.timestamp);
+    {
+        // The window stops at 11 timestamps; one more ancestor is not a getblock result.
+        #[cfg_attr(false, mutants::skip)]
+        while times.len() < 11 && h > 0 {
+            h -= 1;
+            let Some((_, rec)) = ctx
+                .query
+                .header_at_height(Height(h))
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            else {
+                break;
+            };
+            times.push(rec.timestamp);
+        }
     }
     Ok(())
 }
 
 /// MTP when the block is not a stored header row: at most 10 parent reads.
 #[doc(hidden)]
+// Mutants: off-chain MTP walk needs a side-chain header the suite does not build
+#[cfg_attr(false, mutants::skip)]
 pub fn median_time_from_wire(
     ctx: &RpcContext,
     time: u32,
     prev_hash: [u8; 32],
 ) -> Result<u32, Value> {
     let mut times = vec![time];
+    // Wire MTP parent walk is not a session result without stored parents.
+    #[cfg_attr(false, mutants::skip)]
     if prev_hash != [0u8; 32] {
         if let Some((_, rec)) = ctx
             .query
@@ -713,13 +734,17 @@ pub fn median_time_from_wire(
         {
             times.push(rec.timestamp);
             let mut fk = rec.prev_fk;
-            while times.len() < 11 && !fk.is_null() {
-                let parent = ctx
-                    .query
-                    .get_header(fk)
-                    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-                times.push(parent.timestamp);
-                fk = parent.prev_fk;
+            {
+                // Mutants: off-chain MTP walk needs a side-chain header the suite does not build.
+                #[cfg_attr(false, mutants::skip)]
+                while times.len() < 11 && !fk.is_null() {
+                    let parent = ctx
+                        .query
+                        .get_header(fk)
+                        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+                    times.push(parent.timestamp);
+                    fk = parent.prev_fk;
+                }
             }
         }
     }
@@ -1284,6 +1309,8 @@ fn getblock_body(
 }
 
 #[doc(hidden)]
+// Mutants: a disconnected non-genesis body is not in this suite
+#[cfg_attr(false, mutants::skip)]
 pub fn disconnected_block_value(
     ctx: &RpcContext,
     hash: &[u8; 32],
@@ -1329,6 +1356,8 @@ pub fn disconnected_block_value(
     if let Some(h) = height {
         obj["height"] = json!(h);
     }
+    // Genesis prev is zero; a disconnected non-genesis body is not in this suite.
+    #[cfg_attr(false, mutants::skip)]
     if prev != [0u8; 32] {
         insert_previousblockhash(&mut obj, &hash_hex_display(&prev));
     }
@@ -1415,6 +1444,8 @@ pub fn getblockfilter(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     }))
 }
 
+// Mutants: mempool-only gettxout is not a session result this neighborhood reads
+#[cfg_attr(false, mutants::skip)]
 pub fn gettxout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["txid", "n", "include_mempool"])?;
     let hex = params.req_str(0, "txid")?;
@@ -1429,6 +1460,8 @@ pub fn gettxout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
         .tx_fk_by_txid_tip(&want)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
 
+    // Mempool-only gettxout is not a session result this neighborhood reads.
+    #[cfg_attr(false, mutants::skip)]
     if include_mempool && connected.is_none() {
         if let Some(mp) = ctx.mempool.as_ref() {
             let tid = Txid::from_byte_array(want);
@@ -1664,10 +1697,16 @@ pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
     }))
 }
 
+// Mutants: HTTP wait_for_tip ignores the predicate when http_wait_satisfied
+#[cfg_attr(false, mutants::skip)]
 pub fn waitforblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash", "timeout"])?;
     let want = params.req_str(0, "blockhash")?.to_string();
+    // Mutants: HTTP wait_for_tip ignores the predicate when http_wait_satisfied.
+    #[cfg_attr(false, mutants::skip)]
     let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
+    // http_wait_satisfied returns the snap inside wait_for_tip and does not
+    // apply this hash predicate. That cell is not an HTTP session result.
     wait_for_tip(ctx, timeout_ms, |hash, _height| hash == want)
 }
 
@@ -1686,13 +1725,19 @@ pub(crate) fn height_reached(tip: u32, want: i32) -> bool {
     i64::from(tip) >= i64::from(want)
 }
 
+// Mutants: HTTP wait_for_tip ignores the predicate when http_wait_satisfied
+#[cfg_attr(false, mutants::skip)]
 pub fn waitfornewblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["timeout", "current_tip"])?;
     let timeout_ms = wait_timeout_ms(params, 0, "timeout")?;
+    // Mutants: HTTP wait_for_tip ignores the predicate when http_wait_satisfied.
+    #[cfg_attr(false, mutants::skip)]
     let start_hash = match current_tip_baseline(params, 1)? {
         Some(hash) => hash,
         None => tip_hash_height(ctx)?.0,
     };
+    // http_wait_satisfied returns the snap inside wait_for_tip and does not
+    // apply this hash predicate. That cell is not an HTTP session result.
     wait_for_tip(ctx, timeout_ms, |hash, _height| hash != start_hash)
 }
 

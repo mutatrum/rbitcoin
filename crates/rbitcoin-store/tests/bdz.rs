@@ -522,6 +522,36 @@ fn packed_header_fields_survive_the_read() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("short"), "{m}"),
         other => panic!("short packed header must be Corrupt, got {other:?}"),
     }
+    let mut g0 = hdr.clone();
+    g0[28..32].copy_from_slice(&0u32.to_le_bytes());
+    let zbits = dir.join("g0.bdz");
+    std::fs::write(&zbits, &g0).unwrap();
+    match BdzMphf::read_packed_from(&zbits) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("g_bits"), "{m}"),
+        other => panic!("g_bits 0 must be Corrupt, got {other:?}"),
+    }
+    let mut g33 = hdr.clone();
+    g33[28..32].copy_from_slice(&33u32.to_le_bytes());
+    let wide = dir.join("g33.bdz");
+    std::fs::write(&wide, &g33).unwrap();
+    match BdzMphf::read_packed_from(&wide) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("g_bits"), "{m}"),
+        other => panic!("g_bits 33 must be Corrupt, got {other:?}"),
+    }
+    let mut g32 = vec![0u8; 32];
+    g32[0..4].copy_from_slice(b"BDZ2");
+    g32[4..8].copy_from_slice(&1u32.to_le_bytes());
+    g32[8..12].copy_from_slice(&2u32.to_le_bytes());
+    g32[12..16].copy_from_slice(&4u32.to_le_bytes());
+    g32[16..24].copy_from_slice(&1u64.to_le_bytes());
+    g32[24..28].copy_from_slice(&9u32.to_le_bytes());
+    g32[28..32].copy_from_slice(&32u32.to_le_bytes());
+    g32.extend(std::iter::repeat_n(0u8, packed_g_bytes(4, 32) as usize));
+    let full = dir.join("g32.bdz");
+    std::fs::write(&full, &g32).unwrap();
+    let got32 = BdzMphf::read_packed_from(&full).unwrap();
+    assert_eq!(got32.n, 2);
+    assert_eq!(got32.m, 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -552,6 +582,17 @@ fn compact_header_fields_survive_the_read() {
     match BdzMphf::read_compact_from(&short) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("g length"), "{m}"),
         other => panic!("short compact header must be Corrupt, got {other:?}"),
+    }
+    let raw = std::fs::read(&path).unwrap();
+    let g_bytes = packed_g_bytes(ram.m, COMPACT_G_BITS);
+    let occ_n = occ_packed_bytes(ram.m) as usize;
+    let need = HEADER_LEN3 as usize + g_bytes as usize + occ_n;
+    assert!(raw.len() >= need, "compact file holds g and occ");
+    let trunc = dir.join("trunc.mphf");
+    std::fs::write(&trunc, &raw[..need - 1]).unwrap();
+    match BdzMphf::read_compact_from(&trunc) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("g length"), "{m}"),
+        other => panic!("truncated g+occ must be Corrupt g length, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -596,5 +637,84 @@ fn g_page_waves_reuse_the_page_pool() {
         seen.len()
     };
     assert_eq!(wave(), n_pages as usize);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mix, hash3 collision repair, resident sizes, one-key assigned index,
+/// compact vertex count, occupancy rank, and a directory pread. Construction
+/// already reaches these cells; the goldens distinguish the arithmetic.
+#[test]
+fn bdz_mix_hash3_resident_and_rank_cells() {
+    let mut seed = 0u64;
+    assert_eq!(splitmix64(&mut seed), 0xe220_a839_7b1d_cdaf);
+    assert_eq!(mix64(1), 0xb456_bcfc_34c2_cb2c);
+    assert_eq!(hash3(0, 0, 3), [0, 1, 2]);
+    for k in 0..64u64 {
+        let h = hash3(k, 7, 3);
+        let mut seen = [false; 3];
+        for v in h {
+            assert!(v < 3, "hash3 vertex {v} for key {k}");
+            assert!(!seen[v as usize], "hash3 collision {h:?} for key {k}");
+            seen[v as usize] = true;
+        }
+    }
+
+    let one = BdzMphf::build_assigned(&[42], &[5], 10).unwrap();
+    assert_eq!(one.index(42).unwrap(), 5);
+    assert_eq!(one.g_bytes_resident(), 4);
+
+    let ram = BdzMphf::build(&[1, 2, 3]).unwrap();
+    assert_eq!(ram.g_bytes_resident(), ram.m as usize * 4);
+    assert_eq!(ram.occ_bytes_resident(), 0);
+
+    let five = BdzMphf::build_assigned(&[1, 2, 3, 4, 5], &[0, 1, 2, 3, 4], 5).unwrap();
+    assert_eq!(five.m, 8, "assigned m is gamma.max(n+3), not n*3");
+
+    assert_eq!(compact_vertex_count(5), 9);
+    let compact = BdzMphf::build_compact(&[1u64, 2, 3, 4, 5]).unwrap();
+    assert_eq!(compact.m, 9);
+    let words = (compact.m as usize).div_ceil(64);
+    let n_supers = (compact.m as usize).div_ceil(RANK_SUPER_BITS as usize);
+    assert_eq!(compact.occ_bytes_resident(), words * 8 + (n_supers + 1) * 4);
+
+    assert_eq!(popcount_bits(&[0xff], 1, 4), 3);
+    assert_eq!(popcount_bits(&[0xff, 0xff], 6, 10), 4);
+
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-bdz-rank-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let occ_path = dir.join("occ");
+    std::fs::write(&occ_path, vec![0u8; 64]).unwrap();
+    let map = rbitcoin_store::readonly_map::ReadonlyMap::map_path(&occ_path).unwrap();
+    match CompactRank::from_mapped(map, 60, 16, 8) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("occ truncated"), "{m}"),
+        other => panic!("mapped occ past the file must be Corrupt, got {other:?}"),
+    }
+    let map = rbitcoin_store::readonly_map::ReadonlyMap::map_path(&occ_path).unwrap();
+    match CompactRank::from_mapped(map, 0, 1, 64) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("occ truncated"), "{m}"),
+        other => panic!("occ shorter than packed need must be Corrupt, got {other:?}"),
+    }
+
+    #[cfg(unix)]
+    {
+        let dirf = std::fs::File::open(&dir).unwrap();
+        let mut buf = [0u8; 4];
+        match pread_exact(&dirf, &dir, 0, &mut buf) {
+            Err(StoreError::Io { source, .. }) => {
+                let n = source.raw_os_error().expect("os errno");
+                assert!(
+                    n > 0,
+                    "negated errno must be stored as a positive os error, got {n}"
+                );
+            }
+            other => panic!("pread of a directory must be Io, got {other:?}"),
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

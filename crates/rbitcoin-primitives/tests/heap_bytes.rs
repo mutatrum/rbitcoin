@@ -18,6 +18,12 @@ fn hash_table_bytes_reads_the_bucket_count_back_from_capacity() {
     );
 
     assert_eq!(hash_table_bytes::<u64, u64>(0), 0);
+
+    // Neighborhood of hashbrown's <8 vs 8/7 bucket rule. Capacity 1 is
+    // `+ 1` not `* 1`; 15 is `* 8 / 7` not `+ 8 / 7`.
+    assert_eq!(hash_table_bytes::<u64, u64>(1), 2 * 17 + 16);
+    assert_eq!(hash_table_bytes::<u64, u64>(4), 8 * 17 + 16);
+    assert_eq!(hash_table_bytes::<u64, u64>(15), 32 * 17 + 16);
 }
 
 /// A vec's allocation is its capacity, not its length.

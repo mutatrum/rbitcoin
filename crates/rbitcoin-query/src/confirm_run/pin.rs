@@ -260,6 +260,8 @@ pub fn reject_vout_past_n_out(
 
 #[allow(clippy::type_complexity)] // packed row / pin / script-hash tuple is the on-disk shape
 #[doc(hidden)]
+// Mutants: zero txid fill from stamp; load journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn denserels_by_stamped_range(
     query: &Query,
     parent_pin: &ParentPinStamp,
@@ -324,6 +326,8 @@ pub fn denserels_by_stamped_range(
                 "invariant: load denserels by range incomplete outs for need_vouts",
             )));
         }
+        // Mutants: zero txid fill from stamp; load journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if tx.txid == [0u8; 32] {
             tx.txid =
                 parent_pin

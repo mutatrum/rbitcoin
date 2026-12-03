@@ -144,6 +144,64 @@ fn page_local_double_hash_stays_in_page() {
     assert_ne!(probe_index(&k, 0, bits), probe_index(&k, 1, bits));
 }
 
+/// Neighborhood of page-local h1/h2 masks and ProbeCands inline/spill.
+#[test]
+fn page_local_h1_h2_and_probe_cands() {
+    let k = [0x11u8; 32];
+    assert_eq!(h1_in_page(&k, 8), 0x11);
+    assert_eq!(h2_in_page(&k, 8), 0x11);
+    let h1_16 = h1_in_page(&k, 16);
+    let h2_16 = h2_in_page(&k, 16);
+    assert_eq!(h1_16, 0x111);
+    assert_eq!(h2_16, 0x111);
+    assert_eq!(h1_in_page(&k, 26), 68);
+    // A one-hot top byte does not survive `bits + PAGE_SLOT_BITS` under the page mask.
+    let mut top_key = [0u8; 32];
+    top_key[0] = 0x01;
+    assert_eq!(h1_in_page(&top_key, 16), 256);
+    assert_eq!(h2_16 & 1, 1, "h2 stays odd");
+    assert_ne!(h2_in_page(&k, 8), h2_in_page(&k, 16));
+
+    let mut empty = ProbeCands::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    empty.push(0, 1);
+    assert!(!empty.is_empty());
+    assert_eq!(empty.len(), 1);
+    let mut other = ProbeCands::default();
+    other.push(0, 2);
+    assert_ne!(empty, other);
+    other = ProbeCands::default();
+    other.push(0, 1);
+    assert_eq!(empty, other);
+    let mut spill = ProbeCands::default();
+    for i in 0..(PROBE_CANDS_INLINE as u32 + 2) {
+        spill.push(i, u64::from(i) + 1);
+    }
+    assert_eq!(spill.len(), PROBE_CANDS_INLINE + 2);
+    assert!(!spill.is_empty());
+    let mut copy = ProbeCands::default();
+    for i in 0..(PROBE_CANDS_INLINE as u32 + 2) {
+        copy.push(i, u64::from(i) + 1);
+    }
+    assert_eq!(spill, copy);
+    copy.push(99, 99);
+    assert_ne!(spill, copy);
+}
+
+#[test]
+fn dump_page_hop_counts_occupied_slots() {
+    let h = AddressHead::empty(HeadLayout::new(16).unwrap());
+    let mut txid = [0u8; 32];
+    txid[0] = 0x42;
+    let empty = h.dump_page_hop(&txid);
+    assert_eq!(empty.occupied, 0);
+    insert_one(&h, &txid, Fk(7)).unwrap();
+    let filled = h.dump_page_hop(&txid);
+    assert!(filled.occupied >= 1);
+    assert!(!filled.scan.cands.is_empty());
+}
+
 #[test]
 fn probe_bits_26_to_32_in_range() {
     let k = [0x11u8; 32];

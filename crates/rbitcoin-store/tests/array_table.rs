@@ -88,6 +88,26 @@ fn class_c_cap_env_does_not_change_the_default() {
         None => std::env::remove_var("RBITCOIN_CLASS_C_INRAM_MAX_MB"),
     }
     assert_eq!(seen, DEFAULT_CLASS_C_INRAM_MAX_BYTES);
+    assert_eq!(DEFAULT_CLASS_C_INRAM_MAX_BYTES, 268_435_456);
+}
+
+/// Neighborhood of `truncate` equal-length vs grow, and `flush_async` persist.
+#[test]
+fn truncate_equal_len_and_flush_async_reopen() {
+    let path = tmp_path();
+    let _ = std::fs::remove_file(&path);
+    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    t.set(&write, 0, 9).unwrap();
+    assert_eq!(t.len(), 1);
+    t.truncate(&write, 1).unwrap();
+    assert_eq!(t.get(0).unwrap(), 9);
+    assert!(t.truncate(&write, 2).is_err());
+    t.flush_async().unwrap();
+    drop(t);
+    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
+    assert_eq!(t.get(0).unwrap(), 9);
+    let _ = std::fs::remove_file(&path);
 }
 
 /// A cap installed on one thread must not change `class_c_inram_max_bytes`

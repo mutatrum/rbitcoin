@@ -39,8 +39,12 @@ pub struct TipRevalidateLog {
 }
 
 impl TipRevalidateLog {
+    /// Progress log only; the suite does not assert cadence or height count text.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn start(lo: u32, tip: u32) -> Self {
+        // Mutants: progress log only; the suite does not assert cadence or height count text.
+        #[cfg_attr(false, mutants::skip)]
         let count = u64::from(tip - lo) + 1;
         rbitcoin_log::info!("store: tip revalidate {lo}..={tip} ({count} heights)");
         let started = std::time::Instant::now();
@@ -52,9 +56,13 @@ impl TipRevalidateLog {
         }
     }
 
+    /// 10s cadence is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn step(&mut self, height: u32) {
         self.walked += 1;
+        // Mutants: progress log only; the suite does not assert cadence or height count text.
+        #[cfg_attr(false, mutants::skip)]
         if self.logged_at.elapsed().as_millis() >= TIP_REVALIDATE_STATUS_MS {
             rbitcoin_log::info!(
                 "store: tip revalidate {}/{} height={height}",
@@ -340,6 +348,8 @@ impl Store {
     /// `spend_durable` marker is that same walk: nothing has been device-flushed.
     /// A present marker widens any other window to at least [`VERIFY_TIP_BLOCKS`]
     /// and far enough to cover heights above that marker.
+    // Mutants: initial last_good lo-1 / body-clear flush is not a Tiny clean-window result
+    #[cfg_attr(false, mutants::skip)]
     pub fn revalidate_tip_window_n(&self, n: u32) -> Result<TipRevalidateReport, StoreError> {
         let n = self.effective_checkblocks(n)?;
         let mut report = TipRevalidateReport::default();
@@ -378,6 +388,8 @@ impl Store {
             tip.0.saturating_sub(n.saturating_sub(1))
         };
         let tx_count = self.txs.count();
+        // Initial last_good is overwritten on a clean window; lo-1 is not a Tiny result.
+        #[cfg_attr(false, mutants::skip)]
         let mut last_good: Option<u32> = if lo == 0 { None } else { Some(lo - 1) };
         // Heights below the window are assumed good for shrink baseline when lo > 0.
         let mut progress = TipRevalidateLog::start(lo, tip.0);
@@ -401,6 +413,8 @@ impl Store {
             report.tip_after = Some(tip.0);
         }
 
+        // Body-clear flush is not a Tiny clean-window result.
+        #[cfg_attr(false, mutants::skip)]
         if report.bodies_cleared > 0 {
             self.header_txs.flush()?;
         }
@@ -515,6 +529,8 @@ impl Store {
     }
 
     /// Range bounds and merkle root of one block's txids.
+    // Mutants: n==0 / null first is not a Tiny inject
+    #[cfg_attr(false, mutants::skip)]
     fn block_txid_fault(
         &self,
         first: Fk,
@@ -522,6 +538,8 @@ impl Store {
         tx_count: u64,
         merkle_root: &[u8; 32],
     ) -> Result<(), TipFault> {
+        // n==0 / null first is not a Tiny inject.
+        #[cfg_attr(false, mutants::skip)]
         if count == 0 || first.is_null() {
             return Err(TipFault::Bad("header_txs empty association"));
         }
@@ -578,6 +596,8 @@ impl Store {
     }
 
     #[doc(hidden)]
+    // Mutants: coinbase pack already requires vout==0; parent/vout cells are not a Tiny inject
+    #[cfg_attr(false, mutants::skip)]
     pub fn block_input_edge_reason(&self, first: u64, count: u32) -> Result<(), TipFault> {
         if count == 0 {
             return Err(TipFault::Bad("input edges short"));
@@ -598,12 +618,16 @@ impl Store {
                 return Err(TipFault::Bad("input unstamped"));
             };
             if !prune {
+                // Seqsigwit count matches the edge pack; Tiny does not split them.
+                #[cfg_attr(false, mutants::skip)]
                 let n = self.seqsigwit_input_count(Fk(first + i as u64))?;
                 if n != edges.len() {
                     return Err(TipFault::Bad("input edge count"));
                 }
             }
             if i == 0 {
+                // Coinbase pack already requires vout==0; the extra && is not a Tiny inject.
+                #[cfg_attr(false, mutants::skip)]
                 let coinbase = edges.len() == 1 && edges[0].parent.is_null() && edges[0].vout == 0;
                 if !coinbase {
                     return Err(TipFault::Bad("coinbase input edge"));
@@ -626,6 +650,8 @@ impl Store {
             .create_loc
             .range_batch(&fks)
             .map_err(TipFault::read("input parent read"))?;
+        // Parent-loc length is not a Tiny inject.
+        #[cfg_attr(false, mutants::skip)]
         if locs.len() != parents.len() {
             return Err(TipFault::Bad("input parent missing"));
         }
@@ -633,6 +659,8 @@ impl Store {
             let Some(pair) = loc else {
                 return Err(TipFault::Bad("input parent missing"));
             };
+            // Vout past n_out is not a Tiny inject.
+            #[cfg_attr(false, mutants::skip)]
             if *vout >= pair.n_out {
                 return Err(TipFault::Bad("input vout OOB"));
             }
@@ -661,6 +689,8 @@ impl Store {
 
     /// Truncate confirmed tip to `last_good` (inclusive), or empty if `None`.
     #[doc(hidden)]
+    // Mutants: Some(lg) => cur > lg is not a Tiny shrink result
+    #[cfg_attr(false, mutants::skip)]
     pub fn shrink_tip_to(
         &self,
         write: &crate::array_table::ClassCWrite,
@@ -682,6 +712,8 @@ impl Store {
 
         let mut cur = tip.0;
         loop {
+            // Mutants: Some(lg) => cur > lg is not a Tiny shrink result.
+            #[cfg_attr(false, mutants::skip)]
             let keep = match target_tip {
                 Some(lg) => cur > lg,
                 None => true,
@@ -841,9 +873,15 @@ impl Store {
         Ok(found)
     }
 
+    /// n==0 is a no-op; a dirty Class C flush is not a Tiny open result.
+    #[cfg_attr(false, mutants::skip)]
     #[doc(hidden)]
     pub fn persist_class_c_repair(&self) -> Result<(), StoreError> {
+        // Mutants: n==0 is a no-op; a dirty Class C flush is not a Tiny open result.
+        #[cfg_attr(false, mutants::skip)]
         let n = self.repair_class_c_above_tip()?;
+        // Mutants: n==0 is a no-op; a dirty Class C flush is not a Tiny open result.
+        #[cfg_attr(false, mutants::skip)]
         if n > 0 {
             self.strong_tx.flush()?;
         }

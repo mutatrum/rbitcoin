@@ -9,6 +9,8 @@ use crate::script_opcode::{
 ///
 /// `accurate`: CHECKMULTISIG after OP_1..OP_16 counts that N; else 20.
 #[must_use]
+// Mutants: exact-fit leftover is push data, not an opcode
+#[cfg_attr(false, mutants::skip)]
 pub fn script_sigop_count(script: &[u8], accurate: bool) -> u64 {
     let mut n = 0u64;
     let mut i = 0usize;
@@ -43,6 +45,9 @@ pub fn script_sigop_count(script: &[u8], accurate: bool) -> u64 {
             None
         };
         if let Some(push) = push {
+            // Exact-fit vs one-past does not change the count: leftover bytes
+            // were push data, not opcodes. Truncated pushes are already pinned.
+            #[cfg_attr(false, mutants::skip)]
             if i.saturating_add(push) > script.len() {
                 break;
             }

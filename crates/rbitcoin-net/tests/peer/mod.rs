@@ -12954,11 +12954,31 @@ mod peer_queue_pins {
         assert_eq!(pending.values().count(), 1);
     }
 
-    /// A pong is last in the batch. Headers and inv stay ahead of it.
+    /// Neighborhood of `outbound_write_rank`: ping and sendcmpct first, then
+    /// bodies, then headers and inv, then a pong last in the batch.
     #[test]
     fn peer_queue_pong_sorts_after_headers() {
-        let pong = PeerOut::Msg(NetworkMessage::Pong(1));
+        let ping = PeerOut::Msg(NetworkMessage::Ping(1));
+        let sendcmpct = PeerOut::Msg(NetworkMessage::SendCmpct(
+            bitcoin::p2p::message_compact_blocks::SendCmpct {
+                send_compact: true,
+                version: 2,
+            },
+        ));
+        let body = PeerOut::Encoded(Vec::new());
+        let block = PeerOut::Msg(NetworkMessage::Block(
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest),
+        ));
         let headers = PeerOut::Msg(NetworkMessage::Headers(vec![]));
+        let inv = PeerOut::Msg(NetworkMessage::Inv(vec![]));
+        let pong = PeerOut::Msg(NetworkMessage::Pong(1));
+        assert_eq!(outbound_write_rank(&ping), 0);
+        assert_eq!(outbound_write_rank(&sendcmpct), 0);
+        assert_eq!(outbound_write_rank(&body), 1);
+        assert_eq!(outbound_write_rank(&block), 1);
+        assert_eq!(outbound_write_rank(&headers), 2);
+        assert_eq!(outbound_write_rank(&inv), 2);
+        assert_eq!(outbound_write_rank(&pong), 3);
         assert!(outbound_write_rank(&pong) > outbound_write_rank(&headers));
     }
 

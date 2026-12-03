@@ -36,6 +36,37 @@ fn pack_rejects_wide_fk_and_vout() {
     ));
 }
 
+/// Neighborhood of `InputEdge::unpack` 24-bit vout cells.
+#[test]
+fn unpack_three_byte_vout() {
+    let e = InputEdge {
+        parent: Fk(0x01_0203_0405),
+        vout: 0x00aa_bbcc,
+    };
+    let packed = e.pack().unwrap();
+    assert_eq!(InputEdge::unpack(packed).unwrap(), e);
+    let mut high = packed;
+    high[7] = 0x01;
+    let got = InputEdge::unpack(high).unwrap();
+    assert_eq!(got.parent, e.parent);
+    // Byte 7 is the top 8 bits of the 24-bit vout, not a fourth vout byte.
+    assert_eq!(got.vout, 0x0001_bbcc);
+}
+
+/// Neighborhood of `truncate_to_count` grow vs equal.
+#[test]
+fn truncate_to_count_equal_and_grow() {
+    let dir = TempDir::labeled("input-trunc").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    t.append(&[vec![InputEdge::coinbase()], vec![edge(1, 0)]])
+        .unwrap();
+    t.truncate_to_count(2).unwrap();
+    assert_eq!(t.count(), 2);
+    assert!(t.truncate_to_count(3).is_err());
+    t.truncate_to_count(1).unwrap();
+    assert_eq!(t.count(), 1);
+}
+
 #[test]
 fn roundtrip_coinbase_and_parents_across_reopen() {
     let dir = TempDir::labeled("input-rt").unwrap();
@@ -87,6 +118,25 @@ fn window_checkpoint_serves_create_1025() {
     let t = Input::open(dir.path()).unwrap();
     assert_eq!(t.edges(Fk(1025)).unwrap().unwrap(), vec![edge(7, 1)]);
     assert_eq!(t.n_in(Fk(1025)).unwrap(), Some(1));
+    assert_eq!(
+        t.body_abs(1025).unwrap(),
+        FILE_HEADER_LEN as u64 + 1024 * REC_LEN
+    );
+    t.truncate_to_count(1024).unwrap();
+    assert_eq!(t.count(), 1024);
+}
+
+/// Neighborhood of `pending_sync` after an unsynced append.
+#[cfg(debug_assertions)]
+#[test]
+fn input_pending_sync_after_append() {
+    let dir = TempDir::labeled("input-pending").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    assert!(!t.pending_sync());
+    t.append(&[vec![InputEdge::coinbase()]]).unwrap();
+    assert!(t.pending_sync());
+    t.flush().unwrap();
+    assert!(!t.pending_sync());
 }
 
 #[test]

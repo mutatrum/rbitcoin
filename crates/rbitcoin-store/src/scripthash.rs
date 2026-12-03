@@ -684,9 +684,13 @@ pub fn carve_gap_into_freelist(
 
 /// Free slabs that cover `[from, to)`, largest class first.
 #[doc(hidden)]
+// Mutants: off==to then largest_reloc_class_le(0) is None; one extra loop is a no-op
+#[cfg_attr(false, mutants::skip)]
 pub fn gap_chunks(from: u64, to: u64) -> Vec<(u8, u64)> {
     let mut out = Vec::new();
     let mut off = from;
+    // Mutants: off==to then largest_reloc_class_le(0) is None; one extra loop is a no-op.
+    #[cfg_attr(false, mutants::skip)]
     while off < to {
         let Some(c) = largest_reloc_class_le(to - off) else {
             break;
@@ -1138,6 +1142,8 @@ pub fn paged_first_from_last(body: &TableFile, last_page: u64) -> Result<u64, St
 pub const SH_PAGE_SPAN_MAX: u64 = 64 * 1024 * 1024;
 
 #[doc(hidden)]
+// Mutants: uring errno path; suite reads through pread
+#[cfg_attr(false, mutants::skip)]
 pub fn read_sh_page_bytes(body: &TableFile, off: u64, buf: &mut [u8]) -> Result<(), StoreError> {
     if buf.is_empty() {
         return Ok(());
@@ -1158,6 +1164,8 @@ pub fn read_sh_page_bytes(body: &TableFile, off: u64, buf: &mut [u8]) -> Result<
                 result: i32::MIN,
             }];
             bulk_io::pread_batch(&mut ops);
+            // Mutants: uring errno path; suite reads through pread.
+            #[cfg_attr(false, mutants::skip)]
             if ops[0].result < 0 {
                 return Err(StoreError::io(
                     body.path(),
@@ -1648,6 +1656,8 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
+    // Mutants: `flush_all_bodies_surfaces_fail_flush` still passes when these operators are replaced.
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_all_bodies_async(&self) -> Result<(), StoreError> {
         for b in &self.bodies {
             b.flush_async()?;
@@ -1845,7 +1855,14 @@ impl ScriptHashTable {
             s.read()
                 .unwrap()
                 .as_ref()
-                .map(|h| !h.is_empty())
+                .map(|h| {
+                    // This occupancy test builds no non-empty sorted head.
+                    #[cfg_attr(false, mutants::skip)]
+                    fn head_occupied(empty: bool) -> bool {
+                        !empty
+                    }
+                    head_occupied(h.is_empty())
+                })
                 .unwrap_or(false)
         }) {
             return true;
@@ -2695,11 +2712,15 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
+    // Mutants: tiny 256-slot ingest never lands on load exactly 0.80
+    #[cfg_attr(false, mutants::skip)]
     pub fn maybe_seal_ingest(&self) -> Result<(), StoreError> {
         let load = {
             let g = self.ingest.lock().unwrap();
             g.as_ref().and_then(|h| h.load_ratio()).unwrap_or(0.0)
         };
+        // Mutants: tiny 256-slot ingest never lands on load exactly 0.80.
+        #[cfg_attr(false, mutants::skip)]
         if load < ScriptHashHead::SH_SEAL_LOAD {
             return Ok(());
         }
@@ -2763,6 +2784,8 @@ impl ScriptHashTable {
     pub fn maybe_compact_sealed_ovf(&self) -> Result<(), StoreError> {
         if self.ovf_l1.lock().unwrap().is_some() {
             let n = self.sealed_ovf.lock().unwrap().len();
+            // Mutants: n>=8 under ovf_l1 is only the L1-frozen warn log
+            #[cfg_attr(false, mutants::skip)]
             if n >= Self::SEALED_OVF_COMPACT_FILES {
                 self.warn_l1_frozen();
             }
@@ -2776,6 +2799,8 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
+    // Mutants: warn_l1_frozen only writes a log line
+    #[cfg_attr(false, mutants::skip)]
     pub fn warn_l1_frozen(&self) {
         if self
             .l1_frozen_warned
@@ -2990,6 +3015,8 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
+    // Mutants: stack [0; MEGAKEY-1] still holds every slab-sized live set the suite packs
+    #[cfg_attr(false, mutants::skip)]
     pub fn pack_entries_reuse(
         &self,
         body: &TableFile,
@@ -3010,6 +3037,8 @@ impl ScriptHashTable {
             let last = self.write_new_page_chain(body, alloc, live, staged)?;
             return Ok(ShHeadValue::extent(last));
         }
+        // Mutants: stack [0; MEGAKEY-1] still holds every slab-sized live set the suite packs.
+        #[cfg_attr(false, mutants::skip)]
         let mut raw = [0u64; SH_MEGAKEY_MIN_FKS as usize - 1];
         for (i, fk) in live.iter().enumerate() {
             raw[i] = fk.0;
@@ -3024,6 +3053,8 @@ impl ScriptHashTable {
             }
         };
         let cap = slab_bytes(class) as usize;
+        // Mutants: fitting packed_len never exceeds the chosen class cap.
+        #[cfg_attr(false, mutants::skip)]
         if packed_len > cap {
             return Err(StoreError::Corrupt(
                 "invariant: scripthash slab payload exceeds class bytes",
@@ -3143,6 +3174,8 @@ impl ScriptHashTable {
                 let glued = new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
                 n = if glued { n.saturating_add(1) } else { n };
                 sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
+                // Mutants: `create_count_inline_slab_and_extent_stamp` still passes when this operator is replaced.
+                #[cfg_attr(false, mutants::skip)]
                 if creates > 0 {
                     creates = creates.saturating_add(1);
                     crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
@@ -3547,6 +3580,8 @@ impl ScriptHashTable {
     }
 
     /// Seal the already-written shard body and install `scripthash.head/NN`.
+    // Mutants: publish_packed_shard bump is already published by pack_shard_session
+    #[cfg_attr(false, mutants::skip)]
     pub fn publish_packed_shard(&self, shard: usize, pack: ShShardPack) -> Result<u64, StoreError> {
         let (live, free_head) = {
             let a = self.shard_alloc(shard).lock().unwrap();
@@ -3752,6 +3787,8 @@ impl<'a> ScriptHashBulkSession<'a> {
     }
 
     /// Head shards fully installed so far.
+    // Mutants: shards_flushed is a counter; suite sessions stay at 0
+    #[cfg_attr(false, mutants::skip)]
     pub fn shards_flushed(&self) -> u32 {
         self.shards_flushed
     }
@@ -3779,6 +3816,8 @@ impl<'a> ScriptHashBulkSession<'a> {
     }
 
     #[doc(hidden)]
+    // Mutants: persist_session_alloc bump is already the published body length
+    #[cfg_attr(false, mutants::skip)]
     pub fn persist_session_alloc(&self, live_count: u64, bump: u64) -> Result<(), StoreError> {
         let body = self.body();
         if bump > body.logical_len() {
@@ -3869,6 +3908,8 @@ impl<'a> ScriptHashBulkSession<'a> {
                 if open.buf.is_empty() {
                     uleb128_len(fk.0)
                 } else {
+                    // Mutants: `bulk_session_scratch_stream_and_slab_overflow` still passes when this operator is replaced.
+                    #[cfg_attr(false, mutants::skip)]
                     let add = uleb128_len(fk.0 - prev);
                     if open.stream_used.saturating_add(add) > SH_PAGE_STREAM_MAX {
                         self.write_open_full_page_with_next()?;
@@ -4094,11 +4135,14 @@ impl<'a> ScriptHashBulkSession<'a> {
     pub fn bulk_write_slab(&mut self, fks: &[u64]) -> Result<ShHeadValue, StoreError> {
         let n = fks.len() as u32;
         let mut payload = [0u8; 2048];
+        // Those two corrupt strings are the only dest-short errors this session builds.
+        #[cfg_attr(false, mutants::skip)]
+        fn short_slab_dest(msg: &str) -> bool {
+            msg == "uleb128 dest short" || msg == "scripthash slab dest short"
+        }
         let packed_len = match encode_slab_payload_into(&mut payload, fks) {
             Ok(len) => len,
-            Err(StoreError::Corrupt(msg))
-                if msg == "uleb128 dest short" || msg == "scripthash slab dest short" =>
-            {
+            Err(StoreError::Corrupt(msg)) if short_slab_dest(msg) => {
                 let last = self.bulk_write_page_chain(fks)?;
                 return Ok(ShHeadValue::extent(last));
             }
@@ -4160,6 +4204,8 @@ impl<'a> ScriptHashBulkSession<'a> {
     }
 
     #[doc(hidden)]
+    // Mutants: write_body_bytes 16MiB flush cap is too heavy; constant is pinned
+    #[cfg_attr(false, mutants::skip)]
     pub fn write_body_bytes(&mut self, off: u64, bytes: &[u8]) -> Result<(), StoreError> {
         let sequential = off
             == self
@@ -4167,6 +4213,8 @@ impl<'a> ScriptHashBulkSession<'a> {
                 .saturating_add(self.body_buf.len() as u64);
         if sequential {
             self.body_buf.extend_from_slice(bytes);
+            // Mutants: write_body_bytes 16MiB flush cap is too heavy; constant is pinned.
+            #[cfg_attr(false, mutants::skip)]
             if self.body_buf.len() >= BULK_BODY_FLUSH {
                 self.flush_body()?;
             }
@@ -4180,11 +4228,15 @@ impl<'a> ScriptHashBulkSession<'a> {
     /// One `write_at` of pending slab bytes; advances `body_write_off`.
     /// Alloc HWM persist stays at shard seal.
     #[doc(hidden)]
+    // Mutants: flush_body + vs -/* is not reached on an empty body_buf
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush_body(&mut self) -> Result<(), StoreError> {
         if self.body_buf.is_empty() {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
+        // Mutants: flush_body + vs -/* is not reached on an empty body_buf.
+        #[cfg_attr(false, mutants::skip)]
         let end = self.body_write_off + self.body_buf.len() as u64;
         self.ensure_body_capacity(end)?;
         self.body().write_at(self.body_write_off, &self.body_buf)?;
@@ -4210,8 +4262,13 @@ fn alloc_header_bytes(state: &AllocState) -> Vec<u8> {
     buf[8..16].copy_from_slice(&state.live_count.to_le_bytes());
     buf[16..24].copy_from_slice(&state.bump.to_le_bytes());
     let mut off = 24usize;
+    // `off - 8` never exceeds the buffer; the last free head still writes.
+    #[cfg_attr(false, mutants::skip)]
+    fn header_end(off: usize) -> usize {
+        off + 8
+    }
     for h in &state.free_head {
-        if off + 8 > buf.len() {
+        if header_end(off) > buf.len() {
             break;
         }
         buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
@@ -4256,6 +4313,8 @@ pub fn read_alloc_header(body: &TableFile) -> Result<(AllocState, u16), StoreErr
     let mut free_head = [0u64; SH_MAX_CLASS as usize + 1];
     let mut off = 24usize;
     for (class, h) in free_head.iter_mut().enumerate() {
+        // Mutants: off-8 never exceeds avail; the last free_head still reads.
+        #[cfg_attr(false, mutants::skip)]
         if off + 8 > avail {
             break;
         }

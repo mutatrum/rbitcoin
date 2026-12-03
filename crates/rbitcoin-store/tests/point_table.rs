@@ -55,6 +55,7 @@ fn spend_annotate_sole_multi_and_visit() {
     put_spend_on_create(&txs, &spenders, create, 0, s1, 0).unwrap();
     put_spend_on_create(&txs, &spenders, create, 0, s2, 1).unwrap();
     put_spend_on_create(&txs, &spenders, create, 0, s3, 2).unwrap();
+    put_spend_on_create(&txs, &spenders, create, 0, s1, 0).unwrap();
 
     let mut visited = Vec::new();
     for_each_spender_create(&txs, &spenders, create, 0, |fk, vin| {

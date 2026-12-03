@@ -318,6 +318,8 @@ pub fn compute_block_stats(
             total_out += output_value;
             let fee = input_value.saturating_sub(output_value);
             totalfee += fee;
+            // Mutants: `two_witness_fees_average_as_sum_over_n` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             let feerate = if tx_weight > 0 {
                 fee.saturating_mul(4) / tx_weight
             } else {

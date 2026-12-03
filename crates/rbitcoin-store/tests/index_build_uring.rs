@@ -1,8 +1,8 @@
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::index_build_uring::{
-    read_index_window, require_body_hwm, run_on_session, with_index_error_after_push, IndexHeight,
-    IndexWindow, ReadJob,
+    libc_complete, read_index_window, require_body_hwm, run_on_session,
+    with_index_error_after_push, IndexHeight, IndexWindow, ReadJob,
 };
 use rbitcoin_store::tx_table::{OutputRecord, TxTable};
 
@@ -219,5 +219,25 @@ fn tweak_window_reads_the_parent_txid() {
         }
         Ok(_) => panic!("a short txid body was read"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Neighborhood of `libc_complete` pread loop.
+#[test]
+fn libc_complete_fills_a_short_job() {
+    use rbitcoin_store::io_handle::IoHandle;
+    let dir = tmp("libc-complete");
+    let path = dir.join("body");
+    std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let handle = IoHandle::from_file(&file);
+    let mut job = ReadJob {
+        fd: handle,
+        path: path.as_path(),
+        off: 0,
+        buf: vec![0u8; 4],
+    };
+    libc_complete(&mut job, 0).unwrap();
+    assert_eq!(job.buf, [1, 2, 3, 4]);
     let _ = std::fs::remove_dir_all(&dir);
 }

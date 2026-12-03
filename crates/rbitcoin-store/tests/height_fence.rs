@@ -180,3 +180,29 @@ fn height_fence_unconnected_ranges() {
     assert_eq!(late.unconnected_ranges(12), vec![(1, 10), (12, 13)]);
     assert_eq!(late.unconnected_ranges(9), vec![(1, 10)]);
 }
+
+/// Neighborhood of `from_runs` retain, `is_empty`, out-of-order `extend`,
+/// and `covers_fk_span` bound cells.
+#[test]
+fn height_fence_retain_extend_order_and_span_bounds() {
+    let dropped = HeightFence::from_runs(vec![run(0, 2, 0), run(1, 0, 1), run(3, 2, 2)]);
+    assert_eq!(dropped.height_of(Fk(3)), Some(2));
+    assert_eq!(dropped.height_of(Fk(1)), None);
+    assert_eq!(dropped.len(), 1);
+    assert!(!dropped.is_empty());
+    assert!(HeightFence::empty().is_empty());
+
+    let mut f = HeightFence::empty();
+    f.extend(1, Fk(10), 2);
+    f.extend(0, Fk(1), 2);
+    assert_eq!(f.height_of(Fk(1)), Some(0));
+    assert_eq!(f.height_of(Fk(10)), Some(1));
+    assert_eq!(f.height_of(Fk(3)), None);
+
+    let span = HeightFence::from_runs(vec![run(1, 2, 0), run(6, 3, 1)]);
+    assert!(!span.covers_fk_span(5, 3), "hi < lo on a live fence");
+    assert!(!span.covers_fk_span(0, 2), "fk 0 is not a create");
+    assert!(!span.covers_fk_span(2, 1));
+    assert!(span.covers_fk_span(1, 2));
+    assert!(!HeightFence::empty().covers_fk_span(1, 2));
+}

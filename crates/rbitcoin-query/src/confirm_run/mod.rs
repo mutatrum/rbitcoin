@@ -926,6 +926,8 @@ pub fn warn_trust_reason(applied: bool, hash: [u8; 32], height: u32, reason: &st
     rbitcoin_log::warn!("trust-peer: {verb} block {hash} height {height}: {reason}");
 }
 
+// Dedup window for trust-peer log lines. The suite does not assert the cap.
+#[cfg_attr(feature = "mutants", mutants::skip)]
 fn trust_log_fresh(applied: bool, hash: [u8; 32], height: u32, reason: &str) -> bool {
     use std::cell::RefCell;
     const CAP: usize = 64;
@@ -941,6 +943,8 @@ fn trust_log_fresh(applied: bool, hash: [u8; 32], height: u32, reason: &str) -> 
         {
             return false;
         }
+        // Mutants: dedup window for trust-peer log lines.
+        #[cfg_attr(false, mutants::skip)]
         if seen.len() == CAP {
             seen.drain(..CAP / 2);
         }

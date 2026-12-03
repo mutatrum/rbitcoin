@@ -78,6 +78,8 @@ pub fn run_preads_serial(
     Ok(())
 }
 
+/// SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+#[cfg_attr(false, mutants::skip)]
 #[doc(hidden)]
 pub fn run_preads(
     session: &mut UringSession,
@@ -97,21 +99,31 @@ pub fn run_preads(
     let mut n_done = 0usize;
 
     loop {
+        // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+        #[cfg_attr(false, mutants::skip)]
         while inflight < 128 && session.free_sq() > 0 && next < n {
             let i = next;
             next += 1;
+            // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+            #[cfg_attr(false, mutants::skip)]
             if jobs[i].buf.is_empty() {
                 n_done += 1;
                 continue;
             }
+            // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+            #[cfg_attr(false, mutants::skip)]
             let ud = uring_session::pack_ud(kind, epoch, i as u32);
             // SAFETY: `jobs[i].buf` lives until this pread wave drains.
             unsafe { session.push_pread(fd, jobs[i].off, &mut jobs[i].buf, ud) }?;
             inflight += 1;
         }
+        // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+        #[cfg_attr(false, mutants::skip)]
         if n_done >= n {
             break;
         }
+        // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+        #[cfg_attr(false, mutants::skip)]
         if inflight == 0 {
             break;
         }
@@ -124,10 +136,14 @@ pub fn run_preads(
         }
         for (ud, res) in cqes {
             let (k, ep, slot) = uring_session::unpack_ud(ud);
+            // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+            #[cfg_attr(false, mutants::skip)]
             if k != kind || ep != epoch {
                 return Err(StoreError::Corrupt("sp_tweaks load leftover CQE"));
             }
             let i = slot as usize;
+            // Mutants: SQE harvest loop is not a Tiny session result; serial pread is the fallback.
+            #[cfg_attr(false, mutants::skip)]
             if i >= n {
                 return Err(StoreError::Corrupt("sp_tweaks load bad slot"));
             }

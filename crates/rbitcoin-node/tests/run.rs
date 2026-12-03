@@ -476,6 +476,37 @@ fn tip_follow_checks_stale_on_perf_and_rpc_stop() {
     assert!(!tip_follow_checks_stale(TipFollowWakeKind::Stop));
 }
 
+/// Neighborhood of tip-follow classification and Electrum reorg height.
+#[test]
+fn tip_follow_wake_and_electrum_reorg_height() {
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let ev = TipEvent {
+        height: 5,
+        hash: genesis.block_hash(),
+        header: genesis.header,
+        reorg_branch_len: 0,
+    };
+    let notify = electrum_tip_notify(ev.clone()).expect("header encodes");
+    assert_eq!(notify.height, 5);
+    assert!(notify.reorg_from_height.is_none());
+    let reorg = TipEvent {
+        reorg_branch_len: 1,
+        ..ev.clone()
+    };
+    assert_eq!(
+        electrum_tip_notify(reorg).unwrap().reorg_from_height,
+        Some(4)
+    );
+    assert_eq!(
+        tip_follow_wake_kind(&TipFollowWake::Tip(ev.clone()), 5),
+        TipFollowWakeKind::TipSame
+    );
+    assert_eq!(
+        tip_follow_wake_kind(&TipFollowWake::Tip(ev), 4),
+        TipFollowWakeKind::TipChanged
+    );
+}
+
 #[test]
 fn parse_blockmintxfee_btc_to_sat() {
     assert_eq!(parse_btc_to_sat("0.00000001"), Ok(1));
@@ -484,6 +515,12 @@ fn parse_blockmintxfee_btc_to_sat() {
     assert_eq!(parse_btc_to_sat("0.00000005"), Ok(5));
     assert_eq!(parse_btc_to_sat("-0.0001"), Err("must be non-negative"));
     assert_eq!(parse_btc_to_sat("nope"), Err("invalid"));
+    assert_eq!(
+        parse_btc_to_sat("0.123456789"),
+        Ok(12_345_678),
+        "a ninth frac digit is truncated, not parsed as 123456789"
+    );
+    assert_eq!(parse_btc_to_sat("0.12345678"), Ok(12_345_678));
 }
 
 /// Persistent stale interval must complete even when a faster perf tick
@@ -3344,6 +3381,17 @@ fn oversized_or_symlinked_marker_refuses_with_a_short_error() {
         "error carries the file: {} bytes",
         err.to_string().len()
     );
+    assert!(err.to_string().contains("longer than 64 bytes"), "{err}");
+
+    std::fs::write(dir.join(NETWORK_MARKER), "x".repeat(64)).unwrap();
+    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
+    assert!(
+        !err.to_string().contains("longer than 64 bytes"),
+        "64 bytes is a wrong network, not an oversized marker: {err}"
+    );
+    std::fs::write(dir.join(NETWORK_MARKER), "x".repeat(65)).unwrap();
+    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
+    assert!(err.to_string().contains("longer than 64 bytes"), "{err}");
 
     let target = dir.join("elsewhere");
     std::fs::write(&target, &huge).unwrap();

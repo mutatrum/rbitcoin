@@ -60,3 +60,12 @@ fn filter_marks_only_p2tr_need_seqsigwit() {
     assert_eq!(wave.txs[1].inputs.as_ref().map(Vec::len), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Neighborhood of `jobs_from_ranges` empty-len skip.
+#[test]
+fn jobs_from_ranges_skips_zero_len() {
+    let jobs = jobs_from_ranges(&[Some((8, 0)), Some((16, 4)), None], None);
+    assert!(jobs[0].buf.is_empty());
+    assert_eq!(jobs[1].buf.len(), 4);
+    assert!(jobs[2].buf.is_empty());
+}

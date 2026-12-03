@@ -126,3 +126,38 @@ fn unpack8_bad_mode_errors() {
         other => panic!("mode 10 must be INDEX_REFUSE_PAGED_SH, got {other:?}"),
     }
 }
+
+/// pack8 overflow neighborhood: each field independently, and one-over the mask.
+#[test]
+fn pack8_overflow_bounds() {
+    let max_fk = ShHeadValue::inline_one(Fk(SH8_PAYLOAD62));
+    assert_eq!(pack8(&max_fk).unwrap(), SH8_PAYLOAD62);
+    assert!(matches!(
+        pack8(&ShHeadValue::inline_one(Fk(SH8_PAYLOAD62 + 1))),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    let max_off = ShHeadValue::slab(0, 2, SH8_OFF_MASK);
+    assert!(pack8(&max_off).is_ok());
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(0, 2, SH8_OFF_MASK + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
+    let max_class = SH8_CLASS_MASK as u8;
+    assert!(pack8(&ShHeadValue::slab(max_class, 2, 0)).is_ok());
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(max_class + 1, 2, 0)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(max_class + 1, 2, SH8_OFF_MASK + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    let max_page = ShHeadValue::extent(SH8_PAYLOAD62);
+    assert_eq!(pack8(&max_page).unwrap() & SH8_PAYLOAD62, SH8_PAYLOAD62);
+    assert!(matches!(
+        pack8(&ShHeadValue::extent(SH8_PAYLOAD62 + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
+}

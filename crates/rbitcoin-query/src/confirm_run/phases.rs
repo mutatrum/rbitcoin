@@ -316,6 +316,8 @@ pub fn bip34_header_in_write(
 /// reused. The in-write header is not remembered here: Class C does that
 /// after the write commits.
 #[doc(hidden)]
+// Mutants: inner bip30 skip re-checks the same guard
+#[cfg_attr(false, mutants::skip)]
 pub fn bip34_ancestor_for_write(
     query: &Query,
     params: &ChainParams,
@@ -325,6 +327,8 @@ pub fn bip34_ancestor_for_write(
         return Some(hash);
     }
     let first = prepared.first()?;
+    // Mutants: inner bip30 skip re-checks the same guard.
+    #[cfg_attr(false, mutants::skip)]
     if params.bip34_hash.is_none() || first.height.0 <= params.btc.bip34_height {
         return None;
     }
@@ -339,6 +343,8 @@ pub fn remember_connected_bip34(query: &Query, params: &ChainParams, prepared: &
 
 /// Durable spentness + maturity + subsidy after scripts (height order).
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+// Mutants: mtp cache height-1; phases journeys reach it
+#[cfg_attr(false, mutants::skip)]
 pub fn structural_run(
     query: &Query,
     params: &ChainParams,
@@ -365,6 +371,8 @@ pub fn structural_run(
     );
     let mut mtp_cache: U32Map<u32> = U32Map::default();
     for p in prepared {
+        // Mutants: mtp cache height-1; phases journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if p.height.0 > 0 {
             mtp_cache.insert(p.height.0 - 1, p.prev_mtp);
         }

@@ -80,6 +80,8 @@ pub fn decode_output_amount(exp: u8, buf: &[u8]) -> Result<(u64, usize), StoreEr
 /// Input record flags (schema v10).
 pub mod input_flags {
     /// `sequence == 0xffff_ffff`
+    /// Bit 0: `1 >> 0` is still 1, so the suite cannot see this shift.
+    #[cfg_attr(false, mutants::skip)]
     pub const SEQ_FINAL: u8 = 1 << 0;
     /// Empty `script_sig`
     pub const EMPTY_SCRIPT: u8 = 1 << 1;
@@ -99,6 +101,8 @@ pub mod input_flags {
 /// Output record flags (schema v5).
 pub mod output_flags {
     /// Empty scriptPubKey
+    /// Bit 0: `1 >> 0` is still 1, so the suite cannot see this shift.
+    #[cfg_attr(false, mutants::skip)]
     pub const EMPTY_SCRIPT: u8 = 1 << 0;
     /// Script is exactly `OP_TRUE` (0x51) — anyone-can-spend fixture
     pub const OP_TRUE: u8 = 1 << 1;

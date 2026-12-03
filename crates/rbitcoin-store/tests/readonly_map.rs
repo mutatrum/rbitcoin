@@ -22,6 +22,11 @@ fn map_prefix_excludes_file_tail() {
     assert_eq!(&b[0..4], b"HEAD");
     assert_eq!(&b[32..36], b"OCC!");
     assert!(!b.windows(4).any(|w| w == b"TAIL"));
+    assert!(!map.as_ptr().is_null());
+    assert_eq!(map.map_len(), 40);
+    let mut ranged = map;
+    ranged.set_fingerprint_range(0, 40).unwrap();
+    assert!(ranged.set_fingerprint_range(1, 40).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

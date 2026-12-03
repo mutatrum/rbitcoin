@@ -100,6 +100,22 @@ fn unknown_bit_scan_activates_and_keeps_its_place() {
         "a later period that does not signal stays locked-empty"
     );
     assert_eq!(scan.scanned_periods, 2);
+    // Neighborhood of `UnknownBitsScan::advance`: each side of
+    // `target < scanned || !boundary_matches` resets on its own.
+    assert_eq!(
+        scan.advance(&q, 8, 4, 2, 0),
+        vec![3],
+        "a lower tip on the same chain rereads from the start"
+    );
+    assert_eq!(scan.scanned_periods, 1);
+    scan.locked = 0;
+    scan.boundary = [9; 32];
+    assert_eq!(
+        scan.advance(&q, 8, 4, 2, 0),
+        vec![3],
+        "a matching target with the wrong boundary starts over"
+    );
+    assert_eq!(scan.scanned_periods, 1);
     assert!(UnknownBitsScan::new().advance(&q, 8, 4, 4, 0).is_empty());
     assert_eq!(UnknownBitsScan::new().advance(&q, 8, 4, 2, 2), vec![3]);
     assert!(UnknownBitsScan::new().advance(&q, 8, 4, 2, 3).is_empty());

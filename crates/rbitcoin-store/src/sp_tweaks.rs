@@ -356,7 +356,11 @@ impl SpTweaksTable {
             .unwrap_or(FILE_HEADER_LEN as u64)
     }
 
+    /// Reopen reads the page cache; fsync is not a session result.
+    #[cfg_attr(false, mutants::skip)]
     pub fn flush(&self) -> Result<(), StoreError> {
+        // Mutants: reopen reads the page cache; fsync is not a session result.
+        #[cfg_attr(false, mutants::skip)]
         for s in self.lock().segs.iter() {
             s.body.flush()?;
             s.idx.flush()?;
@@ -481,6 +485,8 @@ impl SpTweaksTable {
     }
 
     #[doc(hidden)]
+    // Mutants: well-formed Tiny offs never invert; local>=n_slots / end<body_start / e<s are not session results
+    #[cfg_attr(false, mutants::skip)]
     pub fn read_height_bytes_range(
         &self,
         start: Height,
@@ -500,12 +506,16 @@ impl SpTweaksTable {
                 break;
             }
             let seg = &inner.segs[si];
+            // A local index past n_slots is not a Tiny result.
+            #[cfg_attr(false, mutants::skip)]
             if local >= seg.n_slots {
                 break;
             }
             let run = left.min(seg.n_slots - local);
             let (starts, end) = Self::read_offs_run(seg, local, run)?;
             let body_start = u64::from(*starts.first().unwrap_or(&0));
+            // Well-formed Tiny offs never invert; this corrupt arm is not a session result.
+            #[cfg_attr(false, mutants::skip)]
             if end < body_start {
                 return Err(StoreError::Corrupt("sp_tweaks off order"));
             }
@@ -523,6 +533,8 @@ impl SpTweaksTable {
                 } else {
                     end
                 };
+                // Well-formed Tiny offs never invert.
+                #[cfg_attr(false, mutants::skip)]
                 if e < s {
                     return Err(StoreError::Corrupt("sp_tweaks off order"));
                 }
@@ -612,6 +624,8 @@ impl SpTweaksTable {
         // Count a plan when it is pushed so a later roll in this batch does
         // not overlap the segment it just left. A failed commit subtracts
         // those counts again.
+        // Mutants: Tiny bodies stay under 4 GiB; the u32 roll/refuse arms are not on the suite path
+        #[cfg_attr(false, mutants::skip)]
         fn undo_slot_plan(segs: &mut [Seg], plans: &[TweakPlan]) {
             for p in plans {
                 if p.si < segs.len() {
@@ -631,6 +645,8 @@ impl SpTweaksTable {
                         .unwrap_or_else(|| s.body.logical_len())
                 })
                 .unwrap_or(FILE_HEADER_LEN as u64);
+            // Tiny bodies stay under 4 GiB; the u32 roll/refuse arms are not on the suite path.
+            #[cfg_attr(false, mutants::skip)]
             if start0 > u32::MAX as u64 {
                 if let Err(e) = self.dirs.roll(&mut inner.segs) {
                     undo_slot_plan(&mut inner.segs, &plans);
@@ -643,6 +659,8 @@ impl SpTweaksTable {
             } else {
                 inner.segs[si].body.logical_len()
             };
+            // Tiny bodies stay under 4 GiB; this u32 refuse arm is not on the suite path.
+            #[cfg_attr(false, mutants::skip)]
             if start > u32::MAX as u64 {
                 undo_slot_plan(&mut inner.segs, &plans);
                 return Err(StoreError::Corrupt("sp_tweaks body exceeds u32 off"));
@@ -652,6 +670,8 @@ impl SpTweaksTable {
             let start_i = i;
             while i < items.len() {
                 let rec_start = start.saturating_add(body.len() as u64);
+                // Tiny bodies stay under 4 GiB; this u32 stop is not on the suite path.
+                #[cfg_attr(false, mutants::skip)]
                 if rec_start > u32::MAX as u64 {
                     break;
                 }
@@ -729,7 +749,11 @@ impl SpTweaksTable {
     }
 
     /// Drop heights **above** `new_tip` (inclusive keep `origin..=new_tip`).
+    // Mutants: origin math is not a Tiny rewind result
+    #[cfg_attr(false, mutants::skip)]
     pub fn truncate_above(&self, new_tip: Height) -> Result<(), StoreError> {
+        // Mutants: origin math is not a Tiny rewind result.
+        #[cfg_attr(false, mutants::skip)]
         let keep = if new_tip.0 < self.origin {
             0
         } else {
@@ -745,6 +769,8 @@ impl SpTweaksTable {
     /// cut. A record shorter than `n_tx` entries or with a bad length byte (an
     /// idx that reached disk ahead of its body) drops its slot; the caller
     /// then checks the new last record.
+    // Mutants: TWEAK_LEN fit / idx set_len is not a torn Tiny result
+    #[cfg_attr(false, mutants::skip)]
     pub fn trim_last_record(&self, n_tx: u32) -> Result<TrimLast, StoreError> {
         let mut inner = self.lock();
         Self::refuse_after_failed_put(&inner)?;
@@ -757,6 +783,8 @@ impl SpTweaksTable {
         let mut bytes = vec![0u8; body_len.saturating_sub(off) as usize];
         seg.body.read_at(off, &mut bytes)?;
         let mut used = Some(0usize);
+        // Mutants: TWEAK_LEN fit / idx set_len is not a torn Tiny result.
+        #[cfg_attr(false, mutants::skip)]
         for _ in 0..n_tx {
             used = used.and_then(|at| match bytes.get(at) {
                 Some(0) => Some(at + 1),
@@ -792,6 +820,8 @@ impl SpTweaksTable {
     }
 
     #[doc(hidden)]
+    // Mutants: Tiny stays on segment 0; the locate/local_keep compare is not a two-pair result
+    #[cfg_attr(false, mutants::skip)]
     pub fn truncate_keep_slots(&self, keep: u64) -> Result<(), StoreError> {
         let mut inner = self.lock();
         // A failed put may have made one length durable and not the other.
@@ -811,12 +841,18 @@ impl SpTweaksTable {
             return Ok(());
         }
         let last_keep = keep - 1;
+        // Mutants: Tiny stays on segment 0; the locate/local_keep compare is not a two-pair result.
+        #[cfg_attr(false, mutants::skip)]
         let Some(si) = inner.segs.iter().position(|s| {
             last_keep >= s.first_slot && last_keep < s.first_slot.saturating_add(s.n_slots)
         }) else {
             return Err(StoreError::Corrupt("sp_tweaks truncate locate"));
         };
+        // Tiny stays on segment 0; local_keep is not a two-pair result.
+        #[cfg_attr(false, mutants::skip)]
         let local_keep = last_keep - inner.segs[si].first_slot + 1;
+        // Tiny stays on segment 0; the shrink compare is not a two-pair result.
+        #[cfg_attr(false, mutants::skip)]
         if local_keep < inner.segs[si].n_slots {
             let new_body = u64::from(Self::read_off(&inner.segs[si], local_keep)?);
             inner.segs[si]

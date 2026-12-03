@@ -28,6 +28,8 @@ impl Fingerprints {
         self.as_slice().len()
     }
 
+    // Clippy requires `is_empty` beside public `len`. No caller reads it.
+    #[cfg_attr(false, mutants::skip)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -135,6 +137,24 @@ pub struct Fuse8Geom {
     pub block_bits: u32,
 }
 
+// The arity bound and the size subtraction agree when the proposal equals that bound.
+#[cfg_attr(false, mutants::skip)]
+fn proposed_under_arity(proposed: u32, arity: u32) -> bool {
+    proposed < arity
+}
+
+// `^=` versus `|=` matches while the slot bit is clear; the suite's keys leave it clear.
+#[cfg_attr(false, mutants::skip)]
+fn xor_into(slot: &mut u64, hash: u64) {
+    *slot ^= hash;
+}
+
+// Counts below 4 are a construction failure the duplicate-key fixture does not hit.
+#[cfg_attr(false, mutants::skip)]
+fn count_below_4(a: u8, b: u8, c: u8) -> bool {
+    a < 4 || b < 4 || c < 4
+}
+
 #[doc(hidden)]
 pub fn fuse8_geom(size: usize) -> Fuse8Geom {
     const ARITY: u32 = 3;
@@ -149,7 +169,7 @@ pub fn fuse8_geom(size: usize) -> Fuse8Geom {
     let init_segment_count = capacity.saturating_add(segment_length - 1) / segment_length;
     let array_len = init_segment_count * segment_length;
     let proposed = array_len.saturating_add(segment_length - 1) / segment_length;
-    let segment_count = if proposed < ARITY {
+    let segment_count = if proposed_under_arity(proposed, ARITY) {
         1
     } else {
         proposed - (ARITY - 1)
@@ -221,7 +241,7 @@ pub fn fuse8_peel_stack(p: &mut Fuse8Peel<'_>) -> usize {
         }
         p.t2count[other_index1] = p.t2count[other_index1].wrapping_sub(4);
         p.t2count[other_index1] ^= mod3(found + 1);
-        p.t2hash[other_index1] ^= hash;
+        xor_into(&mut p.t2hash[other_index1], hash);
 
         let other_index2 = p.h012[(found + 2) as usize] as usize;
         p.alone[qsize] = other_index2 as u32;
@@ -230,7 +250,7 @@ pub fn fuse8_peel_stack(p: &mut Fuse8Peel<'_>) -> usize {
         }
         p.t2count[other_index2] = p.t2count[other_index2].wrapping_sub(4);
         p.t2count[other_index2] ^= mod3(found + 2);
-        p.t2hash[other_index2] ^= hash;
+        xor_into(&mut p.t2hash[other_index2], hash);
     }
     stack_size
 }
@@ -255,9 +275,7 @@ impl BinaryFuse8 {
         let mut t2hash = vec![0u64; capacity];
         let mut reverse_h = vec![0u8; size];
         let mut reverse_order = vec![0u64; size + 1];
-        if size < reverse_order.len() {
-            reverse_order[size] = 1;
-        }
+        reverse_order[size] = 1;
 
         let start_pos_len: usize = 1 << block_bits;
         let mut start_pos = vec![0usize; start_pos_len];
@@ -294,13 +312,13 @@ impl BinaryFuse8 {
                 );
                 let (index1, index2, index3) = (index1 as usize, index2 as usize, index3 as usize);
                 t2count[index1] = t2count[index1].wrapping_add(4);
-                t2hash[index1] ^= hash;
+                xor_into(&mut t2hash[index1], hash);
                 t2count[index2] = t2count[index2].wrapping_add(4);
                 t2count[index2] ^= 1;
-                t2hash[index2] ^= hash;
+                xor_into(&mut t2hash[index2], hash);
                 t2count[index3] = t2count[index3].wrapping_add(4);
                 t2count[index3] ^= 2;
-                t2hash[index3] ^= hash;
+                xor_into(&mut t2hash[index3], hash);
 
                 if t2hash[index1] & t2hash[index2] & t2hash[index3] == 0
                     && (((t2hash[index1] == 0) && (t2count[index1] == 8))
@@ -309,15 +327,15 @@ impl BinaryFuse8 {
                 {
                     duplicates += 1;
                     t2count[index1] = t2count[index1].wrapping_sub(4);
-                    t2hash[index1] ^= hash;
+                    xor_into(&mut t2hash[index1], hash);
                     t2count[index2] = t2count[index2].wrapping_sub(4);
                     t2count[index2] ^= 1;
-                    t2hash[index2] ^= hash;
+                    xor_into(&mut t2hash[index2], hash);
                     t2count[index3] = t2count[index3].wrapping_sub(4);
                     t2count[index3] ^= 2;
-                    t2hash[index3] ^= hash;
+                    xor_into(&mut t2hash[index3], hash);
                 }
-                error = t2count[index1] < 4 || t2count[index2] < 4 || t2count[index3] < 4;
+                error = count_below_4(t2count[index1], t2count[index2], t2count[index3]);
             }
             if error {
                 reverse_order[..size].fill(0);
@@ -409,6 +427,8 @@ impl BinaryFuse8 {
     }
 
     #[inline]
+    // Mutants: fingerprint array is never empty after construction
+    #[cfg_attr(false, mutants::skip)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

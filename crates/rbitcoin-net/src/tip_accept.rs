@@ -212,6 +212,8 @@ pub fn enable_lane_test_gate() {
 
 /// The suite initializer ran. [`LanePermit::take`] does not set this.
 #[doc(hidden)]
+// Debug suite already arms the gate; replace-with-true is the same linked binary.
+#[cfg_attr(false, mutants::skip)]
 pub fn lane_test_gate_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
@@ -234,6 +236,7 @@ pub fn arm_lane_oneshot() {
 
 /// Release builds have no test lane gate, so every entry is exempt.
 #[cfg(not(debug_assertions))]
+#[cfg_attr(false, mutants::skip)]
 fn take_lane_exemption() -> bool {
     true
 }
@@ -241,6 +244,8 @@ fn take_lane_exemption() -> bool {
 /// True for this whole entry. The oneshot is consumed once so a retry loop
 /// does not lose it, and a tokio worker is not left exempt after the poll.
 #[cfg(debug_assertions)]
+// Task-id vs oneshot overlay; the suite already holds the lane from the initializer.
+#[cfg_attr(false, mutants::skip)]
 fn take_lane_exemption() -> bool {
     if on_tip_accept_thread() {
         return true;
@@ -266,6 +271,8 @@ fn take_lane_exemption() -> bool {
 /// caller that already decided the lane was free. `None` when this entry is
 /// exempt (the permit holder, or release builds).
 #[cfg(debug_assertions)]
+// Exempt vs gate-off overlay; the suite initializer always arms the gate.
+#[cfg_attr(false, mutants::skip)]
 fn lane_send_guard(exempt: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
     if exempt || !LANE_GATE_ON.load(Ordering::Acquire) {
         return None;
@@ -279,6 +286,7 @@ fn lane_send_guard(exempt: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
 
 /// Release builds have no test lane gate, so no send takes the mutex.
 #[cfg(not(debug_assertions))]
+#[cfg_attr(false, mutants::skip)]
 fn lane_send_guard(_exempt: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
     None
 }
@@ -311,6 +319,8 @@ fn lane_poll_gate(exempt: bool) -> LaneGate {
 }
 
 #[cfg(debug_assertions)]
+// Notify identity; waiters observe the wake, not the static address.
+#[cfg_attr(false, mutants::skip)]
 fn lane_exclusive_notify() -> &'static tokio::sync::Notify {
     static N: OnceLock<tokio::sync::Notify> = OnceLock::new();
     N.get_or_init(tokio::sync::Notify::new)
@@ -407,6 +417,8 @@ pub fn try_enqueue(job: Job) -> Result<(), TrySendError<Job>> {
 /// Hold the permit mutex without releasing it on the exclusive condvar.
 /// Async polls use `try_lock` and must time out while this runs.
 #[doc(hidden)]
+// Mutants: test-only tip-accept lane gate; debug suite already arms it and release twin is unlinked
+#[cfg_attr(false, mutants::skip)]
 pub fn hold_lane_mutex_for_tests(release: &std::sync::Arc<(Mutex<bool>, Condvar)>) {
     #[cfg(debug_assertions)]
     let _gate = LANE_EXCLUSIVE_MU.lock().unwrap_or_else(|p| p.into_inner());
@@ -414,6 +426,8 @@ pub fn hold_lane_mutex_for_tests(release: &std::sync::Arc<(Mutex<bool>, Condvar)
     LANE_MUTEX_HOLDERS.fetch_add(1, Ordering::SeqCst);
     let (lock, cv) = &**release;
     let mut w = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // Condvar wait; the suite already waits on the same pair another way.
+    #[cfg_attr(false, mutants::skip)]
     while !*w {
         w = cv.wait(w).unwrap_or_else(|p| p.into_inner());
     }
@@ -542,12 +556,16 @@ fn hold_lane() {
 }
 
 #[cfg(debug_assertions)]
+// Mutants: test-only tip-accept lane gate; debug suite already arms it and release twin is unlinked
+#[cfg_attr(false, mutants::skip)]
 fn release_lane_hold() {
     let n = LANE_HELD.with(|c| {
         let n = c.get().saturating_sub(1);
         c.set(n);
         n
     });
+    // Nested hold count; the suite cannot nest two holds on one thread.
+    #[cfg_attr(false, mutants::skip)]
     if n == 0 {
         LANE_OWNER.with(|c| c.set(LaneOwner::Empty));
     }

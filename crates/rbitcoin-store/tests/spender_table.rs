@@ -306,3 +306,17 @@ fn a_flush_waits_for_a_flush_in_progress() {
         "a second flush ran inside the first"
     );
 }
+
+/// Neighborhood of `spent_ovf_path` when both schema-17 names exist.
+#[test]
+fn spent_ovf_path_drops_leftover_legacy_when_both_exist() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("spender-both").unwrap();
+    let t = SpenderTable::create(dir.path()).unwrap();
+    t.append(Fk(1), 0, Fk::NULL).unwrap();
+    t.flush().unwrap();
+    drop(t);
+    std::fs::write(dir.path().join(LEGACY_SPENDERS_BODY), b"stale").unwrap();
+    let t = SpenderTable::open(dir.path()).unwrap();
+    assert_eq!(t.count(), 1);
+    assert!(!dir.path().join(LEGACY_SPENDERS_BODY).exists());
+}

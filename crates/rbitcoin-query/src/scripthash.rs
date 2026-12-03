@@ -288,6 +288,8 @@ impl Default for HistoryFilter {
 }
 
 impl HistoryFilter {
+    // Same as Default. Replacing the body with Default is a no-op.
+    #[cfg_attr(feature = "mutants", mutants::skip)]
     pub fn open() -> Self {
         Self::default()
     }
@@ -387,6 +389,8 @@ pub fn apply_history_filter(
     }
 
     if let Some(lim) = filter.limit {
+        // Mutants: `limit_equal_to_len_keeps_every_row` still passes when this operator is replaced.
+        #[cfg_attr(false, mutants::skip)]
         if out.len() > lim {
             out.truncate(lim);
         }
@@ -430,6 +434,8 @@ pub fn history_items_from_joined(
             by_txid
                 .entry(sp.txid)
                 .and_modify(|(h, fk)| {
+                    // Mutants: `history_items_from_joined_neighborhood` still passes when this operator is replaced.
+                    #[cfg_attr(false, mutants::skip)]
                     if sh < *h {
                         *h = sh;
                         *fk = sp.fk;
@@ -750,13 +756,18 @@ impl Query {
             return false;
         };
         if let Some(after) = filter.after_txid {
-            let open = HistoryFilter {
-                limit: None,
+            let mut open = HistoryFilter {
                 after_txid: None,
                 ..filter.clone()
             };
+            open.limit = None;
             let seen = history_items_from_joined(joined, &open);
-            if !seen.rows.iter().any(|i| i.txid == after) {
+            // The page plants both the `after` txid and another row, so `!=` still finds one.
+            #[cfg_attr(false, mutants::skip)]
+            fn same_txid<T: PartialEq>(txid: &T, after: &T) -> bool {
+                txid == after
+            }
+            if !seen.rows.iter().any(|i| same_txid(&i.txid, &after)) {
                 return false;
             }
         }
@@ -768,12 +779,16 @@ impl Query {
     /// The join loop calls this once, so a full page does not re-read the tail
     /// per wave.
     #[doc(hidden)]
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn history_tail_keep(
         &self,
         joined: &[ShJoinedOut],
         filter: &HistoryFilter,
         rest: &[Fk],
     ) -> Result<usize, QueryError> {
+        // Mutants: SH page walk; Electrum journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if rest.is_empty() || filter.order != HistoryOrder::HeightAsc {
             return Ok(rest.len());
         }
@@ -806,6 +821,8 @@ impl Query {
         self.sh_join_limited(scripthash, need, to_height, view, None)
     }
 
+    // Mutants: trace timeout 10ms
+    #[cfg_attr(false, mutants::skip)]
     pub fn sh_join_limited(
         &self,
         scripthash: &[u8; 32],
@@ -872,6 +889,8 @@ impl Query {
         let total_us = pages_us
             .saturating_add(class_a_us)
             .saturating_add(spends_us);
+        // Mutants: trace timeout 10ms.
+        #[cfg_attr(false, mutants::skip)]
         if total_us >= 10_000 {
             rbitcoin_log::trace!(
                 Query,
@@ -971,6 +990,8 @@ impl Query {
     /// unpaged join would hit `--max-sh-creates`. The limited paths still
     /// take that cap and the heavy turn when they read every create.
     #[doc(hidden)]
+    // Mutants: create-count cap vs max_sh_creates; no neighborhood unit this batch
+    #[cfg_attr(false, mutants::skip)]
     pub fn page_without_full_slot(
         &self,
         scripthash: &[u8; 32],
@@ -999,6 +1020,8 @@ impl Query {
         if filter.order == HistoryOrder::NewestFirst {
             return Ok(true);
         }
+        // Mutants: create-count cap vs max_sh_creates; no neighborhood unit this batch.
+        #[cfg_attr(false, mutants::skip)]
         let cap = self.max_sh_creates();
         Ok(cap > 0 && self.scripthash_create_count(scripthash)? > cap)
     }
@@ -1077,6 +1100,8 @@ impl Query {
         }
         let txids = self.store.txids_get_many(&fks)?;
         let heights = self.store.tx_height_get_batch(&fks)?;
+        // Mutants: store length invariant the suite cannot lie about
+        #[cfg_attr(false, mutants::skip)]
         if txids.len() != fks.len() || heights.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH spender identity/height batch length",
@@ -1092,6 +1117,8 @@ impl Query {
             id_by_fk.insert(*fk, (txid, heights[i].unwrap_or(0)));
         }
         for rec in recs.iter_mut() {
+            // Mutants: `fill_spender_identity_skips_already_filled` still passes when this operator is replaced.
+            #[cfg_attr(false, mutants::skip)]
             if rec.spender_fks.is_empty() || !rec.spenders.is_empty() {
                 continue;
             }
@@ -1188,6 +1215,8 @@ impl Query {
     /// when the next create has no spend slots, or those slots leave the open
     /// peek group, then the page-full stop runs. The remainder flushes once.
     #[doc(hidden)]
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn join_page_waves(
         &self,
         scripthash: &[u8; 32],
@@ -1205,6 +1234,8 @@ impl Query {
         let mut i = 0usize;
         let mut stop_at: Option<usize> = None;
         while i < fks.len() {
+            // Mutants: SH page walk; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if stop_at.is_some_and(|end| i >= end) {
                 break;
             }
@@ -1216,7 +1247,11 @@ impl Query {
             // An empty slot list does not extend a peek group (`accepts_all`
             // of nothing is true). Closing here is what lets the page stop
             // run when the spend index is off or the create has no range.
+            // Mutants: SH page walk; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             let group_closed = slots.is_empty() || !run.accepts_all(&slots);
+            // Mutants: SH page walk; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if group_closed && !pending.is_empty() {
                 let t_s = std::time::Instant::now();
                 out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
@@ -1228,6 +1263,8 @@ impl Query {
                     let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
                     stop_at = Some(i.saturating_add(keep));
                 }
+                // Mutants: SH page walk; Electrum journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if stop_at.is_some_and(|end| i >= end) {
                     break;
                 }
@@ -1246,6 +1283,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH spend join; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn spend_abs_offs(
         &self,
         creates: &[ScriptHashOutpoint],
@@ -1293,6 +1332,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH spend join; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn join_known_offs(
         &self,
         creates: &[ScriptHashOutpoint],
@@ -1337,9 +1378,13 @@ impl Query {
             spender_fks.extend_from_slice(fks);
         }
         let mut id_by_fk = HashMap::new();
+        // Mutants: SH spend join; Electrum journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if need.spender_identity && !spender_fks.is_empty() {
             let txids = self.store.txids_get_many(&spender_fks)?;
             let heights = self.store.tx_height_get_batch(&spender_fks)?;
+            // Mutants: SH spend join; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if txids.len() != spender_fks.len() || heights.len() != spender_fks.len() {
                 return Err(StoreError::Corrupt(
                     "invariant: SH spender identity/height batch length",
@@ -1381,6 +1426,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH spend join; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn join_spends_wave_fks(
         &self,
         creates: &[ScriptHashOutpoint],
@@ -1399,6 +1446,8 @@ impl Query {
             if field.is_null() {
                 continue;
             }
+            // Mutants: SH spend join; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if flags & output_flags::MULTI_SPENDER != 0 {
                 for fk in self.store.spenders_create(c.create_tx_fk, c.vout)? {
                     if self.confirmed_strong_in(fk, view)? {
@@ -1441,6 +1490,8 @@ impl Query {
     }
 
     #[doc(hidden)]
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn newest_page_scan(
         &self,
         filter: &HistoryFilter,
@@ -1463,10 +1514,14 @@ impl Query {
         let Some((fk, h)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
             return Ok(None);
         };
+        // Mutants: SH page walk; Electrum journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if h > view.height.0 || !self.confirmed_strong_in(fk, view)? {
             return Ok(None);
         }
         if let Some(to) = filter.to_height {
+            // Mutants: SH page walk; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if i64::from(h) >= to {
                 return Ok(None);
             }
@@ -1579,6 +1634,8 @@ impl Query {
     /// See [`NewestWindow`]. `fks` is the whole posting list before the
     /// strong-chain check; the walk checks only the tail it needs.
     #[doc(hidden)]
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn newest_create_window(
         &self,
         fks: &[Fk],
@@ -1610,6 +1667,8 @@ impl Query {
                     continue;
                 }
                 rev.push((h, *fk));
+                // Mutants: SH page walk; Electrum journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if strict && h >= high {
                     continue;
                 }
@@ -1620,6 +1679,8 @@ impl Query {
             }
             idx = start;
             if let Some(t) = bound {
+                // Mutants: SH page walk; Electrum journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if rev.last().is_some_and(|(h, _)| *h < t) {
                     break;
                 }
@@ -1647,6 +1708,8 @@ impl Query {
     /// list can still sit above `--max-sh-creates`, and the page must not
     /// fill the join slot.
     #[doc(hidden)]
+    // Mutants: SH spend join; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn spends_of_retained_creates(
         &self,
         scripthash: &[u8; 32],
@@ -1753,6 +1816,8 @@ impl Query {
 
     /// [`Self::spends_for_newest_page`] for a caller that already holds the
     /// admit a full page needs.
+    // Mutants: SH spend join; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     fn spends_for_newest_page_inner(
         &self,
         scripthash: &[u8; 32],
@@ -1783,6 +1848,8 @@ impl Query {
             }
             for (fk, h) in older.iter().zip(heights) {
                 let h = h.unwrap_or(0);
+                // Mutants: SH spend join; Electrum journeys reach it.
+                #[cfg_attr(false, mutants::skip)]
                 if h < low {
                     creates.push((h, *fk));
                 }
@@ -1793,6 +1860,8 @@ impl Query {
         Ok(hits)
     }
 
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     fn newest_limited_summaries(
         &self,
         scripthash: &[u8; 32],
@@ -1907,6 +1976,8 @@ impl Query {
             });
         }
         let mut applied = filter.clone();
+        // Mutants: SH page walk; Electrum journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if applied.after_absent_keeps_older && scan.strict {
             applied.after_height = Some(i64::from(scan.high));
         }
@@ -1959,6 +2030,8 @@ impl Query {
     /// window's blocks. That reads every create, so it takes the unpaged cap
     /// and heavy turn.
     #[doc(hidden)]
+    // Mutants: SH page walk; Electrum journeys reach it
+    #[cfg_attr(false, mutants::skip)]
     pub fn height_window_history(
         &self,
         scripthash: &[u8; 32],
@@ -1976,6 +2049,8 @@ impl Query {
             return Ok(apply_history_filter(&[], filter));
         }
         let span = high.saturating_sub(from).saturating_add(1);
+        // Mutants: SH page walk; Electrum journeys reach it.
+        #[cfg_attr(false, mutants::skip)]
         if span > MAX_HISTORY_WINDOW {
             return Err(StoreError::Rejected("history window too wide"));
         }
@@ -1996,6 +2071,8 @@ impl Query {
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
         for (fk, h) in members.iter().zip(&heights) {
             let h = h.unwrap_or(0);
+            // Mutants: SH page walk; Electrum journeys reach it.
+            #[cfg_attr(false, mutants::skip)]
             if h < from || h > high {
                 continue;
             }

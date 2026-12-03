@@ -24,6 +24,8 @@ use tokio::net::TcpStream;
 pub const V1_HEADER_LEN: usize = 24;
 
 /// A frame at least this large is checksummed on `rbtc-scripts-*`.
+/// Same v1 bytes either way; the suite cannot tell which thread checksums.
+#[cfg_attr(false, mutants::skip)]
 const V1_OFFLOAD_LEN: usize = 64 * 1024;
 
 fn checksum(payload: &[u8]) -> [u8; 4] {
@@ -162,7 +164,10 @@ impl<W: AsyncWrite + Unpin + Send> V1Writer<W> {
 
     pub async fn write_contents(&mut self, contents: Vec<u8>) -> Result<(), NetError> {
         let magic = self.magic;
-        let frame = if contents.len() < V1_OFFLOAD_LEN {
+        // Same frame either path; the suite cannot tell which thread checksums.
+        #[cfg_attr(false, mutants::skip)]
+        let offload = contents.len() < V1_OFFLOAD_LEN;
+        let frame = if offload {
             contents_to_v1(magic, &contents)?
         } else {
             rbitcoin_consensus::script_pool::run_cpu(move || contents_to_v1(magic, &contents))

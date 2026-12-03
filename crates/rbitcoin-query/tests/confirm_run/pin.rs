@@ -1,4 +1,4 @@
-use rbitcoin_primitives::Fk;
+use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::confirm_run::pin::*;
 use rbitcoin_query::confirm_run::*;
 use rbitcoin_query::{CreatePin, ParentIdent, U64Map};
@@ -262,4 +262,30 @@ fn pin_thin_create_in_spend_header_ranges() {
     assert!(plan.create_in_spend_header(Fk(10), 11));
     assert!(plan.create_in_spend_header(Fk(20), 20));
     assert!(!plan.create_in_spend_header(Fk(10), 99));
+}
+
+fn prepared_spend(sfk: Fk, cfk: Fk) -> Prepared {
+    Prepared {
+        height: Height(1),
+        header_fk: Fk(1),
+        tx_fks: Vec::new(),
+        jobs: Vec::new(),
+        spends: vec![([0u8; 32], 0, sfk, cfk, 0)],
+        fees: 0,
+        check_scripts: false,
+        time: 0,
+        bits: bitcoin::CompactTarget::from_consensus(0),
+        hash: [0u8; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }
+}
+
+/// A null spend or create fk is skipped. `&&` would require both null and
+/// then demand abs for the live side.
+#[test]
+fn ensure_spend_abs_skips_a_null_fk() {
+    let parents = rbitcoin_query::BatchParents::new();
+    assert!(ensure_spend_abs_layouts(&parents, &[prepared_spend(Fk::NULL, Fk(1))]).is_ok());
+    assert!(ensure_spend_abs_layouts(&parents, &[prepared_spend(Fk(1), Fk::NULL)]).is_ok());
 }

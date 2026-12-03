@@ -191,6 +191,37 @@ fn drop_from_height_zero_clears() {
     assert_eq!(m.size_snapshot(), (0, 0, 0));
 }
 
+/// Disconnect clamps keep-until strictly above the remaining height. A pack
+/// already at the cap is left; `>=` would rewrite the same value.
+#[test]
+fn drop_from_height_leaves_keep_until_at_the_cap() {
+    let mut m = WriteCreateLocRam::default();
+    m.note(3, 7, &fks(&[10]), &loc(&[10]));
+    m.drop_from_height(8);
+    prune(&mut m, 6);
+    assert!(
+        m.get(Fk(10)).is_some(),
+        "keep_until 7 is already the cap; prune at 6 must keep"
+    );
+    prune(&mut m, 7);
+    assert!(m.get(Fk(10)).is_none());
+}
+
+/// Open / test isolation drops this thread's loc window. A no-op `clear`
+/// would leak the last pack into the next Query on the same thread.
+#[test]
+fn clear_drops_this_thread_loc_window() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("wloc-clear");
+    with_ram(&q, |m| {
+        m.note(1, 4, &fks(&[10]), &loc(&[10]));
+        assert!(m.get(Fk(10)).is_some());
+    });
+    clear();
+    with_ram(&q, |m| {
+        assert!(m.get(Fk(10)).is_none(), "clear must drop the thread window");
+    });
+}
+
 #[test]
 fn empty_or_len_mismatch_is_noop() {
     let mut m = WriteCreateLocRam::default();
