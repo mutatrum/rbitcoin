@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 8017,
-  "old_index": 22263,
-  "old_name": "crates/rbitcoin-store/src/scripthash_sorted_head.rs:104:39: replace + with - in SortedHead::write",
+  "old_index": 23162,
+  "old_name": "crates/rbitcoin-store/src/store.rs:1394:9: replace Store::get_fk_by_txid_batch -> Result<Vec<crate::tx_table::TxidFkRange>, StoreError> with Ok(vec![])",
   "new_cap_used": true,
   "run_id": "46981641586",
   "new_len": 15975,
   "new_remaining": 7958,
   "old_len": 25861,
-  "old_remaining": 25665,
-  "completed_new": 581,
-  "completed_old": 196
+  "old_remaining": 24962,
+  "completed_new": 0,
+  "completed_old": 899
 }
