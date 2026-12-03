@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "92.98%",
+  "message": "92.96%",
   "color": "brightgreen",
-  "pct": 92.98,
-  "lh": 133319,
-  "lf": 143382,
+  "pct": 92.96,
+  "lh": 133324,
+  "lf": 143415,
   "gate": 92,
   "scope": "production",
-  "sha": "9454658d2b37",
+  "sha": "558790a4eabb",
   "date": "2026-12-03",
   "crates": [
     {
@@ -19,9 +19,9 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 6865,
+      "lh": 6866,
       "lf": 7018,
-      "pct": 97.82
+      "pct": 97.83
     },
     {
       "name": "rbitcoin-electrum",
@@ -31,21 +31,21 @@
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 4632,
+      "lh": 4630,
       "lf": 5074,
-      "pct": 91.29
+      "pct": 91.25
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15089,
+      "lh": 15071,
       "lf": 16040,
-      "pct": 94.07
+      "pct": 93.96
     },
     {
       "name": "rbitcoin-log",
-      "lh": 526,
+      "lh": 527,
       "lf": 542,
-      "pct": 97.05
+      "pct": 97.23
     },
     {
       "name": "rbitcoin-mempool",
@@ -55,38 +55,38 @@
     },
     {
       "name": "rbitcoin-net",
-      "lh": 28873,
-      "lf": 30688,
-      "pct": 94.09
+      "lh": 28874,
+      "lf": 30692,
+      "pct": 94.08
     },
     {
       "name": "rbitcoin-node",
-      "lh": 5527,
-      "lf": 6460,
-      "pct": 85.56
+      "lh": 5524,
+      "lf": 6455,
+      "pct": 85.58
     },
     {
       "name": "rbitcoin-primitives",
-      "lh": 544,
-      "lf": 558,
-      "pct": 97.49
+      "lh": 550,
+      "lf": 564,
+      "pct": 97.52
     },
     {
       "name": "rbitcoin-query",
-      "lh": 18328,
+      "lh": 18323,
       "lf": 19883,
-      "pct": 92.18
+      "pct": 92.15
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 8083,
-      "lf": 8622,
+      "lh": 8082,
+      "lf": 8621,
       "pct": 93.75
     },
     {
       "name": "rbitcoin-store",
-      "lh": 33311,
-      "lf": 36277,
+      "lh": 33336,
+      "lf": 36306,
       "pct": 91.82
     },
     {
