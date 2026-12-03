@@ -8,7 +8,7 @@
   "lf": 149999,
   "gate": 92,
   "scope": "production",
-  "sha": "23d143354051",
+  "sha": "84a483cc2f34",
   "date": "2026-12-03",
   "crates": [
     {
@@ -37,9 +37,9 @@
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15294,
+      "lh": 15289,
       "lf": 16287,
-      "pct": 93.9
+      "pct": 93.87
     },
     {
       "name": "rbitcoin-log",
@@ -55,15 +55,15 @@
     },
     {
       "name": "rbitcoin-net",
-      "lh": 30271,
+      "lh": 30272,
       "lf": 32142,
       "pct": 94.18
     },
     {
       "name": "rbitcoin-node",
-      "lh": 5559,
+      "lh": 5567,
       "lf": 6485,
-      "pct": 85.72
+      "pct": 85.84
     },
     {
       "name": "rbitcoin-primitives",
@@ -79,13 +79,13 @@
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 9113,
+      "lh": 9112,
       "lf": 9730,
-      "pct": 93.66
+      "pct": 93.65
     },
     {
       "name": "rbitcoin-store",
-      "lh": 34306,
+      "lh": 34303,
       "lf": 37855,
       "pct": 90.62
     },
