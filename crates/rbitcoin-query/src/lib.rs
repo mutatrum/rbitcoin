@@ -828,6 +828,10 @@ pub struct Query {
     pub tip_flush: Mutex<connect::TipFlush>,
     /// Long-lived IBD Class C barrier thread. Absent in tip mode.
     pub tip_flush_worker: connect::TipFlushWorker,
+    /// True when a paced Direct-IBD commit left newer RAM Class C state unsealed.
+    pub tip_flush_deferred: AtomicBool,
+    /// Wall clock when the last Direct-IBD Class C barrier was started.
+    pub last_ibd_tip_flush: Mutex<Option<std::time::Instant>>,
     /// Test hook: IBD tip flush threads wait before writing while this is set.
     #[cfg(debug_assertions)]
     pub tip_flush_hold: Arc<rbitcoin_store::TipFlushHold>,
@@ -1226,6 +1230,8 @@ impl Query {
             confirm_write: Mutex::new(None),
             tip_flush: Mutex::new(connect::TipFlush::Idle),
             tip_flush_worker: connect::TipFlushWorker::default(),
+            tip_flush_deferred: AtomicBool::new(false),
+            last_ibd_tip_flush: Mutex::new(None),
             #[cfg(debug_assertions)]
             tip_flush_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
             #[cfg(debug_assertions)]
@@ -3381,16 +3387,36 @@ impl Query {
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
         let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
         let sealable = self
-            .join_tip_flush()
+            .join_inflight_tip_flush()
             .and_then(|()| self.require_pruned_keep_spills());
         if let Err(e) = &sealable {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
         let pins = self.persist_dirty_seqsigwit_pins();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
+        match flushed.tip_seal {
+            rbitcoin_store::store::ShutdownTipSeal::Landed(landed) => {
+                self.tip_flush_deferred
+                    .store(false, AtomicOrdering::Release);
+                if let Some(tip) = landed {
+                    self.sealed_tip.landed(tip);
+                }
+                self.reset_ibd_tip_flush_pace();
+            }
+            rbitcoin_store::store::ShutdownTipSeal::Failed => {
+                if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
+            rbitcoin_store::store::ShutdownTipSeal::Skipped => {
+                if sealable.is_ok() && self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
+        }
         sealable?;
         pins?;
-        flushed
+        flushed.result
     }
 }
 
@@ -4854,7 +4880,37 @@ impl Query {
             return Err(StoreError::NotDirectory(self.store.path().to_path_buf()));
         }
         let _commit = self.lock_tip_commit()?;
-        self.store.flush()
+        self.require_pruned_keep_spills()?;
+        // Optional secondary index flushes first: a scripthash-only failure
+        // must not latch `TipFlush::Failed` and block chain commits.
+        self.store.scripthash.flush()?;
+        let chain_flush = (|| {
+            self.store.headers.flush()?;
+            self.store.txs.flush()?;
+            self.store.spenders.flush()?;
+            self.store.flush_class_c_tip()
+        })();
+        let landed = match chain_flush {
+            Ok(landed) => landed,
+            Err(e) => {
+                if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+                return Err(e);
+            }
+        };
+        if landed.is_none() && self.tip_height().is_some() {
+            return Err(StoreError::Corrupt(
+                "tip seal unpublished: tip header unreadable",
+            ));
+        }
+        self.tip_flush_deferred
+            .store(false, AtomicOrdering::Release);
+        if let Some(tip) = landed {
+            self.sealed_tip.landed(tip);
+        }
+        self.reset_ibd_tip_flush_pace();
+        Ok(())
     }
 }
 
