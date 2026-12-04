@@ -41,10 +41,35 @@ impl ThresholdState {
 /// Core `BIP9Deployment::nStartTime`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeploymentStart {
+    /// Core `ALWAYS_ACTIVE`: the state is always ACTIVE.
+    AlwaysActive,
     /// Core `NEVER_ACTIVE`: the state is always FAILED.
     NeverActive,
     /// Median time past at which signalling may start.
     Time(i64),
+}
+
+impl DeploymentStart {
+    /// Core `nStartTime`, whose -1 and -2 are `ALWAYS_ACTIVE` and
+    /// `NEVER_ACTIVE`.
+    #[must_use]
+    pub const fn from_start_time(start_time: i64) -> Self {
+        match start_time {
+            -1 => Self::AlwaysActive,
+            -2 => Self::NeverActive,
+            t => Self::Time(t),
+        }
+    }
+
+    /// The inverse of [`Self::from_start_time`].
+    #[must_use]
+    pub const fn start_time(self) -> i64 {
+        match self {
+            Self::AlwaysActive => -1,
+            Self::NeverActive => -2,
+            Self::Time(t) => t,
+        }
+    }
 }
 
 /// Core `Consensus::BIP9Deployment`.
@@ -116,6 +141,11 @@ pub enum DeploymentId {
 impl DeploymentId {
     pub const ALL: [Self; 1] = [Self::TestDummy];
 
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.name() == name)
+    }
+
     /// Core `VBDeploymentInfo::name`.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -143,4 +173,50 @@ impl Deployments {
     pub const fn get_mut(&mut self, id: DeploymentId) -> &mut Deployment {
         &mut self.0[id as usize]
     }
+}
+
+/// One Core `-vbparams=deployment:start:end[:min_activation_height]` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionBitsParams {
+    pub id: DeploymentId,
+    pub start: DeploymentStart,
+    pub timeout: i64,
+    pub min_activation_height: u32,
+}
+
+impl VersionBitsParams {
+    /// Core `HandleDeploymentArgs`, with its error strings.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if !(3..=4).contains(&parts.len()) {
+            return Err("Version bits parameters malformed, expecting \
+                        deployment:start:end[:min_activation_height]"
+                .into());
+        }
+        let start = core_integer::<i64>(parts[1])
+            .ok_or_else(|| format!("Invalid nStartTime ({})", parts[1]))?;
+        let timeout = core_integer::<i64>(parts[2])
+            .ok_or_else(|| format!("Invalid nTimeout ({})", parts[2]))?;
+        let min_activation_height = match parts.get(3) {
+            Some(h) => core_integer::<u32>(h)
+                .ok_or_else(|| format!("Invalid min_activation_height ({h})"))?,
+            None => 0,
+        };
+        let id = DeploymentId::from_name(parts[0])
+            .ok_or_else(|| format!("Invalid deployment ({})", parts[0]))?;
+        Ok(Self {
+            id,
+            start: DeploymentStart::from_start_time(start),
+            timeout,
+            min_activation_height,
+        })
+    }
+}
+
+/// Core `ToIntegral`: no leading `+`.
+fn core_integer<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if s.starts_with('+') {
+        return None;
+    }
+    s.parse().ok()
 }

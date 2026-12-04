@@ -178,8 +178,10 @@ impl Query {
         dep: &Deployment,
         parent: Option<&ChainHeader>,
     ) -> Result<ThresholdState, QueryError> {
-        let DeploymentStart::Time(start) = dep.start else {
-            return Ok(ThresholdState::Failed);
+        let start = match dep.start {
+            DeploymentStart::AlwaysActive => return Ok(ThresholdState::Active),
+            DeploymentStart::NeverActive => return Ok(ThresholdState::Failed),
+            DeploymentStart::Time(start) => start,
         };
         let Some(first_end) = parent
             .map(|p| self.period_end_at_or_below(dep, p))

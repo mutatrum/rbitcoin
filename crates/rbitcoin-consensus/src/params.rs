@@ -6,7 +6,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::{BlockHash, CompactTarget, Network, Target};
 
-use crate::versionbits::{Deployment, DeploymentStart, Deployments, NO_TIMEOUT};
+use crate::versionbits::{Deployment, DeploymentStart, Deployments, VersionBitsParams, NO_TIMEOUT};
 
 /// Height from which BIP34's ancestry no longer turns BIP30 off (Core).
 pub const BIP34_IMPLIES_BIP30_LIMIT: u32 = 1_983_702;
@@ -472,6 +472,22 @@ impl ChainParams {
             "segwit" => self.segwit_height_overlay = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
+        Ok(())
+    }
+
+    /// Core `-vbparams`: a deployment's start, timeout and minimum
+    /// activation height. Core refuses it on mainnet only.
+    pub fn apply_version_bits_params(
+        &mut self,
+        vb: &VersionBitsParams,
+    ) -> Result<(), &'static str> {
+        if self.network == Network::Bitcoin {
+            return Err("--version-bits-params may not be used on mainnet");
+        }
+        let dep = self.deployments.get_mut(vb.id);
+        dep.start = vb.start;
+        dep.timeout = vb.timeout;
+        dep.min_activation_height = vb.min_activation_height;
         Ok(())
     }
 

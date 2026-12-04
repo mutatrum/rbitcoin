@@ -4811,6 +4811,31 @@ fn deployment_states_read_nothing_when_nothing_is_timed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Core `ALWAYS_ACTIVE` (`--version-bits-params testdummy:-1:0`): active
+/// from genesis, so the template lists the rule and sets no bit.
+#[test]
+fn deploymentinfo_always_active_testdummy() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::AlwaysActive;
+    let (ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    assert_eq!(
+        testdummy_row(&ctx, None),
+        json!({"type": "bip9", "height": 0, "active": true, "bip9": {
+            "start_time": -1, "timeout": i64::MAX, "min_activation_height": 0,
+            "status": "active", "since": 0, "status_next": "active",
+        }}),
+        "Core getdeploymentinfo of an ALWAYS_ACTIVE deployment"
+    );
+    let template = bip9_template(&ctx);
+    assert_eq!(template["version"], 0x2000_0000, "{template}");
+    assert_eq!(
+        template["rules"],
+        json!(["csv", "!segwit", "taproot", "testdummy"])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation
 /// height, as the template reports it. Block `h` is one second after its
 /// parent, so the median time past of period end 3, 7, 11 and 15 is
