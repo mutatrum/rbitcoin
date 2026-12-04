@@ -3,7 +3,7 @@ use crate::milestone::Milestone;
 use crate::params::ChainParams;
 use crate::TxidHasher;
 use bitcoin::block::Block;
-use bitcoin::hashes::{sha256d, Hash};
+use bitcoin::hashes::Hash;
 use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::{Amount, Transaction, TxOut, Witness};
 use rbitcoin_primitives::Height;
@@ -417,7 +417,7 @@ fn witness_commitment_digest(
     let mut buf = [0u8; 64];
     buf[..32].copy_from_slice(&witness_root);
     buf[32..].copy_from_slice(reserved);
-    sha256d::Hash::hash(&buf).to_byte_array()
+    rbitcoin_primitives::sha256::sha256d_64(&buf)
 }
 
 /// BIP141 coinbase `OP_RETURN` script for GBT `default_witness_commitment`.
