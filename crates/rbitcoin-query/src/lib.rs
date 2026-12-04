@@ -3387,6 +3387,11 @@ impl Query {
                 self.sealed_tip.landed(tip);
             }
             self.reset_ibd_tip_flush_pace();
+        } else if sealable.is_ok()
+            && flushed.is_err()
+            && self.tip_flush_deferred.load(AtomicOrdering::Acquire)
+        {
+            self.latch_tip_flush_failed();
         }
         sealable?;
         pins?;

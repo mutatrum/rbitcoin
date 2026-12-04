@@ -1313,14 +1313,13 @@ impl Drop for SegmentedTxHead {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.wait_seal_locked();
         match self.snapshot_open_heads_locked() {
-            Ok(true) => {
+            Ok(_) => {
                 if self.meta_dirty.load(Ordering::Acquire) {
                     if let Err(e) = self.persist_meta_locked() {
                         rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
                     }
                 }
             }
-            Ok(false) => {}
             Err(e) => {
                 rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
             }

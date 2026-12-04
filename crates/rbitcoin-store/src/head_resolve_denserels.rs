@@ -325,22 +325,20 @@ fn has_fenced_match(
     mixed_key: &[u8; 32],
     fence: &HeightFence,
     ctx: &mut crate::IoCtx<'_>,
-) -> bool {
-    let Ok(mut probed) = table.head.probe_candidates_batch_wave(
+) -> Result<bool, StoreError> {
+    let mut probed = table.head.probe_candidates_batch_wave(
         std::slice::from_ref(mixed_key),
         HeadProbeWave::All,
         None,
         ctx,
-    ) else {
-        return false;
-    };
+    )?;
     let Some(all_cands) = probed.pop() else {
-        return false;
+        return Ok(false);
     };
     let side = table.txid_sidefile();
-    all_cands
+    Ok(all_cands
         .into_iter()
-        .any(|fk| fence.height_of(fk).is_none() && side.get_read_at(fk).is_ok_and(|g| g == *txid))
+        .any(|fk| fence.height_of(fk).is_none() && side.get_read_at(fk).is_ok_and(|g| g == *txid)))
 }
 
 #[doc(hidden)]
@@ -467,7 +465,7 @@ pub fn resolve_identity_core(
                     &mixed[first_miss],
                     fence,
                     &mut ctx,
-                )
+                )?
             {
                 had_id[first_miss] = true;
             }

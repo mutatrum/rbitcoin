@@ -912,3 +912,38 @@ fn probe_unsealed_wave_respects_active_mask() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn drop_retries_deferred_meta_after_snapshot_succeeded_and_meta_failed() {
+    let dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    {
+        let h = SegmentedTxHead::create(&dir, layout).unwrap();
+        let mut first: Vec<_> = (1..=5u64).map(|i| (mixed(i), Fk(i))).collect();
+        h.insert_many(&mut first).unwrap();
+        h.flush().unwrap();
+
+        let mut more: Vec<_> = (6..=10u64).map(|i| (mixed(i), Fk(i))).collect();
+        h.insert_many(&mut more).unwrap();
+
+        // Block meta temp file creation so snapshot_open_heads_locked succeeds
+        // (clearing head.dirty) while persist_meta_locked fails (leaving meta_dirty).
+        let meta_tmp = dir.join("tx.head/meta.tmp");
+        std::fs::create_dir(&meta_tmp).unwrap();
+        assert!(
+            h.flush().is_err(),
+            "flush must fail when meta.tmp cannot be written"
+        );
+        std::fs::remove_dir(&meta_tmp).unwrap();
+    }
+    let reopened = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(reopened.open_tail_rebuild_from().unwrap(), None);
+    assert_eq!(reopened.last_inserted_fk(), 10);
+    for i in 1..=10u64 {
+        assert!(reopened
+            .probe_candidates(&mixed(i))
+            .unwrap()
+            .contains(&Fk(i)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
