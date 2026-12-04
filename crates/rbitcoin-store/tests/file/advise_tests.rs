@@ -805,22 +805,27 @@ fn hint_writeback_through_advances_monotonically_by_stride() {
     }
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|&p| p > 0 && p.is_power_of_two())
+            .unwrap_or(4096);
         assert_eq!(tf.hint_writeback_through(stride - 1), None);
-        let r1 = tf.hint_writeback_through(stride + 5000);
-        assert_eq!(r1, Some((0, stride + 4096)));
+        let r1 = tf.hint_writeback_through(stride + page + 1);
+        assert_eq!(r1, Some((0, stride + page)));
         // Second call within stride does not re-hint already-hinted pages.
-        assert_eq!(tf.hint_writeback_through(stride + 8192), None);
-        let r2 = tf.hint_writeback_through(stride * 2 + 8192);
-        assert_eq!(r2, Some((stride + 4096, stride + 4096)));
+        assert_eq!(tf.hint_writeback_through(stride + 2 * page), None);
+        let r2 = tf.hint_writeback_through(stride * 2 + 2 * page);
+        assert_eq!(r2, Some((stride + page, stride + page)));
 
         // Shrinking logical length must clamp the writeback cursor back down
         // so new writes appended after the shrink receive writeback hints.
         tf.set_logical_len(rbitcoin_store::file::FILE_HEADER_LEN as u64)
             .unwrap();
-        let r3 = tf.hint_writeback_through(stride + 4096);
+        let r3 = tf.hint_writeback_through(stride + page);
         assert_eq!(
             r3,
-            Some((0, stride + 4096)),
+            Some((0, stride + page)),
             "shrinking logical length must reset hinted_writeback_end"
         );
     }

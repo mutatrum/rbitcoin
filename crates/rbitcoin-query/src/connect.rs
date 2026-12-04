@@ -392,10 +392,13 @@ impl Query {
                     .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                 Ok(())
             }
-            Ok(None) => {
+            Ok(None) if self.tip_height().is_none() => {
                 self.tip_flush_deferred.store(false, Ordering::Release);
                 Ok(())
             }
+            Ok(None) => Err(StoreError::Corrupt(
+                "deferred tip seal unpublished: tip header unreadable",
+            )),
             Err(e) => {
                 *state = TipFlush::Failed;
                 Err(e)

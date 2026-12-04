@@ -1130,3 +1130,38 @@ fn scripthash_flush_failure_in_query_flush_does_not_latch_tip_flush_failed() {
     q.detach_confirm_write();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// If a deferred live tip cannot publish `tip_seal` (e.g., missing tip header),
+/// `join_tip_flush` must return an error and keep `tip_flush_deferred` armed
+/// instead of silently dropping the deferred seal.
+#[test]
+fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("deferred-unpublished");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let _fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    assert!(q.tip_flush_deferred(), "block 1 seal must be deferred");
+
+    // Point tip at a nonexistent header FK so `publish_tip_seal` returns Ok(false).
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store.confirmed.set(&write, Height(1), Fk(999)).unwrap();
+
+    let err = q
+        .join_tip_flush()
+        .expect_err("unpublished deferred seal for a live tip must return Err");
+    assert!(format!("{err}").contains("unpublished"), "{err}");
+    assert!(
+        q.tip_flush_deferred(),
+        "tip_flush_deferred must stay armed when seal was unpublished"
+    );
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+    q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(&dir);
+}

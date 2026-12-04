@@ -162,9 +162,9 @@ impl Wave {
         if !self.is_complete() {
             return;
         }
+        refresh_aux_script_busy(&waves_snap().load());
         *self.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
         self.done_cv.notify_all();
-        refresh_aux_script_busy(&waves_snap().load());
         unpark_script_publisher();
     }
 

@@ -3865,11 +3865,12 @@ impl Query {
             .map(|q| q.payload))
     }
 
-    /// Raw frame and hash under one queue lock. `None` when missing or promoted.
+    /// Raw frame, hash, and stamp metadata under one queue lock. `None` when
+    /// missing or promoted.
     pub(crate) fn block_queue_raw_entry(
         &self,
         height: u32,
-    ) -> Option<([u8; 32], std::sync::Arc<Vec<u8>>)> {
+    ) -> Option<rbitcoin_store::block_queue::RawQueueEntry> {
         self.block_queue.lock().unwrap().raw_entry(height)
     }
 

@@ -3958,6 +3958,9 @@ fn idle_tip_flush_failure_halts_confirm_writer_and_latches_error() {
         .unwrap();
     feed.note(1, b1.block_hash());
     assert_eq!(next_accepted(&ev_rx).0, b1.block_hash());
+    // Wait for block 1's background flush to finish so it cannot consume the
+    // injected failure meant for block 2's deferred idle flush.
+    hub.query.join_tip_flush().unwrap();
 
     // Arm a one-shot flush failure on confirmed[], then confirm block 2 within
     // the 2 s pacing interval so its tip seal is deferred until the 200 ms idle flush.

@@ -109,7 +109,6 @@ fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Barrier;
 
-    aux_pool::set_script_pool_busy(false);
     if aux_pool::worker_count() < 2 {
         return;
     }
@@ -154,15 +153,31 @@ fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
         }
     }
     let workers = aux_pool::worker_count();
-    let arrived = AtomicUsize::new(0);
-    let target = (workers + 1).min(3);
+    let helper_arrived = AtomicUsize::new(0);
+    let helper_panics = AtomicUsize::new(0);
+    let target_helpers = workers.min(2);
     let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aux_pool::for_each_index(target, |_| {
-            arrived.fetch_add(1, Ordering::AcqRel);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-            while arrived.load(Ordering::Acquire) < target && std::time::Instant::now() < deadline {
+        // Launch `target_helpers + 1` items: caller stays alive waiting on the
+        // helpers while two helper threads rendezvous and both panic with
+        // `BombOnDrop(true)`, guaranteeing the duplicate-payload drop path runs.
+        aux_pool::for_each_index(target_helpers + 1, |_| {
+            let tid = std::thread::current().id();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            if tid == caller_tid {
+                while helper_panics.load(Ordering::Acquire) < target_helpers
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                return;
+            }
+            helper_arrived.fetch_add(1, Ordering::AcqRel);
+            while helper_arrived.load(Ordering::Acquire) < target_helpers
+                && std::time::Instant::now() < deadline
+            {
                 std::thread::yield_now();
             }
+            helper_panics.fetch_add(1, Ordering::AcqRel);
             std::panic::panic_any(BombOnDrop(true));
         });
     }));
@@ -174,6 +189,11 @@ fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
     } else {
         panic!("expected panic from workers");
     }
+    assert!(
+        helper_panics.load(Ordering::Acquire) >= 2,
+        "at least two helper threads must reach the duplicate-panic drop path (got {})",
+        helper_panics.load(Ordering::Acquire)
+    );
 
     // Verify every helper worker is still alive (no worker died unwinding BombOnDrop).
     let seen_helpers = Mutex::new(std::collections::HashSet::new());

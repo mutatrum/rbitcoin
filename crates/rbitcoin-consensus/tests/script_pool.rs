@@ -1299,6 +1299,14 @@ mod pair_tests {
         publish_wave(&wave);
         wave.wait_done();
         // Wave is complete, still published (`unpublish` has not dropped yet).
+        // `wait_done()` can return as soon as `is_complete()` turns true before
+        // the last worker finishes `notify_if_complete()`, so allow a brief bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while rbitcoin_primitives::aux_pool::effective_worker_count() != idle
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
         assert_eq!(
             rbitcoin_primitives::aux_pool::effective_worker_count(),
             idle,

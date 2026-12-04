@@ -893,12 +893,18 @@ impl BlockQueue {
         )
     }
 
-    /// Another handle on the still-raw frame, together with its hash under one lock.
-    /// Promoted / missing → `None`.
-    pub fn raw_entry(&self, height: u32) -> Option<([u8; 32], Arc<Vec<u8>>)> {
+    /// Another handle on the still-raw frame, together with its hash and stamp
+    /// metadata under one lock. Promoted / missing → `None`.
+    pub fn raw_entry(&self, height: u32) -> Option<RawQueueEntry> {
         let e = self.entry_for_height(height)?;
         match &e.body {
-            QueuedBody::Raw(v) => Some((e.hash, Arc::clone(v))),
+            QueuedBody::Raw(v) => Some(RawQueueEntry {
+                hash: e.hash,
+                header_fk: e.header_fk,
+                n_inputs: e.n_inputs,
+                sender: e.sender,
+                payload: Arc::clone(v),
+            }),
             QueuedBody::Promoted { .. } => None,
         }
     }
@@ -967,6 +973,16 @@ impl BlockQueue {
     pub fn promoted_count(&self) -> usize {
         self.promoted
     }
+}
+
+/// Raw row snapshot returned by [`BlockQueue::raw_entry`] under one lock.
+#[derive(Debug, Clone)]
+pub struct RawQueueEntry {
+    pub hash: [u8; 32],
+    pub header_fk: u64,
+    pub n_inputs: u32,
+    pub sender: Option<u64>,
+    pub payload: Arc<Vec<u8>>,
 }
 
 /// Result of [`BlockQueue::promote_wave`].
