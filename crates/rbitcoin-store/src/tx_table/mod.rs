@@ -3740,19 +3740,48 @@ impl TxTable {
             n_outs.push(n_out);
             ids.push(pin.packed_txid());
         }
-        let (fks, loc) = self.class_a_append(|| {
-            let spent = self.spent.prepare_sized(&spent_lens(&n_outs))?;
-            let (fks, loc) = self.append_stems_one_wave(
-                pins.len(),
+        // CPU-only preparation runs outside `class_a_append` so parallel body
+        // encoding and locator staging overlap any background Class A barrier
+        // or spend checkpoint holding `class_a_sync`.
+        let p_sp = self.spent.prepare_sized(&spent_lens(&n_outs))?;
+        let (p_out, p_in_seq, staged_loc, loc) = if self.prune_seqsigwit_mode() {
+            let p_out = self
+                .body
+                .prepare_batch_encode(pins.len(), est_out, |i, buf| {
+                    pins[i].encode_txout_body(buf, Some(&self.secret));
+                })?
+                .ok_or(StoreError::Corrupt("Class A pruned prepare empty"))?;
+            let (recs, loc) = class_a_loc_pairs(pins.len(), &n_outs, &p_out, &p_sp);
+            let staged_loc = self.create_loc.stage(&recs)?;
+            (p_out, None, staged_loc, loc)
+        } else {
+            let (p_out, p_in) = crate::var_table::prepare_pair_encode_parallel(
+                &self.body,
                 est_out,
-                est_seqsigwit,
-                &n_outs,
-                |i, buf| {
+                &|i, buf| {
                     pins[i].encode_txout_body(buf, Some(&self.secret));
                 },
-                encode_in,
-                spent,
+                &self.seqsigwit,
+                est_seqsigwit,
+                &encode_in,
+                pins.len(),
             )?;
+            let (recs, loc) = class_a_loc_pairs(pins.len(), &n_outs, &p_out, &p_sp);
+            let staged_loc = self.create_loc.stage(&recs)?;
+            let seq_lens = p_in.aligned_lens();
+            let staged_seq = self.seqsigwit_loc.stage(&p_in.starts, &seq_lens)?;
+            (p_out, Some((p_in, staged_seq)), staged_loc, loc)
+        };
+        let (fks, loc) = self.class_a_append(|| {
+            if self.body.count() != base {
+                return Err(StoreError::Corrupt("Class A concurrent append race"));
+            }
+            let fks = match p_in_seq {
+                None => self.commit_pruned_wave(p_out, p_sp, staged_loc)?,
+                Some((p_in, staged_seq)) => {
+                    self.commit_seq_wave_staged(p_out, p_in, p_sp, staged_loc, staged_seq)?
+                }
+            };
             run_after_bodies_hook();
             self.txids.append_batch(base, &ids)?;
             let tails = self.txstat.append_batch(base, txstat)?;
@@ -3877,6 +3906,17 @@ impl TxTable {
     ) -> Result<Vec<Fk>, StoreError> {
         let seq_lens = p_in.aligned_lens();
         let staged_seq = self.seqsigwit_loc.stage(&p_in.starts, &seq_lens)?;
+        self.commit_seq_wave_staged(p_out, p_in, p_sp, staged_loc, staged_seq)
+    }
+
+    fn commit_seq_wave_staged(
+        &self,
+        p_out: crate::var_table::PreparedAppend,
+        p_in: crate::var_table::PreparedAppend,
+        p_sp: crate::var_table::PreparedAppend,
+        staged_loc: crate::create_loc::StagedCreate,
+        staged_seq: crate::delta_loc::StagedDelta,
+    ) -> Result<Vec<Fk>, StoreError> {
         crate::var_table::write_prepared_bodies_one_wave(
             &[(&self.body, &p_out), (&self.seqsigwit, &p_in)],
             self.datadir_hdd(),
@@ -4528,6 +4568,11 @@ impl TxTable {
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
         crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        // `txstat.ovf` is now durable; flush any staged `txstat.blk` overflow
+        // slots and sync `txstat.blk` once for the barrier.
+        if self.txstat.flush_pending_blk_after_ovf_sync()? {
+            self.txstat.blk.sync_data_only()?;
+        }
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.

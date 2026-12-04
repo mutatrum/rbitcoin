@@ -195,26 +195,42 @@ fn open_refuses_a_dangling_txstat_ahead_entry() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// The IBD archive syncs `txstat.ovf` once for the batch before any slot,
-/// and leaves the slots to the Class A barrier. It does not sync per header.
+/// The IBD archive appends `txstat.ovf` without a per-batch sync and stages
+/// `txstat.blk` slots in RAM until the Class A barrier (or `flush`) syncs
+/// `txstat.ovf` first, then writes and syncs `txstat.blk`.
 #[cfg(debug_assertions)]
 #[test]
-fn ibd_overflows_sync_the_overflow_once_per_batch() {
+fn ibd_overflows_stage_blk_until_barrier_syncs_ovf_first() {
     let dir = TempDir::labeled("txstat-ovf-batch").unwrap();
     let t = TxStat::create(&dir).unwrap();
     t.flush().unwrap();
     let ranges = [(Fk(1), Fk(1), 1), (Fk(2), Fk(2), 1), (Fk(3), Fk(3), 1)];
     let tails: Vec<(u64, Vec<u8>)> = (1..=3u64).map(|fk| (fk, vec![fk as u8; 4])).collect();
     let (ovf, blk) = (t.ovf.io_handle(), t.blk.io_handle());
-    rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
+    // Neither ovf nor blk may sync during per-batch archive writes.
+    rbitcoin_store::io_handle::arm_fail_sync(ovf, 1);
     rbitcoin_store::io_handle::arm_fail_sync(blk, 1);
     let put = t.put_overflows_for_headers(&ranges, &tails);
     rbitcoin_store::io_handle::disarm_pwrite(ovf);
     rbitcoin_store::io_handle::disarm_pwrite(blk);
-    put.expect("one overflow sync and no slot sync for the batch");
+    put.expect("per-batch overflow append does not sync ovf or blk");
+    // In-process reads see staged slots immediately.
     for fk in 1..=3u64 {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
+    }
+    // Flush syncs ovf once, then writes and syncs blk once.
+    rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
+    rbitcoin_store::io_handle::arm_fail_sync_after(blk, 1, 1);
+    let flushed = t.flush();
+    rbitcoin_store::io_handle::disarm_pwrite(ovf);
+    rbitcoin_store::io_handle::disarm_pwrite(blk);
+    flushed.expect("flush syncs ovf once before writing and syncing blk once");
+    drop(t);
+    let reopened = TxStat::open(&dir).unwrap();
+    for fk in 1..=3u64 {
+        let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
+        assert_eq!(reopened.header_blob(Fk(fk)).unwrap(), want);
     }
     let _ = std::fs::remove_dir_all(dir.path());
 }

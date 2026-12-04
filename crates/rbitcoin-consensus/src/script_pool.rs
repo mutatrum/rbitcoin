@@ -747,18 +747,6 @@ pub fn park_if_still_idle(
     true
 }
 
-/// Reserve two hardware threads on hosts with ≥8 CPUs so full script
-/// verification does not starve the serial confirm pipeline, P2P IO, or warm
-/// helper pool.
-#[doc(hidden)]
-pub fn default_script_worker_count(cpus: usize) -> usize {
-    if cpus >= 8 {
-        cpus - 2
-    } else {
-        cpus.max(1)
-    }
-}
-
 #[doc(hidden)]
 pub fn workers() -> &'static ScriptWorkers {
     static SPAWN: OnceLock<()> = OnceLock::new();
@@ -767,10 +755,10 @@ pub fn workers() -> &'static ScriptWorkers {
         epoch: crate::sync::atomic::AtomicUsize::new(0),
     });
     SPAWN.get_or_init(|| {
-        let cpus = thread::available_parallelism()
+        let n = thread::available_parallelism()
             .map(|p| p.get())
-            .unwrap_or(4);
-        let n = default_script_worker_count(cpus);
+            .unwrap_or(4)
+            .max(1);
         let _ = SCRIPT_WORKERS.set(n);
         let mut threads = Vec::with_capacity(n);
         let mut handles = Vec::with_capacity(n);

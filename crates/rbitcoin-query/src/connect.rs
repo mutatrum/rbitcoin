@@ -429,9 +429,9 @@ impl Query {
     }
 
     /// Minimum wall interval between background Class C tip seals in Direct IBD
-    /// when all Class C tables live in RAM. Bounds crash re-download to ~0.5 s
-    /// while avoiding a full Class A + Class C fsync wave on every thin batch.
-    pub const IBD_TIP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+    /// when all Class C tables live in RAM. Bounds crash re-download to ~5 s
+    /// while avoiding frequent full Class A + Class C fsync waves during IBD.
+    pub const IBD_TIP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn should_defer_ibd_tip_flush(&self) -> bool {
         if !self.store.class_c_all_in_ram() {

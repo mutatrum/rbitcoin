@@ -569,7 +569,7 @@ pub struct AddressHead {
 #[doc(hidden)]
 pub const PROBE_PAR_THRESHOLD: usize = 512;
 
-const PROBE_PAR_MAX_THREADS: usize = 6;
+const PROBE_PAR_MAX_THREADS: usize = 8;
 const PROBE_PREFETCH_AHEAD: usize = 12;
 
 #[inline]

@@ -24,7 +24,7 @@ pub const PAR_ENCODE_THRESHOLD: usize = 256;
 
 /// Max parallel chunks used for Class A body encoding.
 #[doc(hidden)]
-pub const PAR_ENCODE_MAX_CHUNKS: usize = 6;
+pub const PAR_ENCODE_MAX_CHUNKS: usize = 8;
 
 /// Encoded Class A append waiting for body write + idx + HWM publish.
 pub struct PreparedAppend {

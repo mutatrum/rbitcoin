@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
-const MAX_AUX_WORKERS: usize = 4;
+const MAX_AUX_WORKERS: usize = 8;
 
 thread_local! {
     static IN_AUX_WORKER: Cell<bool> = const { Cell::new(false) };

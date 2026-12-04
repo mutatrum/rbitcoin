@@ -463,7 +463,7 @@ pub fn push_resolve_keys<S: BuildHasher>(
 
 /// Max raw blocks decoded together in one parallel lookup micro-batch.
 const DECODE_PAR_BATCH: usize = 8;
-const DECODE_PAR_WORKERS: usize = 6;
+const DECODE_PAR_WORKERS: usize = 8;
 
 type RawDecodeItem = (u32, [u8; 32], std::sync::Arc<Vec<u8>>, bool);
 type DecodedBlock = Option<(bitcoin::block::Block, Vec<TxPrecompute>, u64)>;
