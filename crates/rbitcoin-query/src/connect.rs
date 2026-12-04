@@ -357,7 +357,10 @@ impl Query {
                         self.sealed_tip.landed(h);
                         Ok(())
                     }
-                    Ok(None) => Ok(()),
+                    Ok(None) if self.tip_height().is_none() => Ok(()),
+                    Ok(None) => Err(StoreError::Corrupt(
+                        "IBD tip seal unpublished: tip header unreadable",
+                    )),
                     Err(e) => Err(e),
                 }
             }
@@ -483,6 +486,11 @@ impl Query {
         self.require_pruned_keep_spills()?;
         if is_tip {
             let landed = self.store.flush_class_c_tip()?;
+            if landed.is_none() && self.tip_height().is_some() {
+                return Err(StoreError::Corrupt(
+                    "tip seal unpublished: tip header unreadable",
+                ));
+            }
             self.tip_flush_deferred.store(false, Ordering::Release);
             return Ok(self.sealed_tip.for_prune(before, landed));
         }
@@ -537,7 +545,13 @@ impl Query {
                 self.sealed_tip.landed(h);
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) if self.tip_height().is_none() => Ok(()),
+            Ok(None) => {
+                *state = TipFlush::Failed;
+                Err(StoreError::Corrupt(
+                    "IBD tip seal unpublished: tip header unreadable",
+                ))
+            }
             Err(e) => {
                 *state = TipFlush::Failed;
                 Err(e)

@@ -4874,14 +4874,17 @@ impl Query {
                 return Err(e);
             }
         };
-        if landed.is_some() || self.tip_height().is_none() {
-            self.tip_flush_deferred
-                .store(false, AtomicOrdering::Release);
-            if let Some(tip) = landed {
-                self.sealed_tip.landed(tip);
-            }
-            self.reset_ibd_tip_flush_pace();
+        if landed.is_none() && self.tip_height().is_some() {
+            return Err(StoreError::Corrupt(
+                "tip seal unpublished: tip header unreadable",
+            ));
         }
+        self.tip_flush_deferred
+            .store(false, AtomicOrdering::Release);
+        if let Some(tip) = landed {
+            self.sealed_tip.landed(tip);
+        }
+        self.reset_ibd_tip_flush_pace();
         Ok(())
     }
 }

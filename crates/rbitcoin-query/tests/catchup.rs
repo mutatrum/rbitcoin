@@ -1162,6 +1162,19 @@ fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
         "tip_flush_deferred must stay armed when seal was unpublished"
     );
     assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    // Same guarantee on the background in-flight tip-flush join path:
+    // `spawn_tip_flush` + `join_tip_flush` must report Err (and latch Failed)
+    // instead of treating `Ok(None)` for a live tip as an empty-chain success.
+    q.spawn_tip_flush().unwrap();
+    let inflight_err = q
+        .join_tip_flush()
+        .expect_err("unpublished in-flight seal for a live tip must return Err");
+    assert!(
+        format!("{inflight_err}").contains("unpublished"),
+        "{inflight_err}"
+    );
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
     q.detach_confirm_write();
     let _ = std::fs::remove_dir_all(&dir);
 }
