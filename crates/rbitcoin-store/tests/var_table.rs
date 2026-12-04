@@ -33,9 +33,7 @@ fn put_batch(
     };
     let start = prep.start;
     let starts = prep.starts.clone();
-    for (off, chunk) in &prep.body_chunks {
-        t.write_body_blob_bulk(*off, chunk)?;
-    }
+    t.write_body_blob_bulk(prep.start, &prep.body_blob)?;
     let fks = t.finish_prepared(prep)?;
     Ok((fks, starts, start))
 }
@@ -449,18 +447,9 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
         .prepare_batch_encode(n, n * 24, encode)
         .unwrap()
         .expect("non-empty par");
-    if std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1)
-        >= 2
-    {
-        assert!(
-            prep_par.body_chunks.len() > 1,
-            "large batch should encode in multiple parallel chunks"
-        );
-    }
     let starts_par = prep_par.starts.clone();
     let end_par = prep_par.end;
+    let blob_par = prep_par.body_blob.clone();
     write_prepared_bodies_one_wave(&[(&t_par, &prep_par)], false).unwrap();
     assert!(t_par.note_body_end(end_par, true));
     let fks_par = t_par.finish_prepared(prep_par).unwrap();
@@ -469,7 +458,7 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
         .prepare_batch_encode_chunks(n, n * 24, 1, encode)
         .unwrap()
         .expect("non-empty ser");
-    assert_eq!(prep_ser.body_chunks.len(), 1);
+    assert_eq!(blob_par, prep_ser.body_blob);
     let starts_ser = prep_ser.starts.clone();
     let end_ser = prep_ser.end;
     write_prepared_bodies_one_wave(&[(&t_ser, &prep_ser)], true).unwrap();

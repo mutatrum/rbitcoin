@@ -1965,9 +1965,8 @@ impl Query {
             }
         }
         if unique_shared.len() >= 2 && plan.packed.len() >= 256 {
-            let n_workers = std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
+            let n_workers = rbitcoin_primitives::aux_pool::worker_count()
+                .saturating_add(1)
                 .clamp(1, 4)
                 .min(unique_shared.len());
             if n_workers <= 1 {
@@ -1976,22 +1975,12 @@ impl Query {
                 }
             } else {
                 let step = unique_shared.len().div_ceil(n_workers);
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(n_workers - 1);
-                    for chunk in unique_shared.chunks(step).skip(1) {
-                        handles.push(s.spawn(move || {
-                            for shared in chunk {
-                                shared.release();
-                            }
-                        }));
-                    }
-                    if let Some(first) = unique_shared.chunks(step).next() {
-                        for shared in first {
-                            shared.release();
-                        }
-                    }
-                    for h in handles {
-                        let _ = h.join();
+                let active = unique_shared.len().div_ceil(step);
+                rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                    let lo = c * step;
+                    let hi = (lo + step).min(unique_shared.len());
+                    for shared in &unique_shared[lo..hi] {
+                        shared.release();
                     }
                 });
             }

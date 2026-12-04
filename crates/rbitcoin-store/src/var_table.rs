@@ -29,12 +29,12 @@ pub const PAR_ENCODE_MAX_CHUNKS: usize = 6;
 /// Encoded Class A append waiting for body write + idx + HWM publish.
 pub struct PreparedAppend {
     pub start: u64,
-    /// End once published. Past the written chunk end for a stem whose bytes
+    /// End once published. Past the written blob end for a stem whose bytes
     /// are not written ([`VarTable::prepare_sized`]).
     pub end: u64,
-    /// Contiguous `(file_offset, bytes)` chunks covering `[start, end)` when
-    /// non-empty. Empty for [`VarTable::prepare_sized`].
-    pub body_chunks: Vec<(u64, Vec<u8>)>,
+    /// Contiguous body bytes covering `[start, end)` when non-empty. Empty for
+    /// [`VarTable::prepare_sized`].
+    pub body_blob: Vec<u8>,
     pub starts: Vec<u64>,
     pub fks: Vec<Fk>,
     pub base_count: u64,
@@ -386,51 +386,32 @@ pub fn write_prepared_bodies_one_wave(
     // Held until the waves, and any fallback, return.
     #[cfg(feature = "write-probe")]
     let mut _landings = Vec::new();
-    let mut total_ops = 0usize;
     for (table, prep) in jobs {
-        if prep.body_chunks.is_empty() {
+        if prep.body_blob.is_empty() {
             continue;
         }
         table.ensure_body_end(prep.end)?;
-        total_ops = total_ops.saturating_add(prep.body_chunks.len());
         #[cfg(feature = "write-probe")]
-        for (off, chunk) in &prep.body_chunks {
-            if !chunk.is_empty() {
-                _landings.push(table.body.probe_bulk_write(*off, chunk));
-            }
-        }
+        _landings.push(table.body.probe_bulk_write(prep.start, &prep.body_blob));
     }
     use crate::bulk_io::{self, WriteOp};
-    let mut ops: Vec<WriteOp<'_>> = Vec::with_capacity(total_ops);
-    let mut stem_op_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(jobs.len());
+    let mut ops: Vec<WriteOp<'_>> = Vec::with_capacity(jobs.len());
     for (table, prep) in jobs {
-        if prep.body_chunks.is_empty() {
+        if prep.body_blob.is_empty() {
             continue;
         }
-        let op_start = ops.len();
-        let fd = table.body_write_fd();
-        for (off, chunk) in &prep.body_chunks {
-            if chunk.is_empty() {
-                continue;
-            }
-            ops.push(WriteOp {
-                fd,
-                offset: *off,
-                buf: chunk.as_slice(),
-                result: i32::MIN,
-            });
-        }
-        if ops.len() > op_start {
-            stem_op_ranges.push(op_start..ops.len());
-        }
+        ops.push(WriteOp {
+            fd: table.body_write_fd(),
+            offset: prep.start,
+            buf: prep.body_blob.as_slice(),
+            result: i32::MIN,
+        });
     }
     if !ops.is_empty() {
         let mut all_ok = true;
-        for wave in class_a_body_waves(serial, stem_op_ranges.len()) {
-            let lo = stem_op_ranges[wave.start].start;
-            let hi = stem_op_ranges[wave.end - 1].end;
-            bulk_io::pwrite_batch(&mut ops[lo..hi]);
-            let wave_ok = ops[lo..hi]
+        for wave in class_a_body_waves(serial, ops.len()) {
+            bulk_io::pwrite_batch(&mut ops[wave.clone()]);
+            let wave_ok = ops[wave]
                 .iter()
                 .all(|op| op.result >= 0 && (op.result as usize) == op.buf.len());
             if !wave_ok {
@@ -440,10 +421,8 @@ pub fn write_prepared_bodies_one_wave(
         }
         if !all_ok {
             for (table, prep) in jobs {
-                for (off, chunk) in &prep.body_chunks {
-                    if !chunk.is_empty() {
-                        table.body.write_uncommitted(*off, chunk)?;
-                    }
+                if !prep.body_blob.is_empty() {
+                    table.body.write_uncommitted(prep.start, &prep.body_blob)?;
                 }
             }
         }
@@ -476,10 +455,9 @@ fn default_encode_chunks(n: usize) -> usize {
     if n < PAR_ENCODE_THRESHOLD {
         return 1;
     }
-    let cpus = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1);
-    cpus.clamp(1, PAR_ENCODE_MAX_CHUNKS)
+    let slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+    slots
+        .clamp(1, PAR_ENCODE_MAX_CHUNKS)
         .min(n / (PAR_ENCODE_THRESHOLD / 2))
         .max(1)
 }
@@ -530,17 +508,29 @@ fn assemble_prepared_chunks(
     n: usize,
     encoded: Vec<(Vec<u8>, Vec<u64>)>,
 ) -> Result<PreparedAppend, StoreError> {
-    let mut body_chunks = Vec::with_capacity(encoded.len());
     let mut starts = Vec::with_capacity(n);
-    let mut offset = start;
-    for (buf, rel_starts) in encoded {
-        let chunk_base = offset;
+    let (body_blob, offset) = if encoded.len() == 1 {
+        let mut iter = encoded.into_iter();
+        let (buf, rel_starts) = iter.next().expect("single chunk present");
         for rel in rel_starts {
-            starts.push(chunk_base + rel);
+            starts.push(start + rel);
         }
-        offset = offset.saturating_add(buf.len() as u64);
-        body_chunks.push((chunk_base, buf));
-    }
+        let end = start.saturating_add(buf.len() as u64);
+        (buf, end)
+    } else {
+        let total_len: usize = encoded.iter().map(|(b, _)| b.len()).sum();
+        let mut blob = Vec::with_capacity(total_len);
+        let mut offset = start;
+        for (buf, rel_starts) in encoded {
+            let chunk_base = offset;
+            for rel in rel_starts {
+                starts.push(chunk_base + rel);
+            }
+            offset = offset.saturating_add(buf.len() as u64);
+            blob.extend_from_slice(&buf);
+        }
+        (blob, offset)
+    };
     let fks: Vec<Fk> = (0..n).map(|i| Fk(base_count + 1 + i as u64)).collect();
     if table.count.load(Ordering::Acquire) != base_count {
         return Err(StoreError::Corrupt("var put_batch_encode race"));
@@ -557,15 +547,16 @@ fn assemble_prepared_chunks(
     Ok(PreparedAppend {
         start,
         end: offset,
-        body_chunks,
+        body_blob,
         starts,
         fks,
         base_count,
     })
 }
 
-/// Encode two Class A stems (`txout` + `seqsigwit`) in one parallel scope so
-/// each chunk encodes both stems while the transaction slice is warm in cache.
+/// Encode two Class A stems (`txout` + `seqsigwit`) in one parallel pass on the
+/// warm helper pool so each chunk encodes both stems while the transaction
+/// slice is warm in cache.
 pub fn prepare_pair_encode_parallel(
     t1: &VarTable,
     est1: usize,
@@ -593,33 +584,30 @@ pub fn prepare_pair_encode_parallel(
     let pad2 = next_aligned_tx_start(start2).saturating_sub(start2) as usize;
 
     let step = n.div_ceil(chunks);
-    let est1_c = est1 / chunks + 64;
-    let est2_c = est2 / chunks + 64;
-    let mut out1: Vec<(Vec<u8>, Vec<u64>)> = Vec::with_capacity(chunks);
-    let mut out2: Vec<(Vec<u8>, Vec<u64>)> = Vec::with_capacity(chunks);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(chunks.saturating_sub(1));
-        for c in 1..chunks {
-            let lo = c * step;
-            if lo >= n {
-                break;
-            }
-            let hi = (lo + step).min(n);
-            handles.push(s.spawn(move || {
-                let r1 = encode_chunk_range(0, lo, hi, est1_c, enc1);
-                let r2 = encode_chunk_range(0, lo, hi, est2_c, enc2);
-                (r1, r2)
-            }));
-        }
-        let hi0 = step.min(n);
-        out1.push(encode_chunk_range(pad1, 0, hi0, est1_c, enc1));
-        out2.push(encode_chunk_range(pad2, 0, hi0, est2_c, enc2));
-        for h in handles {
-            let (r1, r2) = h.join().expect("Class A encode worker panicked");
-            out1.push(r1);
-            out2.push(r2);
-        }
+    let active_chunks = n.div_ceil(step);
+    let est1_c = est1 / active_chunks + 64;
+    let est2_c = est2 / active_chunks + 64;
+    type PairSlot = std::sync::Mutex<Option<((Vec<u8>, Vec<u64>), (Vec<u8>, Vec<u64>))>>;
+    let slots: Vec<PairSlot> = (0..active_chunks)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    rbitcoin_primitives::aux_pool::for_each_index(active_chunks, |c| {
+        let lo = c * step;
+        let hi = (lo + step).min(n);
+        let r1 = encode_chunk_range(if c == 0 { pad1 } else { 0 }, lo, hi, est1_c, enc1);
+        let r2 = encode_chunk_range(if c == 0 { pad2 } else { 0 }, lo, hi, est2_c, enc2);
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some((r1, r2));
     });
+    let mut out1: Vec<(Vec<u8>, Vec<u64>)> = Vec::with_capacity(active_chunks);
+    let mut out2: Vec<(Vec<u8>, Vec<u64>)> = Vec::with_capacity(active_chunks);
+    for slot in slots {
+        let (r1, r2) = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("Class A pair chunk populated");
+        out1.push(r1);
+        out2.push(r2);
+    }
     let p1 = assemble_prepared_chunks(t1, base1, start1, n, out1)?;
     let p2 = assemble_prepared_chunks(t2, base2, start2, n, out2)?;
     Ok((p1, p2))
@@ -663,26 +651,27 @@ impl VarTable {
             vec![encode_chunk_range(head_pad, 0, n, estimate_bytes, &encode)]
         } else {
             let step = n.div_ceil(chunks);
-            let est_c = estimate_bytes / chunks + 64;
-            let mut results = Vec::with_capacity(chunks);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(chunks.saturating_sub(1));
-                for c in 1..chunks {
-                    let lo = c * step;
-                    if lo >= n {
-                        break;
-                    }
-                    let hi = (lo + step).min(n);
-                    let enc = &encode;
-                    handles.push(s.spawn(move || encode_chunk_range(0, lo, hi, est_c, enc)));
-                }
-                let hi0 = step.min(n);
-                results.push(encode_chunk_range(head_pad, 0, hi0, est_c, &encode));
-                for h in handles {
-                    results.push(h.join().expect("Class A encode worker panicked"));
-                }
+            let active_chunks = n.div_ceil(step);
+            let est_c = estimate_bytes / active_chunks + 64;
+            type ChunkSlot = std::sync::Mutex<Option<(Vec<u8>, Vec<u64>)>>;
+            let slots: Vec<ChunkSlot> = (0..active_chunks)
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            rbitcoin_primitives::aux_pool::for_each_index(active_chunks, |c| {
+                let lo = c * step;
+                let hi = (lo + step).min(n);
+                let res =
+                    encode_chunk_range(if c == 0 { head_pad } else { 0 }, lo, hi, est_c, &encode);
+                *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             });
-            results
+            slots
+                .into_iter()
+                .map(|s| {
+                    s.into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .expect("Class A encode chunk populated")
+                })
+                .collect()
         };
         Ok(Some(assemble_prepared_chunks(
             self, base_count, start, n, encoded,
@@ -719,7 +708,7 @@ impl VarTable {
         Ok(PreparedAppend {
             start,
             end: start + len,
-            body_chunks: Vec::new(),
+            body_blob: Vec::new(),
             starts,
             fks,
             base_count,

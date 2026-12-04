@@ -6,6 +6,8 @@
 #[doc(hidden)]
 pub mod array_le;
 #[doc(hidden)]
+pub mod aux_pool;
+#[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
 pub mod disjoint_bits;

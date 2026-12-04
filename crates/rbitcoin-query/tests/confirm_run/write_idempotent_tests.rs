@@ -396,10 +396,10 @@ fn drive_script_waves_parks_while_workers_are_busy() {
     }
 
     let _gate = steal_test_gate();
-    let n = thread::available_parallelism()
+    let cpus = thread::available_parallelism()
         .map(|p| p.get())
-        .unwrap_or(4)
-        .max(1);
+        .unwrap_or(4);
+    let n = rbitcoin_consensus::script_pool::default_script_worker_count(cpus);
     let entered = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(AtomicBool::new(false));
     let _release = Release(Arc::clone(&release));

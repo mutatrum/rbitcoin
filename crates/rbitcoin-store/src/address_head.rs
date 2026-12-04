@@ -759,9 +759,8 @@ impl AddressHead {
         if mixed.len() < PROBE_PAR_THRESHOLD {
             return self.probe_slice(mixed);
         }
-        let workers = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
+        let workers = rbitcoin_primitives::aux_pool::worker_count()
+            .saturating_add(1)
             .clamp(1, PROBE_PAR_MAX_THREADS)
             .min(mixed.len() / (PROBE_PAR_THRESHOLD / 2))
             .max(1);
@@ -769,21 +768,22 @@ impl AddressHead {
             return self.probe_slice(mixed);
         }
         let step = mixed.len().div_ceil(workers);
-        let mut parts: Vec<Vec<Vec<Fk>>> = Vec::with_capacity(workers);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers - 1);
-            for chunk in mixed.chunks(step).skip(1) {
-                handles.push(s.spawn(move || self.probe_slice(chunk)));
-            }
-            if let Some(first) = mixed.chunks(step).next() {
-                parts.push(self.probe_slice(first));
-            }
-            for h in handles {
-                parts.push(h.join().expect("AddressHead probe worker panicked"));
-            }
+        let active = mixed.len().div_ceil(step);
+        let slots: Vec<std::sync::Mutex<Option<Vec<Vec<Fk>>>>> = (0..active)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+            let lo = c * step;
+            let hi = (lo + step).min(mixed.len());
+            let part = self.probe_slice(&mixed[lo..hi]);
+            *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
         });
         let mut out = Vec::with_capacity(mixed.len());
-        for mut part in parts {
+        for slot in slots {
+            let mut part = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("AddressHead probe chunk populated");
             out.append(&mut part);
         }
         out

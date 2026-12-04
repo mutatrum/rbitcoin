@@ -1285,3 +1285,14 @@ mod pair_tests {
         );
     }
 }
+
+#[test]
+fn default_script_worker_count_reserves_pipeline_headroom() {
+    assert_eq!(default_script_worker_count(0), 1);
+    assert_eq!(default_script_worker_count(1), 1);
+    assert_eq!(default_script_worker_count(4), 4);
+    assert_eq!(default_script_worker_count(7), 7);
+    assert_eq!(default_script_worker_count(8), 6);
+    assert_eq!(default_script_worker_count(16), 14);
+    assert_eq!(default_script_worker_count(24), 22);
+}

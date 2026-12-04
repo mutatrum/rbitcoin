@@ -475,9 +475,8 @@ fn decode_raw_batch(raw_batch: &[RawDecodeItem]) -> Vec<DecodedBlock> {
             .map(|(_, _, payload, sighash)| crate::decode_block_precomputes(&payload[..], *sighash))
             .collect();
     }
-    let workers = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1)
+    let workers = rbitcoin_primitives::aux_pool::worker_count()
+        .saturating_add(1)
         .clamp(1, DECODE_PAR_WORKERS)
         .min(raw_batch.len());
     if workers <= 1 {
@@ -487,36 +486,26 @@ fn decode_raw_batch(raw_batch: &[RawDecodeItem]) -> Vec<DecodedBlock> {
             .collect();
     }
     let step = raw_batch.len().div_ceil(workers);
-    let mut parts = Vec::with_capacity(workers);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for chunk in raw_batch.chunks(step).skip(1) {
-            handles.push(s.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|(_, _, payload, sighash)| {
-                        crate::decode_block_precomputes(&payload[..], *sighash)
-                    })
-                    .collect::<Vec<_>>()
-            }));
-        }
-        if let Some(first) = raw_batch.chunks(step).next() {
-            parts.push(
-                first
-                    .iter()
-                    .map(|(_, _, payload, sighash)| {
-                        crate::decode_block_precomputes(&payload[..], *sighash)
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
-        for hnd in handles {
-            parts.push(hnd.join().expect("bq_resolve decode worker panicked"));
-        }
+    let active = raw_batch.len().div_ceil(step);
+    let slots: Vec<std::sync::Mutex<Option<Vec<DecodedBlock>>>> = (0..active)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+        let lo = c * step;
+        let hi = (lo + step).min(raw_batch.len());
+        let part: Vec<DecodedBlock> = raw_batch[lo..hi]
+            .iter()
+            .map(|(_, _, payload, sighash)| crate::decode_block_precomputes(&payload[..], *sighash))
+            .collect();
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
     });
     let mut flat = Vec::with_capacity(raw_batch.len());
-    for mut p in parts {
-        flat.append(&mut p);
+    for slot in slots {
+        let mut part = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("bq_resolve decode chunk populated");
+        flat.append(&mut part);
     }
     flat
 }

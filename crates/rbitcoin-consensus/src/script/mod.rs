@@ -595,20 +595,35 @@ pub mod crypto {
             zero
         };
 
+        let txin = &tx.input[input_index.get()];
+        let sc = script_code.as_bytes();
+        if sc.len() == 25 {
+            let mut buf = [0u8; 182];
+            buf[0..4].copy_from_slice(&tx.version.0.to_le_bytes());
+            buf[4..36].copy_from_slice(&hash_prevouts);
+            buf[36..68].copy_from_slice(&hash_sequence);
+            buf[68..100].copy_from_slice(txin.previous_output.txid.as_byte_array());
+            buf[100..104].copy_from_slice(&txin.previous_output.vout.to_le_bytes());
+            buf[104] = 25;
+            buf[105..130].copy_from_slice(sc);
+            buf[130..138].copy_from_slice(&amount.to_sat().to_le_bytes());
+            buf[138..142].copy_from_slice(&txin.sequence.to_consensus_u32().to_le_bytes());
+            buf[142..174].copy_from_slice(&hash_outputs);
+            buf[174..178].copy_from_slice(&tx.lock_time.to_consensus_u32().to_le_bytes());
+            buf[178..182].copy_from_slice(&raw_ty.to_le_bytes());
+            return Ok(rbitcoin_primitives::sha256::sha256d(&buf));
+        }
+
         let mut eng = Sha256Engine::new();
         eng.input(&tx.version.0.to_le_bytes());
         eng.input(&hash_prevouts);
         eng.input(&hash_sequence);
-        {
-            let txin = &tx.input[input_index.get()];
-            eng.input(txin.previous_output.txid.as_byte_array());
-            eng.input(&txin.previous_output.vout.to_le_bytes());
-            let sc = script_code.as_bytes();
-            eng.input_compact_size(sc.len() as u64);
-            eng.input(sc);
-            eng.input(&amount.to_sat().to_le_bytes());
-            eng.input(&txin.sequence.to_consensus_u32().to_le_bytes());
-        }
+        eng.input(txin.previous_output.txid.as_byte_array());
+        eng.input(&txin.previous_output.vout.to_le_bytes());
+        eng.input_compact_size(sc.len() as u64);
+        eng.input(sc);
+        eng.input(&amount.to_sat().to_le_bytes());
+        eng.input(&txin.sequence.to_consensus_u32().to_le_bytes());
         eng.input(&hash_outputs);
         eng.input(&tx.lock_time.to_consensus_u32().to_le_bytes());
         // Core: raw nHashType as uint32 LE — not the normalized enum value.
@@ -742,6 +757,27 @@ pub mod crypto {
         let ext_flag = u8::from(leaf.is_some());
 
         let mut eng = Sha256Engine::from_midstate(TAP_SIGHASH_MIDSTATE, 64);
+        if !anyone_can_pay
+            && output_type == SIGHASH_ALL
+            && annex_hash.is_none()
+            && leaf.is_none()
+        {
+            let [sha_amounts, sha_scriptpubkeys] = spent.get(job)?;
+            let mut buf = [0u8; 175];
+            buf[0] = 0;
+            buf[1] = hash_type;
+            buf[2..6].copy_from_slice(&tx.version.0.to_le_bytes());
+            buf[6..10].copy_from_slice(&tx.lock_time.to_consensus_u32().to_le_bytes());
+            buf[10..42].copy_from_slice(&pre.sha_prevouts);
+            buf[42..74].copy_from_slice(&sha_amounts);
+            buf[74..106].copy_from_slice(&sha_scriptpubkeys);
+            buf[106..138].copy_from_slice(&pre.sha_sequences);
+            buf[138..170].copy_from_slice(&pre.sha_outputs);
+            buf[170] = 0;
+            buf[171..175].copy_from_slice(&(input_index.get() as u32).to_le_bytes());
+            eng.input(&buf);
+            return Ok(eng.finish());
+        }
         eng.input(&[0, hash_type]);
         eng.input(&tx.version.0.to_le_bytes());
         eng.input(&tx.lock_time.to_consensus_u32().to_le_bytes());

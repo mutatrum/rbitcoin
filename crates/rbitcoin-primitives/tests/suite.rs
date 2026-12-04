@@ -1,4 +1,5 @@
 mod array_le;
+mod aux_pool;
 mod compact;
 mod disjoint_bits;
 mod heap_bytes;

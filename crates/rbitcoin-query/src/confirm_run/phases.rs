@@ -151,13 +151,27 @@ pub fn assemble_run(
     preverified: &ScriptPreverified,
 ) -> Result<Assembled, ConfirmError> {
     // Provisional same-run double-spend only (not durable spentness).
-    let mut pending_spent: crate::OutPointSet = Default::default();
-    let mut pending_creates = rbitcoin_consensus::block::PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let total_txs: usize = wire_blocks.iter().map(|b| b.txdata.len()).sum();
+    let total_ins: usize = wire_blocks
+        .iter()
+        .flat_map(|b| b.txdata.iter())
+        .map(|tx| tx.input.len())
+        .sum();
+    let mut pending_spent: crate::OutPointSet =
+        crate::OutPointSet::with_capacity_and_hasher(total_ins, Default::default());
+    let mut pending_creates =
+        rbitcoin_consensus::block::PendingCreates::with_capacity_and_hasher(
+            total_txs,
+            Default::default(),
+        );
+    let mut spent_txids = rbitcoin_consensus::TxidSet::with_capacity_and_hasher(
+        total_ins,
+        Default::default(),
+    );
     let mut time_window: Vec<u32> = Vec::with_capacity(11);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(metas.len());
-    let mut tx_fees: Vec<u64> = Vec::new();
-    let mut tx_sizes: Vec<(u32, u32)> = Vec::new();
+    let mut tx_fees: Vec<u64> = Vec::with_capacity(total_txs);
+    let mut tx_sizes: Vec<(u32, u32)> = Vec::with_capacity(total_txs);
 
     for (i, meta) in metas.into_iter().enumerate() {
         let block = &wire_blocks[i];
@@ -414,20 +428,21 @@ pub fn structural_run(
         .collect();
     let meta_backend = rbitcoin_store::spend_meta_backend();
     let (meta_res, bip30_res) = if !read_offs.is_empty() && !bip30_txids.is_empty() {
-        std::thread::scope(|s| {
-            let meta_h = s.spawn(|| {
+        let (meta, bip30) = rbitcoin_primitives::aux_pool::join(
+            || {
                 let t_meta = Instant::now();
                 let got = query
                     .store()
                     .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
                 (got, t_meta.elapsed().as_nanos() as u64)
-            });
-            let t_bip30 = Instant::now();
-            let bip30 = query.store().get_fk_only_by_txid_batch(&bip30_txids);
-            let bip30_ns = t_bip30.elapsed().as_nanos() as u64;
-            let meta = meta_h.join().expect("structural meta prefetch panicked");
-            (Some(meta), Some((bip30, bip30_ns)))
-        })
+            },
+            || {
+                let t_bip30 = Instant::now();
+                let got = query.store().get_fk_only_by_txid_batch(&bip30_txids);
+                (got, t_bip30.elapsed().as_nanos() as u64)
+            },
+        );
+        (Some(meta), Some(bip30))
     } else {
         let meta = if !read_offs.is_empty() {
             let t_meta = Instant::now();
