@@ -2817,7 +2817,11 @@ impl Store {
     /// Class A write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {
         self.txs.sync_class_a_data()?;
-        self.headers.flush()?;
+        let need_header_fk = self
+            .confirmed
+            .max_header_fk()
+            .max(self.header_txs.first.len());
+        self.headers.flush_through(need_header_fk)?;
         // One mark for the four Class C files, then tip_seal. Confirmed is
         // last in the persist order so a kill cannot advance tip first.
         {

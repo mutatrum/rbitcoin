@@ -851,3 +851,48 @@ fn rewrite_v24_ambiguous_88_stays() {
     assert_eq!(t.get(Fk(n)).unwrap().hash, recs[n as usize - 1].hash);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn flush_through_skips_put_lock_for_already_durable_headers() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let dir = tmp();
+    let t = Arc::new(HeaderTable::create_tiny(&dir).unwrap());
+    let fk1 = t.ensure(&sample([0xC1; 32])).unwrap();
+    let fk2 = t.ensure(&sample([0xC2; 32])).unwrap();
+    assert_eq!(t.durable_count(), fk2.0);
+
+    let g = t.put_lock.lock().unwrap();
+    // Already-durable headers do not block on put_lock behind a concurrent batch.
+    let t_fast = Arc::clone(&t);
+    let (tx, rx) = mpsc::channel();
+    let fast_thr = std::thread::spawn(move || {
+        let r = t_fast.flush_through(fk2.0);
+        let _ = tx.send(r);
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("flush_through blocked on put_lock for durable header");
+    res.unwrap();
+    fast_thr.join().unwrap();
+
+    // A request past durable_count still falls back to full flush (waits on put_lock).
+    let t_slow = Arc::clone(&t);
+    let (tx2, rx2) = mpsc::channel();
+    let slow_thr = std::thread::spawn(move || {
+        let r = t_slow.flush_through(fk2.0 + 1);
+        let _ = tx2.send(r);
+    });
+    assert!(
+        rx2.recv_timeout(Duration::from_millis(50)).is_err(),
+        "flush_through past durable_count must wait on put_lock"
+    );
+    drop(g);
+    rx2.recv_timeout(Duration::from_secs(2))
+        .expect("flush_through did not finish after put_lock release")
+        .unwrap();
+    slow_thr.join().unwrap();
+    assert_eq!(fk1, Fk(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}

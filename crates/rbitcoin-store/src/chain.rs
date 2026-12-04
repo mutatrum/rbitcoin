@@ -39,12 +39,14 @@ fn bit_on(words: &[AtomicU64], n_bits: u64, fk: Fk) -> bool {
 /// Best-chain height → header fk. Length = tip_height + 1 when non-empty.
 pub struct ConfirmedTable {
     pub arr: ArrayTable,
+    max_header_fk: AtomicU64,
 }
 
 impl ConfirmedTable {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             arr: ArrayTable::create(dir.join("confirmed.body"), TableKind::Confirmed)?,
+            max_header_fk: AtomicU64::new(0),
         })
     }
 
@@ -56,7 +58,13 @@ impl ConfirmedTable {
         page_guard::restore_store_group(dir, page_guard::CLASS_C_MARK)?;
         Ok(Self {
             arr: ArrayTable::open(path, TableKind::Confirmed)?,
+            max_header_fk: AtomicU64::new(0),
         })
+    }
+
+    /// Highest header fk written through this handle since open.
+    pub fn max_header_fk(&self) -> u64 {
+        self.max_header_fk.load(Ordering::Acquire)
     }
 
     pub fn l2_resident_bytes(&self) -> u64 {
@@ -99,6 +107,7 @@ impl ConfirmedTable {
         height: Height,
         value: u64,
     ) -> Result<(), StoreError> {
+        self.max_header_fk.fetch_max(value, Ordering::Release);
         self.arr.set(write, u64::from(height.0), value)
     }
 
@@ -111,6 +120,7 @@ impl ConfirmedTable {
         if header_fk.is_null() {
             return Err(StoreError::InvalidFk);
         }
+        self.max_header_fk.fetch_max(header_fk.0, Ordering::Release);
         self.arr.set(write, u64::from(height.0), header_fk.0)
     }
 
@@ -122,12 +132,15 @@ impl ConfirmedTable {
             return Ok(());
         }
         let mut raw = Vec::with_capacity(pairs.len());
+        let mut max_fk = 0u64;
         for &(h, fk) in pairs {
             if fk.is_null() {
                 return Err(StoreError::InvalidFk);
             }
+            max_fk = max_fk.max(fk.0);
             raw.push((u64::from(h.0), fk.0));
         }
+        self.max_header_fk.fetch_max(max_fk, Ordering::Release);
         self.arr.set_many(write, &raw)
     }
 

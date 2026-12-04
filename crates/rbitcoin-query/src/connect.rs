@@ -355,6 +355,10 @@ impl Query {
                 match r {
                     Ok(Some(h)) => {
                         self.sealed_tip.landed(h);
+                        *self
+                            .last_ibd_tip_flush
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                         Ok(())
                     }
                     Ok(None) => Ok(()),

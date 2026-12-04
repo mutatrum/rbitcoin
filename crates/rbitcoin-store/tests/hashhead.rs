@@ -882,3 +882,34 @@ fn flush_and_flush_async_run_the_table_persists() {
     );
     cleanup_hh(&path);
 }
+
+#[test]
+fn insert_many_2000_headers_fits_single_slot_cache_wave() {
+    assert!(
+        rbitcoin_store::hashhead::CHUNK_CACHE_MAX >= 2_000,
+        "2000-header batch should fit inside one SlotPageCache wave"
+    );
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 16_384).unwrap();
+    let mut seed = [0u8; 32];
+    seed[0] = 0xAA;
+    h.insert(&seed, Fk(1)).unwrap();
+
+    let mut batch = Vec::with_capacity(2_000);
+    for i in 0..2_000u32 {
+        let mut key = [0u8; 32];
+        let v = (i.wrapping_mul(2_654_435_761)) ^ 0x5A5A_5A5A;
+        key[0..4].copy_from_slice(&v.to_le_bytes());
+        key[4..8].copy_from_slice(&i.to_le_bytes());
+        batch.push((key, Fk(u64::from(i) + 2)));
+    }
+    h.insert_many(&batch).unwrap();
+    drop(h);
+
+    let reopened = HashHead::open(&path).unwrap();
+    assert_eq!(reopened.get(&seed).unwrap(), Some(Fk(1)));
+    for &(key, fk) in &batch {
+        assert_eq!(reopened.get(&key).unwrap(), Some(fk));
+    }
+    cleanup_hh(&path);
+}
