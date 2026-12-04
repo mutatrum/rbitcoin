@@ -455,7 +455,15 @@ pub struct TableFile {
     pub flush_lock: Mutex<()>,
     /// [`GrowPolicy`] as u8. Idx uses 1 MiB; SH body uses 64 KiB; Class A slabs.
     pub grow_policy: AtomicU8,
+    /// Page-aligned offset through which async background writeback has been hinted.
+    hinted_writeback_end: AtomicU64,
 }
+
+/// Minimum newly appended page-aligned bytes before issuing a non-blocking
+/// Linux `sync_file_range(SYNC_FILE_RANGE_WRITE)` hint to stream Class A dirty
+/// pages to storage ahead of `fdatasync`.
+#[doc(hidden)]
+pub const WRITEBACK_HINT_STRIDE: u64 = 4 * 1024 * 1024;
 
 /// File capacity growth. SH body must not inherit Class A 64–256 MiB slabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +624,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(0),
         })
     }
 
@@ -650,6 +659,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(0),
         };
         s.write_trailer(initial)?;
         Ok(s)
@@ -707,6 +717,7 @@ impl TableFile {
                 poisoned: AtomicBool::new(false),
                 flush_lock: Mutex::new(()),
                 grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+                hinted_writeback_end: AtomicU64::new(logical & !4095),
             },
             trailing_ext,
         ))
@@ -862,6 +873,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(logical & !4095),
         })
     }
 
@@ -947,6 +959,8 @@ impl TableFile {
         set_file_len(&file, &self.path, logical)?;
         drop(file);
         self.file_cap.store(logical, Ordering::Release);
+        self.hinted_writeback_end
+            .fetch_min(logical & !4095, Ordering::AcqRel);
         Ok(())
     }
 
@@ -968,6 +982,8 @@ impl TableFile {
         set_file_len(&file, &self.path, len)?;
         drop(file);
         self.file_cap.store(len, Ordering::Release);
+        self.hinted_writeback_end
+            .fetch_min(len & !4095, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1897,6 +1913,47 @@ impl TableFile {
         {
             let _ = (offset, len);
         }
+    }
+
+    /// Issue a non-blocking async writeback hint for newly appended complete
+    /// 4 KiB pages once at least [`WRITEBACK_HINT_STRIDE`] bytes have accumulated.
+    ///
+    /// Purely advisory — never replaces `fdatasync` barriers, never blocks on
+    /// IO, and returns `Some((offset, len))` when a range was hinted.
+    pub fn hint_writeback_through(&self, end: u64) -> Option<(u64, u64)> {
+        let aligned = end & !4095;
+        let mut prev = self.hinted_writeback_end.load(Ordering::Acquire);
+        loop {
+            if aligned <= prev || aligned.saturating_sub(prev) < WRITEBACK_HINT_STRIDE {
+                return None;
+            }
+            match self.hinted_writeback_end.compare_exchange_weak(
+                prev,
+                aligned,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+        let len = aligned - prev;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.read_file.as_raw_fd();
+            // SAFETY: `fd` is the live read_file descriptor for this table;
+            // `SYNC_FILE_RANGE_WRITE` is a non-blocking advisory writeback hint.
+            let _ = unsafe {
+                libc::sync_file_range(
+                    fd,
+                    prev as libc::off64_t,
+                    len as libc::off64_t,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                )
+            };
+        }
+        Some((prev, len))
     }
 }
 

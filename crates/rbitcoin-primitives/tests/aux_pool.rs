@@ -86,3 +86,19 @@ fn concurrent_callers_complete_without_interference() {
         .collect();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn effective_worker_count_scales_down_while_script_pool_is_busy() {
+    aux_pool::set_script_pool_busy(false);
+    let idle = aux_pool::effective_worker_count();
+    assert_eq!(idle, aux_pool::worker_count());
+
+    aux_pool::set_script_pool_busy(true);
+    let busy = aux_pool::effective_worker_count();
+    assert!(
+        busy <= idle.min(1),
+        "busy effective_worker_count ({busy}) must cap to at most 1 helper (idle={idle})"
+    );
+    aux_pool::set_script_pool_busy(false);
+    assert_eq!(aux_pool::effective_worker_count(), idle);
+}

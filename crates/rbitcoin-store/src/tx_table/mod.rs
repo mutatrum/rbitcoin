@@ -2708,7 +2708,7 @@ impl TxTable {
             Ok(part)
         };
         const OUTS_DECODE_PAR_THRESHOLD: usize = 128;
-        let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
         let out = if jobs.len() >= OUTS_DECODE_PAR_THRESHOLD && par_slots > 1 {
             let step = jobs.len().div_ceil(par_slots);
             let active = jobs.len().div_ceil(step);
@@ -3791,6 +3791,7 @@ impl TxTable {
             Ok((fks, loc))
         })?;
         self.settle(base, pins.len());
+        self.hint_class_a_writeback();
         if index {
             let heads: Vec<([u8; 32], Fk)> = ids.into_iter().zip(fks.iter().copied()).collect();
             self.head_insert_many(&heads)?;
@@ -4592,5 +4593,23 @@ impl TxTable {
         self.spent.flush_async()?;
         self.head.flush_async()?;
         Ok(())
+    }
+
+    /// Stream newly appended complete pages of the main Class A append files
+    /// into background writeback so later `fdatasync` barriers do not stall on
+    /// hundreds of megabytes of cold dirty pages at once.
+    fn hint_class_a_writeback(&self) {
+        for f in [
+            &self.body.body,
+            &self.seqsigwit.body,
+            &self.spent.body,
+            &self.txids.file,
+            &self.input.body,
+            &self.create_loc.loc,
+            &self.seqsigwit_loc.loc,
+            &self.txstat.body,
+        ] {
+            f.hint_writeback_through(f.logical_len());
+        }
     }
 }

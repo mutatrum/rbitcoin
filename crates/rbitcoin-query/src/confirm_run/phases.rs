@@ -427,23 +427,41 @@ pub fn structural_run(
         .map(|&i| reuse.scratch.meta_offs[i])
         .collect();
     let meta_backend = rbitcoin_store::spend_meta_backend();
-    // Run both prefetches on the caller thread so each fans out across all
-    // warm `aux_pool` workers (a nested `join` would serialize the inner pool).
-    let meta_res = if !read_offs.is_empty() {
-        let t_meta = Instant::now();
-        let got = query
-            .store()
-            .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
-        Some((got, t_meta.elapsed().as_nanos() as u64))
+    // Overlap serial spent-meta lookup with BIP30 TipOnly `tx.head` probes on
+    // disjoint read-only tables whenever both prefetches are non-empty.
+    let (meta_res, bip30_res) = if !read_offs.is_empty() && !bip30_txids.is_empty() {
+        let store = query.store();
+        let (bip30, meta) = rbitcoin_primitives::aux_pool::join(
+            || {
+                let t_bip30 = Instant::now();
+                let got = store.get_fk_only_by_txid_batch(&bip30_txids);
+                (got, t_bip30.elapsed().as_nanos() as u64)
+            },
+            || {
+                let t_meta = Instant::now();
+                let got = store.get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
+                (got, t_meta.elapsed().as_nanos() as u64)
+            },
+        );
+        (Some(meta), Some(bip30))
     } else {
-        None
-    };
-    let bip30_res = if !bip30_txids.is_empty() {
-        let t_bip30 = Instant::now();
-        let got = query.store().get_fk_only_by_txid_batch(&bip30_txids);
-        Some((got, t_bip30.elapsed().as_nanos() as u64))
-    } else {
-        None
+        let meta_res = if !read_offs.is_empty() {
+            let t_meta = Instant::now();
+            let got = query
+                .store()
+                .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
+            Some((got, t_meta.elapsed().as_nanos() as u64))
+        } else {
+            None
+        };
+        let bip30_res = if !bip30_txids.is_empty() {
+            let t_bip30 = Instant::now();
+            let got = query.store().get_fk_only_by_txid_batch(&bip30_txids);
+            Some((got, t_bip30.elapsed().as_nanos() as u64))
+        } else {
+            None
+        };
+        (meta_res, bip30_res)
     };
     if !reuse.scratch.meta_offs.is_empty() {
         let empty = Some((rbitcoin_primitives::Fk::NULL, 0, 0));

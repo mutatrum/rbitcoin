@@ -536,8 +536,8 @@ impl TxStat {
         let total_bytes = rows.len() * TXSTAT_ENTRY_LEN as usize;
         let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
         let mut tails = Vec::new();
-        const PAR_PACK_THRESHOLD: usize = 2048;
-        let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+        const PAR_PACK_THRESHOLD: usize = 4096;
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
         if rows.len() >= PAR_PACK_THRESHOLD && par_slots > 1 {
             let step = rows.len().div_ceil(par_slots);
             let active = rows.len().div_ceil(step);

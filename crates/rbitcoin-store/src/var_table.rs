@@ -455,7 +455,7 @@ fn default_encode_chunks(n: usize) -> usize {
     if n < PAR_ENCODE_THRESHOLD {
         return 1;
     }
-    let slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+    let slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
     slots
         .clamp(1, PAR_ENCODE_MAX_CHUNKS)
         .min(n / (PAR_ENCODE_THRESHOLD / 2))
@@ -530,8 +530,10 @@ fn assemble_prepared_chunks(
             offset = offset.saturating_add(buf.len() as u64);
             chunk_lens.push(buf.len());
         }
-        const PAR_COPY_THRESHOLD: usize = 256 * 1024;
-        if total_len >= PAR_COPY_THRESHOLD && rbitcoin_primitives::aux_pool::worker_count() > 0 {
+        const PAR_COPY_THRESHOLD: usize = 512 * 1024;
+        if total_len >= PAR_COPY_THRESHOLD
+            && rbitcoin_primitives::aux_pool::effective_worker_count() > 0
+        {
             let mut rest = &mut blob.spare_capacity_mut()[..total_len];
             let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
                 Vec::with_capacity(encoded.len());

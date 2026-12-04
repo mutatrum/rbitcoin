@@ -318,6 +318,10 @@ pub fn waves_snap() -> &'static ArcSwap<Vec<Arc<Wave>>> {
 #[doc(hidden)]
 pub fn publish_waves(waves: &[Arc<Wave>]) {
     waves_snap().store(Arc::new(waves.to_vec()));
+    let busy = waves
+        .iter()
+        .any(|w| w.n >= STEAL_CHUNK.saturating_mul(4) && !w.is_complete());
+    rbitcoin_primitives::aux_pool::set_script_pool_busy(busy);
     #[cfg(debug_assertions)]
     note_script_progress();
 }

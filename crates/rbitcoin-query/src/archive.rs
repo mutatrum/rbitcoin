@@ -1965,7 +1965,7 @@ impl Query {
             }
         }
         if unique_shared.len() >= 2 && plan.packed.len() >= 256 {
-            let n_workers = rbitcoin_primitives::aux_pool::worker_count()
+            let n_workers = rbitcoin_primitives::aux_pool::effective_worker_count()
                 .saturating_add(1)
                 .clamp(1, 4)
                 .min(unique_shared.len());

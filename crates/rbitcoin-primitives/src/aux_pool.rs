@@ -12,10 +12,32 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
-const MAX_AUX_WORKERS: usize = 8;
+const MAX_AUX_WORKERS: usize = 4;
+
+static SCRIPT_POOL_BUSY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IN_AUX_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Signal whether the script verification pool currently has heavy foreground
+/// waves running, so `aux_pool` callers avoid oversubscribing the CPU scheduler.
+#[inline]
+pub fn set_script_pool_busy(busy: bool) {
+    SCRIPT_POOL_BUSY.store(busy, Ordering::Relaxed);
+}
+
+/// Helper worker count adjusted for active script verification waves: uses the
+/// full helper pool while scripts are idle, and caps to at most 1 helper while
+/// `rbtc-scripts-*` saturates all cores.
+#[inline]
+pub fn effective_worker_count() -> usize {
+    let n = worker_count();
+    if SCRIPT_POOL_BUSY.load(Ordering::Relaxed) {
+        n.min(1)
+    } else {
+        n
+    }
 }
 
 struct Batch {
@@ -201,10 +223,9 @@ where
         let mut q = p.mu.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(Arc::clone(&batch));
     }
-    if n_tasks == 2 {
+    let wake = n_tasks.saturating_sub(1).min(p.n_workers);
+    for _ in 0..wake {
         p.cv.notify_one();
-    } else {
-        p.cv.notify_all();
     }
 
     let guard = BatchGuard {

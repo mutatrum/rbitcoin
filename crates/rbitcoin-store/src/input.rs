@@ -389,8 +389,8 @@ impl Input {
                 new_offs.push((fk / LOC_WINDOW - 1, body_at));
             }
         }
-        const PAR_EDGE_THRESHOLD: usize = 4096;
-        let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+        const PAR_EDGE_THRESHOLD: usize = 8192;
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
         if edges.len() >= PAR_EDGE_THRESHOLD && par_slots > 1 {
             let step = edges.len().div_ceil(par_slots);
             let active = edges.len().div_ceil(step);

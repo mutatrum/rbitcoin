@@ -1982,66 +1982,25 @@ impl SpendPageLog {
             abs.len()
         ];
         let mut misses: BTreeMap<u64, RecordMiss> = BTreeMap::new();
-        const PAR_SLOT_THRESHOLD: usize = 1024;
         {
             let g = self.lock();
-            let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
-            if abs.len() >= PAR_SLOT_THRESHOLD && par_slots > 1 {
-                type ChunkMiss = (u64, u32, u64, usize, Base, u16, usize);
-                let inner: &Inner = &g;
-                let step = abs.len().div_ceil(par_slots);
-                let active = abs.len().div_ceil(step);
-                let mut rest = out.as_mut_slice();
-                let mut out_slices: Vec<std::sync::Mutex<Option<&mut [SlotAt]>>> =
-                    Vec::with_capacity(active);
-                let mut miss_parts: Vec<std::sync::Mutex<Vec<ChunkMiss>>> =
-                    Vec::with_capacity(active);
-                for c in 0..active {
-                    let lo = c * step;
-                    let len = (lo + step).min(abs.len()) - lo;
-                    let (head, tail) = rest.split_at_mut(len);
-                    out_slices.push(std::sync::Mutex::new(Some(head)));
-                    miss_parts.push(std::sync::Mutex::new(Vec::new()));
-                    rest = tail;
+            for (i, &off) in abs.iter().enumerate() {
+                let (page_off, rel) = (page_of(off), rel_of(off));
+                let placed = placed_at(&g, page_off).at();
+                out[i].body = at_has_body(&placed);
+                if let Some(meta) = g.note_at(off) {
+                    out[i].value = Some(meta);
+                    continue;
                 }
-                rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
-                    let lo = c * step;
-                    let hi = (lo + step).min(abs.len());
-                    let Some(dst) = out_slices[c]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    else {
-                        return;
-                    };
-                    let mut local_misses: Vec<ChunkMiss> = Vec::new();
-                    for (local_i, &off) in abs[lo..hi].iter().enumerate() {
-                        let (page_off, rel) = (page_of(off), rel_of(off));
-                        let placed = placed_at(inner, page_off).at();
-                        dst[local_i].body = at_has_body(&placed);
-                        if let Some(meta) = inner.note_at(off) {
-                            dst[local_i].value = Some(meta);
-                            continue;
-                        }
-                        match placed {
-                            At::Zero => {}
-                            At::Body => dst[local_i].value = None,
-                            At::Rec {
-                                seg,
-                                offset,
-                                len,
-                                base,
-                            } => {
-                                local_misses.push((page_off, seg, offset, len, base, rel, lo + local_i));
-                            }
-                        }
-                    }
-                    *miss_parts[c].lock().unwrap_or_else(|e| e.into_inner()) = local_misses;
-                });
-                for part in miss_parts {
-                    for (page_off, seg, offset, len, base, rel, orig_i) in
-                        part.into_inner().unwrap_or_else(|e| e.into_inner())
-                    {
+                match placed {
+                    At::Zero => {}
+                    At::Body => out[i].value = None,
+                    At::Rec {
+                        seg,
+                        offset,
+                        len,
+                        base,
+                    } => {
                         misses
                             .entry(page_off)
                             .or_insert_with(|| RecordMiss {
@@ -2052,39 +2011,7 @@ impl SpendPageLog {
                                 wanted: Vec::new(),
                             })
                             .wanted
-                            .push((rel, orig_i));
-                    }
-                }
-            } else {
-                for (i, &off) in abs.iter().enumerate() {
-                    let (page_off, rel) = (page_of(off), rel_of(off));
-                    let placed = placed_at(&g, page_off).at();
-                    out[i].body = at_has_body(&placed);
-                    if let Some(meta) = g.note_at(off) {
-                        out[i].value = Some(meta);
-                        continue;
-                    }
-                    match placed {
-                        At::Zero => {}
-                        At::Body => out[i].value = None,
-                        At::Rec {
-                            seg,
-                            offset,
-                            len,
-                            base,
-                        } => {
-                            misses
-                                .entry(page_off)
-                                .or_insert_with(|| RecordMiss {
-                                    file: Arc::clone(&g.segs[&seg].file),
-                                    offset,
-                                    len,
-                                    base,
-                                    wanted: Vec::new(),
-                                })
-                                .wanted
-                                .push((rel, i));
-                        }
+                            .push((rel, i));
                     }
                 }
             }

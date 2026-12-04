@@ -475,7 +475,7 @@ fn decode_raw_batch(raw_batch: &[RawDecodeItem]) -> Vec<DecodedBlock> {
             .map(|(_, _, payload, sighash)| crate::decode_block_precomputes(&payload[..], *sighash))
             .collect();
     }
-    let workers = rbitcoin_primitives::aux_pool::worker_count()
+    let workers = rbitcoin_primitives::aux_pool::effective_worker_count()
         .saturating_add(1)
         .clamp(1, DECODE_PAR_WORKERS)
         .min(raw_batch.len());

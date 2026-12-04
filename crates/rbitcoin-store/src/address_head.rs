@@ -759,7 +759,7 @@ impl AddressHead {
         if mixed.len() < PROBE_PAR_THRESHOLD {
             return self.probe_slice(mixed);
         }
-        let workers = rbitcoin_primitives::aux_pool::worker_count()
+        let workers = rbitcoin_primitives::aux_pool::effective_worker_count()
             .saturating_add(1)
             .clamp(1, PROBE_PAR_MAX_THREADS)
             .min(mixed.len() / (PROBE_PAR_THRESHOLD / 2))

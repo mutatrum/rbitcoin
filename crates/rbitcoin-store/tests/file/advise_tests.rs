@@ -792,3 +792,23 @@ fn script_worker_cannot_pread() {
     drop(_clear);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn hint_writeback_through_advances_monotonically_by_stride() {
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-writeback-hint-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let tf = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let stride = rbitcoin_store::file::WRITEBACK_HINT_STRIDE;
+    assert_eq!(tf.hint_writeback_through(stride - 1), None);
+    let r1 = tf.hint_writeback_through(stride + 5000);
+    assert_eq!(r1, Some((0, stride + 4096)));
+    // Second call within stride does not re-hint already-hinted pages.
+    assert_eq!(tf.hint_writeback_through(stride + 8192), None);
+    let r2 = tf.hint_writeback_through(stride * 2 + 8192);
+    assert_eq!(r2, Some((stride + 4096, stride + 4096)));
+    drop(tf);
+    let _ = std::fs::remove_file(&path);
+}
