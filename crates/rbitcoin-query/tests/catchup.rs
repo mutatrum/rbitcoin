@@ -966,3 +966,53 @@ fn failed_flush_for_shutdown_of_deferred_tip_does_not_retry_on_drop() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// When `Store::flush_for_shutdown` lands the Class C tip seal but a separate
+/// shutdown step (such as Class A writeback) returns an error, `Query` must
+/// record the landed seal, clear `tip_flush_deferred`, and not latch
+/// `TipFlush::Failed`.
+#[cfg(debug_assertions)]
+#[test]
+fn flush_for_shutdown_error_after_landed_seal_does_not_latch_tip_flush_failed() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-shutdown-seal-landed");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let (h2, ta2) = coinbase_block(2, fk1, Some(h1.hash));
+    let fk2 = q.connect_block(Height(2), &h2, &[ta2]).unwrap();
+    let (h3, ta3) = coinbase_block(3, fk2, Some(h2.hash));
+    let _fk3 = q.connect_block(Height(3), &h3, &[ta3]).unwrap();
+    assert!(q.tip_flush_deferred(), "paced seal must be deferred");
+
+    // Fail `spenders.flush_async()` (Class A writeback step) after the tip seal lands.
+    let spenders_h = q.store.spenders.body.io_handle();
+    rbitcoin_store::io_handle::arm_fail_hwm_pwrites(spenders_h, 1);
+    let err = q.flush_for_shutdown();
+    rbitcoin_store::io_handle::arm_fail_hwm_pwrites(spenders_h, 0);
+    assert!(
+        err.is_err(),
+        "flush_for_shutdown must still return the Class A writeback error"
+    );
+    assert!(
+        !q.tip_flush_deferred(),
+        "landed shutdown seal must clear tip_flush_deferred"
+    );
+    assert_eq!(
+        q.sealed_tip.get(),
+        Some(Height(3)),
+        "landed shutdown seal must advance sealed_tip"
+    );
+    q.join_tip_flush()
+        .expect("landed seal must not latch TipFlush::Failed");
+
+    let path = q.store.path().to_path_buf();
+    drop(q);
+    let reopened = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    assert_eq!(reopened.tip_height(), Some(Height(3)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

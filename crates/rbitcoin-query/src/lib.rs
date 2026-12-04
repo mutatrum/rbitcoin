@@ -3380,22 +3380,29 @@ impl Query {
         }
         let pins = self.persist_dirty_seqsigwit_pins();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
-        if sealable.is_ok() && flushed.is_ok() {
-            self.tip_flush_deferred
-                .store(false, AtomicOrdering::Release);
-            if let Some(tip) = self.tip_height() {
-                self.sealed_tip.landed(tip);
+        match flushed.tip_seal {
+            rbitcoin_store::store::ShutdownTipSeal::Landed(landed) => {
+                self.tip_flush_deferred
+                    .store(false, AtomicOrdering::Release);
+                if let Some(tip) = landed {
+                    self.sealed_tip.landed(tip);
+                }
+                self.reset_ibd_tip_flush_pace();
             }
-            self.reset_ibd_tip_flush_pace();
-        } else if sealable.is_ok()
-            && flushed.is_err()
-            && self.tip_flush_deferred.load(AtomicOrdering::Acquire)
-        {
-            self.latch_tip_flush_failed();
+            rbitcoin_store::store::ShutdownTipSeal::Failed => {
+                if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
+            rbitcoin_store::store::ShutdownTipSeal::Skipped => {
+                if sealable.is_ok() && self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
         }
         sealable?;
         pins?;
-        flushed
+        flushed.result
     }
 }
 

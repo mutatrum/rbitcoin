@@ -1352,7 +1352,7 @@ fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
             arm(pick(&s), 1);
         }
         rbitcoin_log::capture_logs(true);
-        let flushed = s.flush_for_shutdown(seal);
+        let flushed = s.flush_for_shutdown(seal).result;
         let lines = rbitcoin_log::take_logs();
         rbitcoin_log::capture_logs(false);
         assert_eq!(flushed.is_err(), seal, "{name}: only a failed step errs");

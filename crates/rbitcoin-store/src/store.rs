@@ -2887,7 +2887,7 @@ impl Store {
     /// 4. One dense snapshot of the open `tx.head` tail. Not [`Self::flush`],
     ///    which fsyncs every Class A body. Without it open rebuilds that tail
     ///    from `txid.body`, so its error is logged and not returned.
-    pub fn flush_for_shutdown(&self, seal_tip: bool) -> Result<(), StoreError> {
+    pub fn flush_for_shutdown(&self, seal_tip: bool) -> ShutdownFlush {
         let t0 = std::time::Instant::now();
         let mut first = None;
         let mut step = |what: &str, done: Result<(), StoreError>| match done {
@@ -2904,14 +2904,24 @@ impl Store {
         let headers = self.headers.flush();
         let headers_synced = headers.is_ok();
         step("headers", headers);
-        if seal_tip && headers_synced {
-            step("tip seal", self.flush_class_c_tip().map(|_| ()));
+        let tip_seal = if seal_tip && headers_synced {
+            match self.flush_class_c_tip() {
+                Ok(landed) => {
+                    step("tip seal", Ok(()));
+                    ShutdownTipSeal::Landed(landed)
+                }
+                Err(e) => {
+                    step("tip seal", Err(e));
+                    ShutdownTipSeal::Failed
+                }
+            }
         } else {
             rbitcoin_log::warn!(
                 "store: shutdown flush — tip seal skipped; the next start resumes \
                  from the last seal"
             );
-        }
+            ShutdownTipSeal::Skipped
+        };
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         // Open rebuilds the tail from `txid.body`, so a failure is only logged.
@@ -2922,8 +2932,29 @@ impl Store {
             ),
             Err(e) => rbitcoin_log::warn!("store: shutdown flush — tx.head snapshot failed: {e}"),
         }
-        first.map_or(Ok(()), Err)
+        ShutdownFlush {
+            tip_seal,
+            result: first.map_or(Ok(()), Err),
+        }
     }
+}
+
+/// Outcome of the Class C tip-seal step in [`Store::flush_for_shutdown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownTipSeal {
+    /// Tip sealing was skipped (unsealable caller state or failed `headers.flush()`).
+    Skipped,
+    /// `flush_class_c_tip()` succeeded and landed `Option<Height>` on disk.
+    Landed(Option<Height>),
+    /// `flush_class_c_tip()` ran and returned an error.
+    Failed,
+}
+
+/// Outcome of [`Store::flush_for_shutdown`]: the tip-seal state plus the first
+/// error across all shutdown steps.
+pub struct ShutdownFlush {
+    pub tip_seal: ShutdownTipSeal,
+    pub result: Result<(), StoreError>,
 }
 
 /// Highest create any durable `header_txs` range names (`0` for none).
