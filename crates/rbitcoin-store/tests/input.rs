@@ -487,7 +487,7 @@ fn append_flat_roundtrips_and_rejects_mismatched_counts() {
 fn append_flat_parallel_edge_pack_roundtrips() {
     let dir = TempDir::labeled("input-flat-par").unwrap();
     let t = Input::create(dir.path()).unwrap();
-    let n_tx = 2_500usize;
+    let n_tx = 4_500usize;
     let mut flat = rbitcoin_store::FlatInputEdges::with_capacity(n_tx, n_tx * 2);
     for i in 0..n_tx {
         flat.counts.push(2);
@@ -503,4 +503,14 @@ fn append_flat_parallel_edge_pack_roundtrips() {
         t.edges(Fk(n_tx as u64)).unwrap().unwrap(),
         vec![edge(n_tx as u64, 0), edge(n_tx as u64, 1)]
     );
+
+    // Parallel packing must also surface pack errors without advancing count.
+    let mut bad = flat;
+    bad.edges[n_tx] = InputEdge {
+        parent: Fk(1),
+        vout: VOUT_LIMIT,
+    };
+    let err = t.append_flat(&bad);
+    assert!(matches!(err, Err(StoreError::Corrupt("input vout"))));
+    assert_eq!(t.count(), n_tx as u64);
 }

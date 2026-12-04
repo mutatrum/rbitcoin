@@ -1017,7 +1017,8 @@ fn snapshot_image_reads_the_footer_before_the_slots() {
 
 #[test]
 fn probe_fks_batch_parallel_matches_serial_over_threshold() {
-    let path = tmp("probe_par");
+    let dir = rbitcoin_store::testutil::TempDir::labeled("addr-head-par").unwrap();
+    let path = dir.join("tx.head");
     let h = head_bits(&path, 14).unwrap();
     let n = rbitcoin_store::address_head::PROBE_PAR_THRESHOLD + 250;
     let mut entries = Vec::with_capacity(n);
@@ -1043,6 +1044,4 @@ fn probe_fks_batch_parallel_matches_serial_over_threshold() {
         let one = h.probe_fks_batch(std::slice::from_ref(k));
         assert_eq!(batch[i], one[0], "mismatch at key {i}");
     }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
 }

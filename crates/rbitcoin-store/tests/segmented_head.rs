@@ -888,3 +888,27 @@ fn non_rolling_insert_defers_meta_persist_and_recovers_on_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&crash_dir);
 }
+
+#[test]
+fn probe_unsealed_wave_respects_active_mask() {
+    let dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    let mut rows: Vec<_> = (1..=3u64).map(|i| (mixed(i), Fk(i))).collect();
+    h.insert_many(&mut rows).unwrap();
+
+    let keys = [mixed(1), mixed(2), mixed(3)];
+    let mut all_out = vec![Vec::new(); 3];
+    h.probe_unsealed_wave(&keys, None, &mut all_out);
+    assert_eq!(all_out, vec![vec![Fk(1)], vec![Fk(2)], vec![Fk(3)]]);
+
+    let mut masked_out = vec![Vec::new(); 3];
+    h.probe_unsealed_wave(&keys, Some(&[true, false, true]), &mut masked_out);
+    assert_eq!(masked_out, vec![vec![Fk(1)], Vec::new(), vec![Fk(3)]]);
+
+    let mut empty_out = vec![Vec::new(); 3];
+    h.probe_unsealed_wave(&keys, Some(&[false, false, false]), &mut empty_out);
+    assert_eq!(empty_out, vec![Vec::new(), Vec::new(), Vec::new()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

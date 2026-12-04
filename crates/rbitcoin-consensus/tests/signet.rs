@@ -573,5 +573,11 @@ fn build_signet_challenge_job_with_txids_matches_and_rejects_bad_challenge() {
         .expect("challenge job built");
     let err = rbitcoin_consensus::block::verify_one_script_job(&bad_job)
         .expect_err("failing challenge must reject");
-    assert_eq!(err.to_string(), "bad block: signet solution invalid");
+    assert!(
+        matches!(
+            err,
+            rbitcoin_consensus::ConsensusError::BadBlock("signet solution invalid")
+        ),
+        "{err}"
+    );
 }

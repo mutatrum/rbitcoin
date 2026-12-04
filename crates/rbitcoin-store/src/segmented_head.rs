@@ -718,13 +718,27 @@ impl SegmentedTxHead {
         Self::probe_unsealed_segments(&self.segments_snapshot(), mixed, active, out);
     }
 
+    fn push_unsealed_rel_lists(
+        first_fk: u64,
+        orig_indices: impl Iterator<Item = usize>,
+        rel_lists: Vec<Vec<Fk>>,
+        out: &mut [Vec<Fk>],
+    ) {
+        for (orig_i, rels) in orig_indices.zip(rel_lists) {
+            for r in rels.into_iter().rev() {
+                if let Some(fk) = rel_to_abs(first_fk, r.0) {
+                    out[orig_i].push(fk);
+                }
+            }
+        }
+    }
+
     fn probe_unsealed_segments(
         segs: &[Arc<Segment>],
         mixed: &[[u8; 32]],
         active: Option<&[bool]>,
         out: &mut [Vec<Fk>],
     ) {
-        let key_on = |i: usize| active.map(|a| a[i]).unwrap_or(true);
         for seg in segs.iter().rev() {
             if seg.sealed {
                 continue;
@@ -732,34 +746,26 @@ impl SegmentedTxHead {
             let Some(head) = seg.head.as_ref() else {
                 continue;
             };
-            if active.is_none() {
-                let rel_lists = head.probe_fks_batch(mixed);
-                for (orig_i, rels) in rel_lists.into_iter().enumerate() {
-                    for r in rels.into_iter().rev() {
-                        if let Some(fk) = rel_to_abs(seg.first_fk, r.0) {
-                            out[orig_i].push(fk);
-                        }
-                    }
+            match active {
+                None => {
+                    let rel_lists = head.probe_fks_batch(mixed);
+                    Self::push_unsealed_rel_lists(seg.first_fk, 0..mixed.len(), rel_lists, out);
                 }
-                continue;
-            }
-            let mut pass_i: Vec<usize> = Vec::new();
-            let mut pass_keys: Vec<[u8; 32]> = Vec::new();
-            for (i, key) in mixed.iter().enumerate() {
-                if !key_on(i) {
-                    continue;
-                }
-                pass_i.push(i);
-                pass_keys.push(*key);
-            }
-            if pass_keys.is_empty() {
-                continue;
-            }
-            let rel_lists = head.probe_fks_batch(&pass_keys);
-            for (orig_i, rels) in pass_i.into_iter().zip(rel_lists) {
-                for r in rels.into_iter().rev() {
-                    if let Some(fk) = rel_to_abs(seg.first_fk, r.0) {
-                        out[orig_i].push(fk);
+                Some(mask) => {
+                    let (pass_i, pass_keys): (Vec<usize>, Vec<[u8; 32]>) = mixed
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| mask[i])
+                        .map(|(i, k)| (i, *k))
+                        .unzip();
+                    if !pass_keys.is_empty() {
+                        let rel_lists = head.probe_fks_batch(&pass_keys);
+                        Self::push_unsealed_rel_lists(
+                            seg.first_fk,
+                            pass_i.into_iter(),
+                            rel_lists,
+                            out,
+                        );
                     }
                 }
             }

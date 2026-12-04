@@ -309,6 +309,40 @@ pub struct IdentityHits {
     pub picked: Vec<Option<Fk>>,
 }
 
+fn retain_fence_cands(cands: &mut Vec<(usize, Vec<Fk>)>, fence: Option<&HeightFence>) {
+    let Some(fence) = fence else {
+        return;
+    };
+    for (_, list) in cands.iter_mut() {
+        list.retain(|&fk| fence.height_of(fk).is_some());
+    }
+    cands.retain(|(_, list)| !list.is_empty());
+}
+
+fn has_fenced_match(
+    table: &TxTable,
+    txid: &[u8; 32],
+    mixed_key: &[u8; 32],
+    fence: &HeightFence,
+    ctx: &mut crate::IoCtx<'_>,
+) -> bool {
+    let Ok(mut probed) = table.head.probe_candidates_batch_wave(
+        std::slice::from_ref(mixed_key),
+        HeadProbeWave::All,
+        None,
+        ctx,
+    ) else {
+        return false;
+    };
+    let Some(all_cands) = probed.pop() else {
+        return false;
+    };
+    let side = table.txid_sidefile();
+    all_cands
+        .into_iter()
+        .any(|fk| fence.height_of(fk).is_none() && side.get_read_at(fk).is_ok_and(|g| g == *txid))
+}
+
 #[doc(hidden)]
 pub fn resolve_identity_core(
     table: &TxTable,
@@ -349,12 +383,7 @@ pub fn resolve_identity_core(
         .collect();
     cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &open));
     let fence_filter = if tip_only { heights } else { None };
-    if let Some(fence) = fence_filter {
-        for (_, cands) in &mut open {
-            cands.retain(|&fk| fence.height_of(fk).is_some());
-        }
-        open.retain(|(_, cands)| !cands.is_empty());
-    }
+    retain_fence_cands(&mut open, fence_filter);
     if !open.is_empty() {
         id_idx_wave(
             txids,
@@ -396,14 +425,9 @@ pub fn resolve_identity_core(
                 continue;
             }
             cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &cands));
-            if let Some(fence) = fence_filter {
-                for (_, c) in &mut cands {
-                    c.retain(|&fk| fence.height_of(fk).is_some());
-                }
-                cands.retain(|(_, c)| !c.is_empty());
-                if cands.is_empty() {
-                    continue;
-                }
+            retain_fence_cands(&mut cands, fence_filter);
+            if cands.is_empty() {
+                continue;
             }
             id_idx_wave(
                 txids,
@@ -426,7 +450,7 @@ pub fn resolve_identity_core(
         }
     }
 
-    if tip_only && heights.is_some() {
+    if let Some(fence) = fence_filter {
         for (i, w) in picked.iter_mut().enumerate() {
             if !connected[i] {
                 *w = None;
@@ -434,29 +458,18 @@ pub fn resolve_identity_core(
         }
         // Unconnected candidates were filtered out before `txid.body` preads.
         // Classify the single first missed key so `LeftoverMissOn::Fence` stays exact.
-        if let Some(fence) = fence_filter {
-            if let Some(first_miss) = picked.iter().position(|w| w.is_none()) {
-                if n_cands[first_miss] > 0 && !had_id[first_miss] {
-                    if let Ok(mut probed) = table.head.probe_candidates_batch_wave(
-                        std::slice::from_ref(&mixed[first_miss]),
-                        HeadProbeWave::All,
-                        None,
-                        &mut ctx,
-                    ) {
-                        if let Some(all_cands) = probed.pop() {
-                            for fk in all_cands {
-                                if fence.height_of(fk).is_none()
-                                    && side
-                                        .get_read_at(fk)
-                                        .is_ok_and(|got| got == txids[first_miss])
-                                {
-                                    had_id[first_miss] = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+        if let Some(first_miss) = picked.iter().position(|w| w.is_none()) {
+            if n_cands[first_miss] > 0
+                && !had_id[first_miss]
+                && has_fenced_match(
+                    table,
+                    &txids[first_miss],
+                    &mixed[first_miss],
+                    fence,
+                    &mut ctx,
+                )
+            {
+                had_id[first_miss] = true;
             }
         }
     }

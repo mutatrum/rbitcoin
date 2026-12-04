@@ -207,10 +207,14 @@ fn ibd_overflows_stage_blk_until_barrier_syncs_ovf_first() {
     let ranges = [(Fk(1), Fk(1), 1), (Fk(2), Fk(2), 1), (Fk(3), Fk(3), 1)];
     let tails: Vec<(u64, Vec<u8>)> = (1..=3u64).map(|fk| (fk, vec![fk as u8; 4])).collect();
     let (ovf, blk) = (t.ovf.io_handle(), t.blk.io_handle());
-    // Neither ovf nor blk may sync during per-batch archive writes.
+    // Neither ovf nor blk may flush/sync during per-batch archive writes.
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 1);
+    rbitcoin_store::io_handle::arm_fail_flush(blk, 1);
     rbitcoin_store::io_handle::arm_fail_sync(ovf, 1);
     rbitcoin_store::io_handle::arm_fail_sync(blk, 1);
     let put = t.put_overflows_for_headers(&ranges, &tails);
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 0);
+    rbitcoin_store::io_handle::arm_fail_flush(blk, 0);
     rbitcoin_store::io_handle::disarm_pwrite(ovf);
     rbitcoin_store::io_handle::disarm_pwrite(blk);
     put.expect("per-batch overflow append does not sync ovf or blk");
@@ -219,6 +223,20 @@ fn ibd_overflows_stage_blk_until_barrier_syncs_ovf_first() {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
     }
+    let blk_before = std::fs::read(dir.join("txstat.blk")).unwrap();
+    // If ovf flush/sync fails, flush must error BEFORE writing any staged slot to txstat.blk.
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 1);
+    let failed = t.flush();
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 0);
+    assert!(
+        failed.is_err(),
+        "flush must fail when txstat.ovf sync fails"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("txstat.blk")).unwrap(),
+        blk_before,
+        "failed ovf sync must not write staged slots to txstat.blk"
+    );
     // Flush syncs ovf once, then writes and syncs blk once.
     rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
     rbitcoin_store::io_handle::arm_fail_sync_after(blk, 1, 1);
@@ -226,6 +244,11 @@ fn ibd_overflows_stage_blk_until_barrier_syncs_ovf_first() {
     rbitcoin_store::io_handle::disarm_pwrite(ovf);
     rbitcoin_store::io_handle::disarm_pwrite(blk);
     flushed.expect("flush syncs ovf once before writing and syncing blk once");
+    assert_ne!(
+        std::fs::read(dir.join("txstat.blk")).unwrap(),
+        blk_before,
+        "successful flush must persist staged slots to txstat.blk"
+    );
     drop(t);
     let reopened = TxStat::open(&dir).unwrap();
     for fk in 1..=3u64 {

@@ -991,13 +991,20 @@ fn try_with_bulk_session_preserves_uring_mode_on_helper_setup_error() {
     if !io_uring_enabled() {
         return;
     }
-    let got = std::thread::spawn(|| {
+    let (first, second) = std::thread::spawn(|| {
         rbitcoin_store::uring_session::arm_fail_tl_open_once();
-        try_with_bulk_session(|_| 7u32)
+        let first = try_with_bulk_session(|_| 7u32);
+        let second = try_with_bulk_session(|_| 7u32);
+        (first, second)
     })
     .join()
     .unwrap();
-    assert_eq!(got, None, "injected setup failure must return None");
+    assert_eq!(first, None, "injected setup failure must return None");
+    assert_eq!(
+        second,
+        Some(7),
+        "subsequent call on the same thread must recover after setup error"
+    );
     assert!(
         io_uring_enabled(),
         "helper ring setup failure must leave global io_uring_enabled() on"

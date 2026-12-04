@@ -750,7 +750,10 @@ fn try_nested_matching_hash_enters_witness_verify() {
     )
     .expect("nested")
     .expect_err("pubkey hash");
-    assert!(format!("{err}").contains("p2wpkh pubkey hash"), "{err}");
+    assert!(
+        matches!(&err, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wpkh pubkey hash")),
+        "{err}"
+    );
 
     // Legacy OP_TRUE redeem succeeds (require_true_top path).
     let redeem = vec![0x51]; // OP_TRUE
@@ -840,7 +843,10 @@ fn try_p2sh_nested_segwit_direct_matches_general_path() {
     )
     .expect("canonical P2SH-P2WPKH hits direct path")
     .expect_err("wrong pubkey hash");
-    assert!(format!("{err}").contains("p2wpkh pubkey hash"), "{err}");
+    assert!(
+        matches!(&err, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wpkh pubkey hash")),
+        "{err}"
+    );
 
     // All-zero witness program must still return EVAL_FALSE identically.
     let mut zero_redeem = vec![0x00, 0x14];
@@ -862,7 +868,10 @@ fn try_p2sh_nested_segwit_direct_matches_general_path() {
     )
     .expect("canonical zero-program hits direct path")
     .expect_err("all-zero program fails EVAL_FALSE");
-    assert!(format!("{err_z}").contains("EVAL_FALSE"), "{err_z}");
+    assert!(
+        matches!(&err_z, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("EVAL_FALSE")),
+        "{err_z}"
+    );
 
     // Canonical P2SH-P2WSH hits direct path.
     let mut wsh_redeem = vec![0x00, 0x20];
@@ -885,7 +894,7 @@ fn try_p2sh_nested_segwit_direct_matches_general_path() {
     .expect("canonical P2SH-P2WSH hits direct path")
     .expect_err("empty witness fails p2wsh");
     assert!(
-        format!("{err_w}").contains("p2wsh empty witness"),
+        matches!(&err_w, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wsh empty witness")),
         "{err_w}"
     );
 }

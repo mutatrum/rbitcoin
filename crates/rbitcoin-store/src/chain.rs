@@ -1129,6 +1129,27 @@ pub fn release_class_c_group_pause() {
     class_c_pause::release();
 }
 
+fn persist_class_c_wave<'a>(
+    group: &[(&'a ArrayTable, &str, crate::array_table::GuardSpan<'_>)],
+    spans: &mut Vec<(&'a ArrayTable, (u64, u64))>,
+) -> Result<(), StoreError> {
+    if group.is_empty() {
+        return Ok(());
+    }
+    for (t, _, imaged) in group {
+        spans.push((*t, t.persist_dirty(imaged)?));
+        #[cfg(debug_assertions)]
+        if take_fail_after_first(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected header_txs first-column failure"),
+            ));
+        }
+    }
+    let group_files: Vec<&TableFile> = group.iter().map(|(t, _, _)| &t.file).collect();
+    TableFile::sync_length_wave(&group_files)
+}
+
 /// One `store/guard/class_c` mark for every table in the group, then those
 /// images written as the live pages, then the clear. Unstored stays set until
 /// the mark is gone so a retry re-images every column.
@@ -1203,23 +1224,8 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
         dirty.len()
     };
     let mut spans = Vec::with_capacity(dirty.len());
-    for group in [&dirty[..split], &dirty[split..]] {
-        if group.is_empty() {
-            continue;
-        }
-        for (t, _, imaged) in group {
-            spans.push((*t, t.persist_dirty(imaged)?));
-            #[cfg(debug_assertions)]
-            if take_fail_after_first(t.file.path()) {
-                return Err(StoreError::io(
-                    t.file.path(),
-                    std::io::Error::other("injected header_txs first-column failure"),
-                ));
-            }
-        }
-        let group_files: Vec<&TableFile> = group.iter().map(|(t, _, _)| &t.file).collect();
-        TableFile::sync_length_wave(&group_files)?;
-    }
+    persist_class_c_wave(&dirty[..split], &mut spans)?;
+    persist_class_c_wave(&dirty[split..], &mut spans)?;
     #[cfg(debug_assertions)]
     for (t, _, _) in &dirty {
         if take_fail_after_payload(t.file.path()) {

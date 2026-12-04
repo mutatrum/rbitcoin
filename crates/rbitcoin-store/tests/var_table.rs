@@ -444,9 +444,16 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
     };
 
     let prep_par = t_par
-        .prepare_batch_encode(n, n * 24, encode)
+        .prepare_batch_encode_chunks(n, n * 24, 3, encode)
         .unwrap()
         .expect("non-empty par");
+    let prep_default = t_par
+        .prepare_batch_encode(n, n * 24, encode)
+        .unwrap()
+        .expect("non-empty default");
+    assert_eq!(prep_default.body_blob, prep_par.body_blob);
+    assert_eq!(prep_default.starts, prep_par.starts);
+    assert_eq!(prep_default.end, prep_par.end);
     let starts_par = prep_par.starts.clone();
     let end_par = prep_par.end;
     let blob_par = prep_par.body_blob.clone();
@@ -496,7 +503,7 @@ fn prepare_batch_encode_aligns_starts_from_unaligned_body_offset() {
         buf.extend_from_slice(&payload);
     };
     let prep = t
-        .prepare_batch_encode(n, n * 16, encode)
+        .prepare_batch_encode_chunks(n, n * 16, 3, encode)
         .unwrap()
         .expect("non-empty prep");
     let expected_first = rbitcoin_store::var_table::next_aligned_tx_start(unaligned_start);

@@ -59,7 +59,7 @@ fn xor_slices_u64(dst: &mut [u8], key: &[u8]) {
 /// Process-owned datadir secret (clone cheaply via Arc at higher layers).
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoreSecret {
-    pub bytes: [u8; SECRET_LEN],
+    bytes: [u8; SECRET_LEN],
     stream0: [u8; STREAM0_LEN],
     stream_w0: [u8; STREAM_WIT_LEN],
     stream_w1: [u8; STREAM_WIT_LEN],
