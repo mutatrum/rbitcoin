@@ -6,4 +6,13 @@ fn f() {
         )]
         || true
     ];
+    #
+    [allow(unused)]
+    || true;
+}
+
+#!
+[allow(unused)]
+fn g() {
+    || true;
 }

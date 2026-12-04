@@ -110,6 +110,9 @@ class _State:
         self.const_pos = "stmt"
         # Bracket depth inside `#[...]`. The closing `]` is not a value.
         self.attr_depth = 0
+        # `#` or `#!` whose `[` has not been seen yet. A newline may sit
+        # between them. "" | "hash" | "bang".
+        self.attr_lead = ""
 
 
 def _ident(text: str, i: int) -> int:
@@ -146,6 +149,20 @@ def _scan(text: str, state: _State) -> int:
     length = len(text)
     while i < length:
         c = text[i]
+        if state.attr_lead:
+            if c.isspace():
+                i += 1
+                continue
+            if state.attr_lead == "hash" and c == "!":
+                state.attr_lead = "bang"
+                i += 1
+                continue
+            if c == "[":
+                state.attr_depth = 1
+                state.attr_lead = ""
+                i += 1
+                continue
+            state.attr_lead = ""
         if state.attr_depth:
             if c == "[":
                 state.attr_depth += 1
@@ -154,11 +171,14 @@ def _scan(text: str, state: _State) -> int:
             i += 1
             continue
         if c == "#":
-            # `#[...]` and `#![...]`. Leave the expression position as it was.
+            # `#[...]` and `#![...]`, including a newline before `[`.
+            # Leave the expression position as it was.
             k = i + 1
             while k < length and text[k].isspace():
                 k += 1
+            bang = False
             if k < length and text[k] == "!":
+                bang = True
                 k += 1
                 while k < length and text[k].isspace():
                     k += 1
@@ -166,6 +186,12 @@ def _scan(text: str, state: _State) -> int:
                 state.attr_depth = 1
                 i = k + 1
                 continue
+            if k >= length:
+                state.attr_lead = "bang" if bang else "hash"
+                i = length
+                continue
+            i += 1
+            continue
         if c.isspace():
             i += 1
             continue
