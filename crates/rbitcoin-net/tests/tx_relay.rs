@@ -9546,7 +9546,7 @@ fn pool_settle_waits_inside_a_blocking_region() {
     let bg = Arc::clone(&mp);
     let rt = named_tokio_rt();
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-    let join = rt.spawn(async move {
+    let join = rt.spawn_blocking(move || {
         let _region = rbitcoin_net::reactor::BlockingRegion::enter();
         started_tx.send(()).unwrap();
         pool_settle(Some(&bg))
@@ -9594,7 +9594,7 @@ fn orphan_write_skips_the_reactor_when_the_lock_is_busy() {
         "a reactor worker must not wait on a held mempool write"
     );
     let bg = Arc::clone(&mp);
-    let waited = rt.spawn(async move {
+    let waited = rt.spawn_blocking(move || {
         let _region = rbitcoin_net::reactor::BlockingRegion::enter();
         bg.orphan_write(|_| 1)
     });
