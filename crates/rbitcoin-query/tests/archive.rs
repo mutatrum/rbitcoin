@@ -1301,8 +1301,9 @@ fn wire_counts_come_from_the_tx_record() {
     );
     let rows = commit_input_edge_rows(&plan).expect("edges from the stored input count");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].len(), 1);
-    assert!(rows[0][0].parent.is_null());
+    assert_eq!(rows.counts, vec![1]);
+    assert_eq!(rows.edges.len(), 1);
+    assert!(rows.edges[0].parent.is_null());
 }
 
 /// Prune mode serves confirmed script bytes from the append cache.

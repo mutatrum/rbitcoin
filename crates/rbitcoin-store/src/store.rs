@@ -1472,7 +1472,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
-    /// Class A append. `input_edges[i]` is one [`crate::InputEdge`] per vin.
+    /// Class A append. `input_edges` holds flattened [`crate::InputEdge`] rows.
     /// `encode_in` writes `seqsigwit` for that row.
     pub fn put_tx_pins_encoded<P: crate::tx_table::PackedCreate>(
         &self,
@@ -1480,7 +1480,7 @@ impl Store {
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
         encode_in: impl FnMut(usize, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {

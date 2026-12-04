@@ -400,25 +400,28 @@ pub fn edges_from_seqsigwit_ranges(
 }
 
 #[doc(hidden)]
+#[inline]
+pub fn input_edge_of(inp: &InputRecord) -> crate::input::InputEdge {
+    match inp.parent() {
+        InputParent::Coinbase => crate::input::InputEdge::coinbase(),
+        InputParent::Prevout { create_fk, vout } => crate::input::InputEdge {
+            parent: create_fk,
+            vout,
+        },
+        // Edges not applied yet. Same bytes the old `(NULL, 0)` pair wrote.
+        InputParent::Unstamped => crate::input::InputEdge {
+            parent: Fk::NULL,
+            vout: 0,
+        },
+        InputParent::Unlinked { vout } => crate::input::InputEdge {
+            parent: Fk::NULL,
+            vout,
+        },
+    }
+}
+
 pub fn input_edges(ins: &[InputRecord]) -> Vec<crate::input::InputEdge> {
-    ins.iter()
-        .map(|inp| match inp.parent() {
-            InputParent::Coinbase => crate::input::InputEdge::coinbase(),
-            InputParent::Prevout { create_fk, vout } => crate::input::InputEdge {
-                parent: create_fk,
-                vout,
-            },
-            // Edges not applied yet. Same bytes the old `(NULL, 0)` pair wrote.
-            InputParent::Unstamped => crate::input::InputEdge {
-                parent: Fk::NULL,
-                vout: 0,
-            },
-            InputParent::Unlinked { vout } => crate::input::InputEdge {
-                parent: Fk::NULL,
-                vout,
-            },
-        })
-        .collect()
+    ins.iter().map(input_edge_of).collect()
 }
 
 #[doc(hidden)]
@@ -471,12 +474,26 @@ impl OutputRecord {
 
     /// Same bytes as [`Self::encode_into`] for an unspent `(value, script)` pair.
     pub fn encode_unspent_into(value: u64, script: &[u8], out: &mut Vec<u8>) {
+        Self::encode_unspent_into_secret(value, script, out, None);
+    }
+
+    /// Encode one unspent `(value, script)` pair and XOR its script payload in one pass.
+    pub fn encode_unspent_into_secret(
+        value: u64,
+        script: &[u8],
+        out: &mut Vec<u8>,
+        secret: Option<&crate::store_secret::StoreSecret>,
+    ) {
         let flags_at = out.len();
         out.push(0);
         let (exp, mantissa) = amount_exp_mantissa(value);
         write_uleb128(out, mantissa);
+        let payload_at = out.len();
         let kind = encode_script_kind_v17(script, out);
         out[flags_at] = DisjointBits::place_above(u64::from(kind), u64::from(exp), 4) as u8;
+        if let Some(sec) = secret {
+            packed::xor_script_kind_v17_payload(kind, &mut out[payload_at..], sec);
+        }
     }
 
     /// Capacity upper bound matching [`Self::encoded_len`] without an [`OutputRecord`].
@@ -510,9 +527,17 @@ impl OutputRecord {
         off += n;
         let used = script_kind_v17_disk_used(kind, &buf[off..])?;
         let script = if let Some(sec) = secret {
-            let mut payload = buf[off..off + used].to_vec();
-            packed::xor_script_kind_v17_payload(kind, &mut payload, sec);
-            decode_script_kind_v17(kind, &payload)?.0
+            if used <= 64 {
+                let mut stack = [0u8; 64];
+                let payload = &mut stack[..used];
+                payload.copy_from_slice(&buf[off..off + used]);
+                packed::xor_script_kind_v17_payload(kind, payload, sec);
+                decode_script_kind_v17(kind, payload)?.0
+            } else {
+                let mut payload = buf[off..off + used].to_vec();
+                packed::xor_script_kind_v17_payload(kind, &mut payload, sec);
+                decode_script_kind_v17(kind, &payload)?.0
+            }
         } else {
             decode_script_kind_v17(kind, &buf[off..])?.0
         };
@@ -3593,35 +3618,41 @@ impl TxTable {
         header_ranges: &[(Fk, Fk, u32)],
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         let pins: Vec<&P> = items.iter().map(|(pin, _)| pin).collect();
-        let edges: Vec<Vec<crate::input::InputEdge>> =
-            items.iter().map(|(_, ins)| input_edges(ins)).collect();
+        let total_edges: usize = items.iter().map(|(_, ins)| ins.len()).sum();
+        let mut flat = crate::input::FlatInputEdges::with_capacity(items.len(), total_edges);
+        for (_, ins) in items {
+            let n = u16::try_from(ins.len()).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            flat.counts.push(n);
+            for inp in ins {
+                flat.edges.push(input_edge_of(inp));
+            }
+        }
         let est_seqsigwit: usize = items
             .iter()
             .map(|(_, ins)| 16 + ins.iter().map(|i| i.encoded_len()).sum::<usize>())
             .sum();
-        let secret = self.secret.clone();
         self.put_pins_with_edges(
             &pins,
             index,
             txstat,
             header_ranges,
-            &edges,
+            &flat,
             est_seqsigwit,
-            |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&secret)),
+            |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&self.secret)),
         )
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
-    /// Class A append from pins. `input_edges[i]` is `(parent_fk, vout)` per vin.
-    /// A null parent is coinbase (`vout` ignored). `encode_in` writes that row's
-    /// `seqsigwit` bytes, XOR included when a secret applies.
+    /// Class A append from pins. `input_edges` holds flattened `(parent_fk, vout)`
+    /// rows for each pin. A null parent is coinbase (`vout` ignored). `encode_in`
+    /// writes that row's `seqsigwit` bytes, XOR included when a secret applies.
     pub fn put_pins_encoded<P: PackedCreate>(
         &self,
         pins: &[&P],
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
         encode_in: impl FnMut(usize, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
@@ -3644,7 +3675,7 @@ impl TxTable {
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
         encode_in: impl FnMut(usize, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
@@ -3694,7 +3725,7 @@ impl TxTable {
             let tails = self.txstat.append_batch(base, txstat)?;
             self.txstat
                 .put_overflows_for_headers(header_ranges, &tails)?;
-            self.input.append(input_edges)?;
+            self.input.append_flat(input_edges)?;
             Ok((fks, loc))
         })?;
         self.settle(base, pins.len());

@@ -21,11 +21,7 @@ pub fn encode_unspent_output_into_secret(
     out: &mut Vec<u8>,
     secret: Option<&crate::store_secret::StoreSecret>,
 ) {
-    let start = out.len();
-    OutputRecord::encode_unspent_into(value, script, out);
-    if let Some(sec) = secret {
-        xor_script_region_in_output(out, start, sec);
-    }
+    OutputRecord::encode_unspent_into_secret(value, script, out, secret);
 }
 
 /// Class A append pin: tx meta + outs (records or encode-from-wire).
@@ -356,6 +352,25 @@ pub fn encode_seqsigwit_input<'a>(
     witness: impl ExactSizeIterator<Item = &'a [u8]>,
     out: &mut Vec<u8>,
 ) {
+    encode_wire_seqsigwit_input(sequence, script_sig, witness, out, None);
+}
+
+/// Capacity upper bound matching [`InputRecord::encoded_len`] (not byte-exact).
+pub fn seqsigwit_input_len_upper(
+    script_len: usize,
+    witness_item_lens: impl Iterator<Item = usize>,
+) -> usize {
+    1 + 8 + 9 + 4 + 9 + script_len + 9 + witness_item_lens.map(|n| 9 + n).sum::<usize>()
+}
+
+/// One `seqsigwit` input from wire slices, XOR included in one pass when `secret` is set.
+pub fn encode_wire_seqsigwit_input<'a>(
+    sequence: u32,
+    script_sig: &[u8],
+    witness: impl ExactSizeIterator<Item = &'a [u8]>,
+    out: &mut Vec<u8>,
+    secret: Option<&crate::store_secret::StoreSecret>,
+) {
     let mut flags = input_flags::PREV_ON_INPUTS;
     if sequence == u32::MAX {
         flags |= input_flags::SEQ_FINAL;
@@ -372,37 +387,22 @@ pub fn encode_seqsigwit_input<'a>(
     }
     if flags & input_flags::EMPTY_SCRIPT == 0 {
         write_compact_size(out, script_sig.len() as u64);
+        let at = out.len();
         out.extend_from_slice(script_sig);
+        if let Some(sec) = secret {
+            sec.xor_bytes(0, &mut out[at..]);
+        }
     }
     if flags & input_flags::EMPTY_WITNESS == 0 {
         write_compact_size(out, witness.len() as u64);
-        for item in witness {
+        for (wi, item) in witness.enumerate() {
             write_compact_size(out, item.len() as u64);
+            let at = out.len();
             out.extend_from_slice(item);
+            if let Some(sec) = secret {
+                sec.xor_bytes(u64::from(wi as u32).saturating_add(1) << 16, &mut out[at..]);
+            }
         }
-    }
-}
-
-/// Capacity upper bound matching [`InputRecord::encoded_len`] (not byte-exact).
-pub fn seqsigwit_input_len_upper(
-    script_len: usize,
-    witness_item_lens: impl Iterator<Item = usize>,
-) -> usize {
-    1 + 8 + 9 + 4 + 9 + script_len + 9 + witness_item_lens.map(|n| 9 + n).sum::<usize>()
-}
-
-/// One `seqsigwit` input from wire slices, XOR included when `secret` is set.
-pub fn encode_wire_seqsigwit_input<'a>(
-    sequence: u32,
-    script_sig: &[u8],
-    witness: impl ExactSizeIterator<Item = &'a [u8]>,
-    out: &mut Vec<u8>,
-    secret: Option<&crate::store_secret::StoreSecret>,
-) {
-    let start = out.len();
-    encode_seqsigwit_input(sequence, script_sig, witness, out);
-    if let Some(sec) = secret {
-        xor_script_regions_in_input(out, start, sec);
     }
 }
 
@@ -413,11 +413,13 @@ pub fn encode_input_run_secret(
     secret: Option<&crate::store_secret::StoreSecret>,
 ) {
     for r in recs {
-        let start = out.len();
-        r.encode_into(out);
-        if let Some(sec) = secret {
-            xor_script_regions_in_input(out, start, sec);
-        }
+        encode_wire_seqsigwit_input(
+            r.sequence,
+            &r.script_sig,
+            r.witness.iter().map(Vec::as_slice),
+            out,
+            secret,
+        );
     }
 }
 

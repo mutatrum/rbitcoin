@@ -92,6 +92,8 @@ pub struct SegmentedTxHead {
     pub write: Mutex<()>,
     /// Background seal of the previous open segment (not joined on insert).
     pub seal_rx: Mutex<Option<Receiver<Result<SealPublish, StoreError>>>>,
+    /// True when open-tail inserts advanced `count` past the last persisted `meta`.
+    meta_dirty: AtomicBool,
 }
 
 #[cfg(debug_assertions)]
@@ -131,6 +133,7 @@ impl SegmentedTxHead {
             next_file_id: AtomicU32::new(0),
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
         })
     }
 
@@ -291,6 +294,7 @@ impl SegmentedTxHead {
             max_keys,
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
         })
     }
 
@@ -562,6 +566,7 @@ impl SegmentedTxHead {
                 .ok_or(StoreError::Corrupt("tx.head insert: open missing OA"))?
                 .insert_many_in_place(batch)?;
             last.count.fetch_max(max_rel, Ordering::Relaxed);
+            self.meta_dirty.store(true, Ordering::Release);
             i += take;
 
             if max_rel >= self.max_keys {
@@ -1280,7 +1285,9 @@ impl SegmentedTxHead {
                 )
             })
             .collect();
-        write_meta(&self.dir, self.layout.bits, &descs)
+        write_meta(&self.dir, self.layout.bits, &descs)?;
+        self.meta_dirty.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -1290,8 +1297,10 @@ impl Drop for SegmentedTxHead {
         let _ = self.wait_seal_locked();
         match self.snapshot_open_heads_locked() {
             Ok(true) => {
-                if let Err(e) = self.persist_meta_locked() {
-                    rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
+                if self.meta_dirty.load(Ordering::Acquire) {
+                    if let Err(e) = self.persist_meta_locked() {
+                        rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
+                    }
                 }
             }
             Ok(false) => {}

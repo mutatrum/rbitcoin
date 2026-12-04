@@ -454,3 +454,31 @@ fn staged_rows_publish_only_after_their_sync() {
         vec![InputEdge::coinbase()]
     );
 }
+
+#[test]
+fn append_flat_roundtrips_and_rejects_mismatched_counts() {
+    let dir = TempDir::labeled("input-flat").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let mut flat = rbitcoin_store::FlatInputEdges::with_capacity(3, 4);
+    assert!(flat.is_empty());
+    flat.counts.extend_from_slice(&[1, 0, 3]);
+    flat.edges
+        .extend_from_slice(&[InputEdge::coinbase(), edge(1, 0), edge(1, 1), edge(2, 5)]);
+    assert_eq!(flat.len(), 3);
+    t.append_flat(&flat).unwrap();
+    assert_eq!(
+        t.edges(Fk(1)).unwrap().unwrap(),
+        vec![InputEdge::coinbase()]
+    );
+    assert_eq!(t.edges(Fk(2)).unwrap(), None);
+    assert_eq!(
+        t.edges(Fk(3)).unwrap().unwrap(),
+        vec![edge(1, 0), edge(1, 1), edge(2, 5)]
+    );
+
+    let bad = rbitcoin_store::FlatInputEdges {
+        counts: vec![2],
+        edges: vec![edge(1, 0)],
+    };
+    assert!(t.append_flat(&bad).is_err());
+}

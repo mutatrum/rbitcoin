@@ -86,6 +86,33 @@ pub struct Input {
     pub body_end: AtomicU64,
 }
 
+/// Flattened per-tx [`InputEdge`] batch (two buffers per batch instead of one
+/// `Vec<InputEdge>` allocation per transaction).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlatInputEdges {
+    pub counts: Vec<u16>,
+    pub edges: Vec<InputEdge>,
+}
+
+impl FlatInputEdges {
+    pub fn with_capacity(txs: usize, edges: usize) -> Self {
+        Self {
+            counts: Vec::with_capacity(txs),
+            edges: Vec::with_capacity(edges),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+}
+
 impl Input {
     pub fn flush(&self) -> Result<(), StoreError> {
         self.loc.flush()?;
@@ -278,6 +305,11 @@ impl Input {
         self.write_rows(txs, true)
     }
 
+    /// Append flattened per-tx input edge rows without per-tx `Vec` allocations.
+    pub fn append_flat(&self, batch: &FlatInputEdges) -> Result<(), StoreError> {
+        self.write_packed(&batch.counts, &batch.edges, true)
+    }
+
     /// [`Self::append`] that moves only the RAM lengths. Readers see the rows.
     /// The headers keep their durable lengths until [`Self::publish_staged`].
     ///
@@ -307,6 +339,26 @@ impl Input {
     }
 
     fn write_rows(&self, txs: &[Vec<InputEdge>], publish: bool) -> Result<(), StoreError> {
+        if txs.is_empty() {
+            return Ok(());
+        }
+        let total: usize = txs.iter().map(Vec::len).sum();
+        let mut counts = Vec::with_capacity(txs.len());
+        let mut edges = Vec::with_capacity(total);
+        for row in txs {
+            let n = u16::try_from(row.len()).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            counts.push(n);
+            edges.extend_from_slice(row);
+        }
+        self.write_packed(&counts, &edges, publish)
+    }
+
+    fn write_packed(
+        &self,
+        counts: &[u16],
+        edges: &[InputEdge],
+        publish: bool,
+    ) -> Result<(), StoreError> {
         let put = |file: &TableFile, at: u64, bytes: &[u8]| -> Result<(), StoreError> {
             if publish {
                 return file.write_at(at, bytes);
@@ -316,24 +368,27 @@ impl Input {
             let _ = file.publish_end(at + bytes.len() as u64, false);
             Ok(())
         };
-        if txs.is_empty() {
+        if counts.is_empty() {
             return Ok(());
         }
+        let expected_edges: usize = counts.iter().map(|&n| usize::from(n)).sum();
+        if expected_edges != edges.len() {
+            return Err(StoreError::Corrupt("input edge flat batch length"));
+        }
         let base = self.count.load(Ordering::Acquire);
-        let mut loc_bytes = Vec::with_capacity(txs.len() * 2);
-        let mut body_bytes = Vec::new();
+        let mut loc_bytes = Vec::with_capacity(counts.len() * 2);
+        let mut body_bytes = Vec::with_capacity(edges.len() * REC_LEN as usize);
         let mut new_offs: Vec<(u64, u64)> = Vec::new();
         let mut body_at = self.body_end.load(Ordering::Acquire);
-        for (i, edges) in txs.iter().enumerate() {
-            if edges.len() > usize::from(u16::MAX) {
-                return Err(StoreError::Corrupt("input n_in"));
-            }
-            let n_in = edges.len() as u16;
+        let mut edge_at = 0usize;
+        for (i, &n_in) in counts.iter().enumerate() {
             let fk = base + 1 + i as u64;
             loc_bytes.extend_from_slice(&n_in.to_le_bytes());
-            for edge in edges {
+            let end = edge_at + usize::from(n_in);
+            for edge in &edges[edge_at..end] {
                 body_bytes.extend_from_slice(&edge.pack()?);
             }
+            edge_at = end;
             body_at = body_at.saturating_add(u64::from(n_in) * REC_LEN);
             if fk.is_multiple_of(LOC_WINDOW) {
                 new_offs.push((fk / LOC_WINDOW - 1, body_at));
@@ -369,7 +424,8 @@ impl Input {
             }
         }
         self.body_end.store(body_at, Ordering::Release);
-        self.count.store(base + txs.len() as u64, Ordering::Release);
+        self.count
+            .store(base + counts.len() as u64, Ordering::Release);
         Ok(())
     }
 

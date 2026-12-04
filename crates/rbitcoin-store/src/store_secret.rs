@@ -26,10 +26,43 @@ pub const SECRET_FILE: &str = "store.secret";
 /// Raw secret length (bytes).
 pub const SECRET_LEN: usize = 32;
 
+const STREAM0_LEN: usize = 256;
+const STREAM_WIT_LEN: usize = 128;
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn build_stream<const N: usize>(bytes: &[u8; SECRET_LEN], start_off: u64) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut product = start_off.wrapping_mul(GOLDEN);
+    let mut at = (start_off as usize) & (SECRET_LEN - 1);
+    for b in &mut out {
+        *b = bytes[at] ^ ((product >> 56) as u8);
+        product = product.wrapping_add(GOLDEN);
+        at = (at + 1) & (SECRET_LEN - 1);
+    }
+    out
+}
+
+#[inline]
+fn xor_slices_u64(dst: &mut [u8], key: &[u8]) {
+    debug_assert_eq!(dst.len(), key.len());
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    let (k_chunks, k_rem) = key.as_chunks::<8>();
+    for (dc, kc) in d_chunks.iter_mut().zip(k_chunks.iter()) {
+        let v = u64::from_ne_bytes(*dc) ^ u64::from_ne_bytes(*kc);
+        *dc = v.to_ne_bytes();
+    }
+    for (db, &kb) in d_rem.iter_mut().zip(k_rem.iter()) {
+        *db ^= kb;
+    }
+}
+
 /// Process-owned datadir secret (clone cheaply via Arc at higher layers).
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoreSecret {
     pub bytes: [u8; SECRET_LEN],
+    stream0: [u8; STREAM0_LEN],
+    stream_w0: [u8; STREAM_WIT_LEN],
+    stream_w1: [u8; STREAM_WIT_LEN],
 }
 
 impl std::fmt::Debug for StoreSecret {
@@ -47,12 +80,17 @@ impl StoreSecret {
         if bytes.iter().all(|&b| b == 0) {
             bytes[0] = 1;
         }
-        Self { bytes }
+        Self::from_bytes(bytes)
     }
 
     /// Fixed secret for unit tests (not for production create).
     pub fn from_bytes(bytes: [u8; SECRET_LEN]) -> Self {
-        Self { bytes }
+        Self {
+            bytes,
+            stream0: build_stream(&bytes, 0),
+            stream_w0: build_stream(&bytes, 1 << 16),
+            stream_w1: build_stream(&bytes, 2 << 16),
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8; SECRET_LEN] {
@@ -95,7 +133,7 @@ impl StoreSecret {
             }
             Err(e) => return Err(StoreError::io(&path, e)),
         }
-        Ok(Self { bytes })
+        Ok(Self::from_bytes(bytes))
     }
 
     /// Load an existing secret, or generate and write one on datadir create.
@@ -137,13 +175,45 @@ impl StoreSecret {
     /// byte; both wrap at 2^64, as the offset does.
     #[inline]
     pub fn xor_bytes(&self, start_off: u64, buf: &mut [u8]) {
-        const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut product = start_off.wrapping_mul(GOLDEN);
-        let mut at = (start_off as usize) % SECRET_LEN;
-        for b in buf.iter_mut() {
+        let len = buf.len();
+        if len == 0 {
+            return;
+        }
+        let mut off = 0usize;
+        match start_off {
+            0 => {
+                let n = len.min(STREAM0_LEN);
+                xor_slices_u64(&mut buf[..n], &self.stream0[..n]);
+                if n == len {
+                    return;
+                }
+                off = n;
+            }
+            0x1_0000 => {
+                let n = len.min(STREAM_WIT_LEN);
+                xor_slices_u64(&mut buf[..n], &self.stream_w0[..n]);
+                if n == len {
+                    return;
+                }
+                off = n;
+            }
+            0x2_0000 => {
+                let n = len.min(STREAM_WIT_LEN);
+                xor_slices_u64(&mut buf[..n], &self.stream_w1[..n]);
+                if n == len {
+                    return;
+                }
+                off = n;
+            }
+            _ => {}
+        }
+        let cur_off = start_off.wrapping_add(off as u64);
+        let mut product = cur_off.wrapping_mul(GOLDEN);
+        let mut at = (cur_off as usize) & (SECRET_LEN - 1);
+        for b in &mut buf[off..] {
             *b ^= self.bytes[at] ^ ((product >> 56) as u8);
             product = product.wrapping_add(GOLDEN);
-            at = (at + 1) % SECRET_LEN;
+            at = (at + 1) & (SECRET_LEN - 1);
         }
     }
 
