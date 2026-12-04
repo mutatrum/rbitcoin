@@ -1693,14 +1693,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             } else if esplora_due {
                 either_due = true;
             }
-            let mut sh_covered = false;
-            if !config.shindex {
-                sh_covered = true;
-            } else if node.hub.query.sh_is_tip_ready() {
-                sh_covered = true;
-            }
             if either_due {
-                if wallet_listeners_ready(&node.hub, || sh_covered) {
+                if wallet_listeners_ready(
+                    node.hub.meets_minimum_chain_work(),
+                    config.shindex,
+                    || node.hub.query.sh_is_tip_ready(),
+                ) {
                     let mut electrum_bound = None;
                     let mut esplora_bound = None;
                     if electrum_due {
@@ -3341,8 +3339,18 @@ pub async fn sync_tx_relay(
     Ok(())
 }
 
-fn wallet_listeners_ready(hub: &ChainHub, sh_tip_ready: impl FnOnce() -> bool) -> bool {
-    if hub.meets_minimum_chain_work() {
+/// Work floor first. The scripthash read runs only after that, and only
+/// when the index is on, so a tip move cannot pair an old cover with new work.
+#[doc(hidden)]
+pub fn wallet_listeners_ready(
+    meets_work: bool,
+    shindex: bool,
+    sh_tip_ready: impl FnOnce() -> bool,
+) -> bool {
+    if meets_work {
+        if !shindex {
+            return true;
+        }
         if sh_tip_ready() {
             return true;
         }
@@ -3375,7 +3383,7 @@ pub async fn start_electrum_if_ready(
     let Some(addr) = addr else {
         return Ok((Vec::new(), None, onion_tcp));
     };
-    if !wallet_listeners_ready(hub, || sh_tip_ready) {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
         return Ok((Vec::new(), None, onion_tcp));
     }
     if shutdown.requested() {
@@ -3442,7 +3450,7 @@ pub async fn start_esplora_if_ready(
     let Some(listen) = listen else {
         return Ok(Vec::new());
     };
-    if !wallet_listeners_ready(&hub, || sh_tip_ready) {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
         return Ok(Vec::new());
     }
     if shutdown.requested() {

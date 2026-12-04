@@ -16,6 +16,27 @@ fn tiny_regtest(dir: impl AsRef<std::path::Path>) -> NodeConfig {
         .with_tiny_heads()
 }
 
+/// The index read happens after the work floor, and never when the index is off.
+#[test]
+fn scripthash_read_waits_until_min_chain_work() {
+    let mut reads = 0;
+    assert!(!wallet_listeners_ready(false, true, || {
+        reads += 1;
+        true
+    }));
+    assert_eq!(reads, 0);
+    assert!(!wallet_listeners_ready(true, true, || {
+        reads += 1;
+        false
+    }));
+    assert_eq!(reads, 1);
+    assert!(wallet_listeners_ready(true, false, || {
+        reads += 1;
+        false
+    }));
+    assert_eq!(reads, 1);
+}
+
 /// `--sh-index` off still binds Electrum/Esplora. Address methods fail
 /// closed inside the servers; the listeners themselves are not the gate.
 #[test]
