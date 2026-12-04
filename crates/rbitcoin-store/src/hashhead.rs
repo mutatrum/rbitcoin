@@ -954,7 +954,58 @@ pub struct CachedChunk {
     /// First slot index covered by `data`.
     pub base_slot: u64,
     pub data: Vec<u8>,
-    pub dirty: bool,
+    /// Bitmask of modified slots within `0..SLOTS_PER_CHUNK` (`u128` covers all 128).
+    pub dirty_slots: u128,
+}
+
+impl CachedChunk {
+    #[inline]
+    fn mark_slot_dirty(&mut self, rel_slot: usize) {
+        debug_assert!(rel_slot < SLOTS_PER_CHUNK as usize);
+        self.dirty_slots |= 1u128 << rel_slot;
+    }
+
+    #[inline]
+    fn is_dirty(&self) -> bool {
+        self.dirty_slots != 0
+    }
+
+    /// Iterate contiguous `(rel_start_slot, run_len)` runs of modified slots.
+    fn for_each_dirty_run(&self, mut f: impl FnMut(u64, u64)) {
+        let mut mask = self.dirty_slots;
+        while mask != 0 {
+            let start = mask.trailing_zeros();
+            let shifted = mask >> start;
+            let run = (!shifted).trailing_zeros();
+            f(u64::from(start), u64::from(run));
+            let clear = if run >= 128 {
+                u128::MAX
+            } else {
+                ((1u128 << run) - 1) << start
+            };
+            mask &= !clear;
+        }
+    }
+
+    /// Sorted unique 4 KiB page offsets touched by dirty slots in this chunk.
+    #[doc(hidden)]
+    pub fn dirty_slot_pages(&self) -> Vec<u64> {
+        let mut pages = Vec::new();
+        self.for_each_dirty_run(|start, run| {
+            let off = HashHead::slot_file_off(self.base_slot + start);
+            let len = run * SLOT_SIZE as u64;
+            let first = (off / PAGE) * PAGE;
+            let last = ((off + len - 1) / PAGE) * PAGE;
+            let mut block = first;
+            while block <= last {
+                pages.push(block);
+                block += PAGE;
+            }
+        });
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
 }
 
 impl<'a> SlotPageCache<'a> {
@@ -1044,10 +1095,11 @@ impl<'a> SlotPageCache<'a> {
     #[doc(hidden)]
     pub fn write_slot(&mut self, slot: u64, key: &HeadKey, packed: u64) -> Result<(), StoreError> {
         let chunk = self.ensure_chunk(slot)?;
-        let rel = ((slot - chunk.base_slot) as usize) * SLOT_SIZE;
+        let rel_slot = (slot - chunk.base_slot) as usize;
+        let rel = rel_slot * SLOT_SIZE;
         chunk.data[rel..rel + HEAD_KEY_LEN].copy_from_slice(key);
         chunk.data[rel + HEAD_KEY_LEN..rel + SLOT_SIZE].copy_from_slice(&packed.to_le_bytes());
-        chunk.dirty = true;
+        chunk.mark_slot_dirty(rel_slot);
         Ok(())
     }
 
@@ -1069,7 +1121,7 @@ impl<'a> SlotPageCache<'a> {
                 CachedChunk {
                     base_slot,
                     data,
-                    dirty: false,
+                    dirty_slots: 0,
                 },
             );
         }
@@ -1135,7 +1187,7 @@ impl<'a> SlotPageCache<'a> {
                 CachedChunk {
                     base_slot,
                     data,
-                    dirty: false,
+                    dirty_slots: 0,
                 },
             );
         }
@@ -1145,16 +1197,18 @@ impl<'a> SlotPageCache<'a> {
     #[doc(hidden)]
     pub fn flush(&mut self) -> Result<(), StoreError> {
         let mut page_offs: Vec<u64> = Vec::new();
-        for chunk in self.chunks.values().filter(|chunk| chunk.dirty) {
-            let off = HashHead::slot_file_off(chunk.base_slot);
-            let len = chunk.data.len() as u64;
-            let first = (off / PAGE) * PAGE;
-            let last = ((off + len - 1) / PAGE) * PAGE;
-            let mut block = first;
-            while block <= last {
-                page_offs.push(block);
-                block += PAGE;
-            }
+        for chunk in self.chunks.values().filter(|chunk| chunk.is_dirty()) {
+            chunk.for_each_dirty_run(|start, run| {
+                let off = HashHead::slot_file_off(chunk.base_slot + start);
+                let len = run * SLOT_SIZE as u64;
+                let first = (off / PAGE) * PAGE;
+                let last = ((off + len - 1) / PAGE) * PAGE;
+                let mut block = first;
+                while block <= last {
+                    page_offs.push(block);
+                    block += PAGE;
+                }
+            });
         }
         page_offs.sort_unstable();
         page_offs.dedup();
@@ -1189,18 +1243,22 @@ impl<'a> SlotPageCache<'a> {
                 }
             }
             drop(ops);
-            for chunk in self.chunks.values().filter(|chunk| chunk.dirty) {
-                let off = HashHead::slot_file_off(chunk.base_slot);
-                let len = chunk.data.len() as u64;
-                let first = (off / PAGE) * PAGE;
-                let last = ((off + len - 1) / PAGE) * PAGE;
-                let mut block = first;
-                while block <= last {
-                    if let Ok(idx) = head_pages.binary_search_by_key(&block, |(p, _)| *p) {
-                        overlay_bytes(&mut head_pages[idx].1, block, off, &chunk.data);
+            for chunk in self.chunks.values().filter(|chunk| chunk.is_dirty()) {
+                chunk.for_each_dirty_run(|start, run| {
+                    let off = HashHead::slot_file_off(chunk.base_slot + start);
+                    let byte_off = (start as usize) * SLOT_SIZE;
+                    let byte_len = (run as usize) * SLOT_SIZE;
+                    let slice = &chunk.data[byte_off..byte_off + byte_len];
+                    let first = (off / PAGE) * PAGE;
+                    let last = ((off + byte_len as u64 - 1) / PAGE) * PAGE;
+                    let mut block = first;
+                    while block <= last {
+                        if let Ok(idx) = head_pages.binary_search_by_key(&block, |(p, _)| *p) {
+                            overlay_bytes(&mut head_pages[idx].1, block, off, slice);
+                        }
+                        block += PAGE;
                     }
-                    block += PAGE;
-                }
+                });
             }
         }
         self.head.multi.commit_pending()?;
@@ -1215,18 +1273,37 @@ impl<'a> SlotPageCache<'a> {
                 ));
             }
             let mut writes = 0u32;
-            for chunk in self.chunks.values_mut() {
-                if chunk.dirty {
-                    let off = HashHead::slot_file_off(chunk.base_slot);
-                    self.head.file.write_at(off, &chunk.data)?;
+            for chunk in self.chunks.values() {
+                if !chunk.is_dirty() {
+                    continue;
+                }
+                let mut write_err: Option<StoreError> = None;
+                chunk.for_each_dirty_run(|start, run| {
+                    if write_err.is_some() {
+                        return;
+                    }
+                    let off = HashHead::slot_file_off(chunk.base_slot + start);
+                    let byte_off = (start as usize) * SLOT_SIZE;
+                    let byte_len = (run as usize) * SLOT_SIZE;
+                    if let Err(e) = self
+                        .head
+                        .file
+                        .write_at(off, &chunk.data[byte_off..byte_off + byte_len])
+                    {
+                        write_err = Some(e);
+                        return;
+                    }
                     writes = writes.saturating_add(1);
                     #[cfg(debug_assertions)]
                     if writes >= 2 && take_fail_second_write(self.head.file.path()) {
-                        return Err(StoreError::io(
+                        write_err = Some(StoreError::io(
                             self.head.file.path(),
                             std::io::Error::other("injected hash head second-write failure"),
                         ));
                     }
+                });
+                if let Some(e) = write_err {
+                    return Err(e);
                 }
             }
             self.head.clear_head_mark()?;

@@ -114,12 +114,24 @@ fn zero_pages(path: &std::path::Path, pages: &[u64]) {
     file.sync_all().unwrap();
 }
 
-/// Zero the 4 KiB blocks the write covers, computed from the keys, not the sidecar.
+fn slot_pages(slot: u64) -> Vec<u64> {
+    let off = HashHead::slot_file_off(slot);
+    let len = SLOT_SIZE as u64;
+    let first = off & !4095;
+    let last = (off + len - 1) & !4095;
+    let mut pages = vec![first];
+    if last != first {
+        pages.push(last);
+    }
+    pages
+}
+
+/// Zero the 4 KiB blocks the slot write covers, computed from the keys, not the sidecar.
 fn zero_ahead_blocks(path: &std::path::Path, keys: &[[u8; 32]], slots: u64) {
     let mut pages = Vec::new();
     for key in keys {
-        let chunk = HashHead::hash_slot(&head_key_prefix(key), slots) / SLOTS_PER_CHUNK;
-        for page in chunk_pages(chunk, slots) {
+        let slot = HashHead::hash_slot(&head_key_prefix(key), slots);
+        for page in slot_pages(slot) {
             if !pages.contains(&page) {
                 pages.push(page);
             }
@@ -913,5 +925,30 @@ fn insert_many_2000_headers_fits_single_slot_cache_wave() {
     for &(key, fk) in &batch {
         assert_eq!(reopened.get(&key).unwrap(), Some(fk));
     }
+    cleanup_hh(&path);
+}
+
+#[test]
+fn slot_page_cache_dirty_slots_arm_only_touched_pages() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 16_384).unwrap();
+    let mut cache = rbitcoin_store::hashhead::SlotPageCache::new(&h, 16_384);
+    // Pick a chunk whose 3 KiB span crosses a 4 KiB page boundary (chunk 1:
+    // slots 128..256 → offsets 3104..6176, crossing page 4096).
+    let slot_lo = 130u64; // offset 3152..3176 (strictly inside page 0)
+    let key = [0x11u8; 16];
+    cache.write_slot(slot_lo, &key, 42).unwrap();
+    let chunk = cache.chunks.get(&(slot_lo / rbitcoin_store::hashhead::SLOTS_PER_CHUNK)).unwrap();
+    assert_eq!(
+        chunk.dirty_slot_pages(),
+        vec![0],
+        "touching one slot inside page 0 must not arm page 4096 of the same 3 KiB chunk"
+    );
+    cache.flush().unwrap();
+    drop(h);
+    let reopened = HashHead::open(&path).unwrap();
+    let mut full = [0u8; 32];
+    full[..16].copy_from_slice(&key);
+    assert_eq!(reopened.get(&full).unwrap(), None); // key was placed at slot_lo directly
     cleanup_hh(&path);
 }
