@@ -477,8 +477,8 @@ impl Query {
         }
         self.require_pruned_keep_spills()?;
         if is_tip {
-            self.tip_flush_deferred.store(false, Ordering::Release);
             let landed = self.store.flush_class_c_tip()?;
+            self.tip_flush_deferred.store(false, Ordering::Release);
             return Ok(self.sealed_tip.for_prune(before, landed));
         }
         self.tip_flush_deferred.store(false, Ordering::Release);

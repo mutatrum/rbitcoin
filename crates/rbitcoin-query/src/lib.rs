@@ -4791,6 +4791,7 @@ impl Query {
             return Err(StoreError::NotDirectory(self.store.path().to_path_buf()));
         }
         let _commit = self.lock_tip_commit()?;
+        self.require_pruned_keep_spills()?;
         self.store.flush()?;
         self.tip_flush_deferred
             .store(false, AtomicOrdering::Release);

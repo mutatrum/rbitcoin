@@ -1265,6 +1265,15 @@ fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
         q.tip_flush_deferred(),
         "failed deferred seal must keep tip_flush_deferred armed"
     );
+    let ferr = q
+        .flush()
+        .expect_err("Query::flush must refuse to seal while pruned keep spill is missing");
+    assert!(format!("{ferr}").contains("seqsigwit window miss"), "{ferr}");
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    assert!(
+        q.tip_flush_deferred(),
+        "failed Query::flush must keep tip_flush_deferred armed"
+    );
     let derr = q
         .disconnect_tip()
         .expect_err("disconnect must not publish unsealed tip after failed deferred seal");
