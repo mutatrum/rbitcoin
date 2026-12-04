@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 8543,
-  "old_index": 23562,
-  "old_name": "crates/rbitcoin-store/src/tx_table/mod.rs:2710:9: replace TxTable::body_range_batch -> Result<Vec<Option<(u64, u64)>>, StoreError> with Ok(vec![])",
+  "old_index": 23894,
+  "old_name": "crates/rbitcoin-store/src/txid_body.rs:26:53: replace / with %",
   "new_cap_used": true,
   "run_id": "47244156635",
   "new_len": 18425,
   "new_remaining": 9882,
   "old_len": 25454,
-  "old_remaining": 25054,
-  "completed_new": 526,
-  "completed_old": 400
+  "old_remaining": 25122,
+  "completed_new": 0,
+  "completed_old": 332
 }
