@@ -3785,8 +3785,6 @@ pub fn take_unproven_lead_at(
     out
 }
 
-/// The write batch's error carries the batch so the caller can offer it back.
-#[allow(clippy::result_large_err)]
 /// Exact per-block wire byte lengths from precomputed `tx_sizes` when an
 /// archive plan is attached, falling back to `Block::total_size` otherwise.
 fn batch_wire_sizes(batch: &rbitcoin_query::ScriptOkBatch) -> Vec<u64> {
@@ -3860,6 +3858,8 @@ impl Drop for BatchDropReaper {
     }
 }
 
+/// The write batch's error carries the batch so the caller can offer it back.
+#[allow(clippy::result_large_err)]
 fn write_batch_trusted(
     hub: &rbitcoin_net::ChainHub,
     batch: &mut rbitcoin_query::ScriptOkBatch,

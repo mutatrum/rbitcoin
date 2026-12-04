@@ -534,15 +534,15 @@ impl TxStat {
         }
         let start = TXSTAT_BODY_HEADER + base_count * TXSTAT_ENTRY_LEN;
         let total_bytes = rows.len() * TXSTAT_ENTRY_LEN as usize;
-        let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
         let mut tails = Vec::new();
         const PAR_PACK_THRESHOLD: usize = 4096;
         let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
-        if rows.len() >= PAR_PACK_THRESHOLD && par_slots > 1 {
+        let blob: Vec<u8> = if rows.len() >= PAR_PACK_THRESHOLD && par_slots > 1 {
             let step = rows.len().div_ceil(par_slots);
             let active = rows.len().div_ceil(step);
-            let mut rest = &mut blob.spare_capacity_mut()[..total_bytes];
-            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
+            let mut blob = vec![0u8; total_bytes];
+            let mut rest = blob.as_mut_slice();
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
                 Vec::with_capacity(active);
             type TailSlot = std::sync::Mutex<Option<Result<Vec<(u64, Vec<u8>)>, StoreError>>>;
             let mut tail_parts: Vec<TailSlot> = Vec::with_capacity(active);
@@ -569,14 +569,7 @@ impl TxStat {
                     for (local_i, row) in rows[lo..hi].iter().enumerate() {
                         let (cell, tail) = pack_cell(row)?;
                         let off = local_i * TXSTAT_ENTRY_LEN as usize;
-                        // SAFETY: `cell` is 8 initialized bytes; layout matches `MaybeUninit<u8>`.
-                        let cell_uninit = unsafe {
-                            std::slice::from_raw_parts(
-                                cell.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
-                                cell.len(),
-                            )
-                        };
-                        dst[off..off + TXSTAT_ENTRY_LEN as usize].copy_from_slice(cell_uninit);
+                        dst[off..off + TXSTAT_ENTRY_LEN as usize].copy_from_slice(&cell);
                         if let Some(t) = tail {
                             local_tails.push((base_count + 1 + (lo + local_i) as u64, t));
                         }
@@ -593,12 +586,9 @@ impl TxStat {
                     .expect("txstat pack chunk populated")?;
                 tails.append(&mut local);
             }
-            // SAFETY: all `total_bytes` were written across disjoint slices
-            // after every chunk returned `Ok(())`.
-            unsafe {
-                blob.set_len(total_bytes);
-            }
+            blob
         } else {
+            let mut blob = Vec::with_capacity(total_bytes);
             for (i, row) in rows.iter().enumerate() {
                 let (cell, tail) = pack_cell(row)?;
                 blob.extend_from_slice(&cell);
@@ -606,7 +596,8 @@ impl TxStat {
                     tails.push((base_count + 1 + i as u64, t));
                 }
             }
-        }
+            blob
+        };
         // Append-only: under the sector rule committed bytes land unchanged.
         self.body.write_at_pwrite(start, &blob)?;
         let new = base_count + rows.len() as u64;

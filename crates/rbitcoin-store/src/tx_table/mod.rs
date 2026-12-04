@@ -400,6 +400,11 @@ pub fn edges_from_seqsigwit_ranges(
 }
 
 #[doc(hidden)]
+pub fn input_edges(ins: &[InputRecord]) -> Vec<crate::input::InputEdge> {
+    ins.iter().map(input_edge_of).collect()
+}
+
+#[doc(hidden)]
 #[inline]
 pub fn input_edge_of(inp: &InputRecord) -> crate::input::InputEdge {
     match inp.parent() {
@@ -418,10 +423,6 @@ pub fn input_edge_of(inp: &InputRecord) -> crate::input::InputEdge {
             vout,
         },
     }
-}
-
-pub fn input_edges(ins: &[InputRecord]) -> Vec<crate::input::InputEdge> {
-    ins.iter().map(input_edge_of).collect()
 }
 
 #[doc(hidden)]

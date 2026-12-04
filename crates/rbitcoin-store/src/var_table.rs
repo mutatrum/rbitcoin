@@ -519,7 +519,6 @@ fn assemble_prepared_chunks(
         (buf, end)
     } else {
         let total_len: usize = encoded.iter().map(|(b, _)| b.len()).sum();
-        let mut blob: Vec<u8> = Vec::with_capacity(total_len);
         let mut offset = start;
         let mut chunk_lens = Vec::with_capacity(encoded.len());
         for (buf, rel_starts) in &encoded {
@@ -531,11 +530,12 @@ fn assemble_prepared_chunks(
             chunk_lens.push(buf.len());
         }
         const PAR_COPY_THRESHOLD: usize = 512 * 1024;
-        if total_len >= PAR_COPY_THRESHOLD
+        let blob: Vec<u8> = if total_len >= PAR_COPY_THRESHOLD
             && rbitcoin_primitives::aux_pool::effective_worker_count() > 0
         {
-            let mut rest = &mut blob.spare_capacity_mut()[..total_len];
-            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
+            let mut blob = vec![0u8; total_len];
+            let mut rest = blob.as_mut_slice();
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
                 Vec::with_capacity(encoded.len());
             for &len in &chunk_lens {
                 let (head, tail) = rest.split_at_mut(len);
@@ -548,28 +548,17 @@ fn assemble_prepared_chunks(
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
-                    let src = &encoded[c].0;
-                    // SAFETY: `src` is valid initialized bytes of length `dst.len()`;
-                    // casting `&[u8]` to `&[MaybeUninit<u8>]` preserves layout.
-                    let src_uninit = unsafe {
-                        std::slice::from_raw_parts(
-                            src.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
-                            src.len(),
-                        )
-                    };
-                    dst.copy_from_slice(src_uninit);
+                    dst.copy_from_slice(&encoded[c].0);
                 }
             });
-            // SAFETY: every disjoint slice covering `0..total_len` was initialized
-            // by `copy_from_slice` before `for_each_index` returned.
-            unsafe {
-                blob.set_len(total_len);
-            }
+            blob
         } else {
+            let mut blob = Vec::with_capacity(total_len);
             for (buf, _) in encoded {
                 blob.extend_from_slice(&buf);
             }
-        }
+            blob
+        };
         (blob, offset)
     };
     let fks: Vec<Fk> = (0..n).map(|i| Fk(base_count + 1 + i as u64)).collect();
