@@ -4464,3 +4464,138 @@ MISSED   crates/rbitcoin-store/src/store.rs:842:19: replace || with && in Store:
 MISSED   crates/rbitcoin-store/src/store.rs:1109:9: replace Store::prune_seqsigwit_mode -> bool with true in 3s build + 6s test
 MISSED   crates/rbitcoin-store/src/store.rs:1109:9: replace Store::prune_seqsigwit_mode -> bool with false in 3s build + 6s test
 MISSED   crates/rbitcoin-store/src/store.rs:1164:9: replace Store::clear_durable_seqsigwit -> Result<(), StoreError> with Ok(()) in 3s build + 6s test
+# 47244156635 1 7fbd3cf3c9ed2ff746d93be3346a704f3ba41f79
+MISSED   crates/rbitcoin-net/src/parent_req.rs:727:61: replace > with >= in ParentTracker::release_waiters in 87s build + 55s test
+MISSED   crates/rbitcoin-node/src/cli.rs:188:24: replace || with && in merge_external_endpoints in 72s build + 20s test
+MISSED   crates/rbitcoin-node/src/config.rs:384:9: replace NodeEnv::from_env -> Result<Self, NodeError> with Ok(Default::default()) in 72s build + 20s test
+MISSED   crates/rbitcoin-node/src/health.rs:268:17: replace run_health::<impl Drop for StopConns>::drop with () in 72s build + 20s test
+MISSED   crates/rbitcoin-node/src/health.rs:277:40: delete ! in run_health in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:113:75: replace | with ^ in try_exclusive in 72s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:118:27: replace == with != in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:122:17: replace || with && in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:121:44: replace == with != in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:122:39: replace == with != in try_exclusive in 2s build + 19s test
+MISSED   crates/rbitcoin-node/src/lock.rs:123:23: replace || with && in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:123:16: delete ! in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:123:38: replace == with != in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:123:34: replace + with - in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:123:34: replace + with * in try_exclusive in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:149:24: replace || with && in unlock in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/lock.rs:149:19: replace == with != in unlock in 2s build + 19s test
+MISSED   crates/rbitcoin-node/src/lock.rs:149:61: replace != with == in unlock in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:286:43: replace == with != in start_rpc_listener in 85s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:373:28: replace - with + in take_armed_mempool_failure in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:373:28: replace - with / in take_armed_mempool_failure in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:500:23: replace match guard e.kind() != std::io::ErrorKind::NotFound with false in DatadirNetwork::write_synced in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:636:38: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:729:46: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:729:61: replace != with == in run_p2p in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:839:42: replace && with || in run_p2p in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:839:45: delete ! in run_p2p in 3s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:848:25: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:848:56: replace || with && in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:854:39: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:865:20: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1054:64: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1054:78: replace > with == in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1055:49: delete ! in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1061:46: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1061:49: delete ! in run_p2p in 3s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:1074:52: delete ! in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1089:27: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1089:30: delete ! in run_p2p in 3s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:1334:31: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1337:32: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1337:12: delete ! in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1366:58: replace >= with < in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1420:50: replace && with || in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1420:45: replace == with != in run_p2p in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:1420:53: delete ! in run_p2p in 3s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2026:5: replace log_settle_waits with () in 5s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2030:15: replace && with || in log_settle_waits in 5s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2030:10: replace == with != in log_settle_waits in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2030:26: replace == with != in log_settle_waits in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:2078:60: replace && with || in should_add_fixed_seeds_behind_proxy in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:2078:27: replace && with || in should_add_fixed_seeds_behind_proxy in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2358:12: delete ! in wait_for_dialable_targets in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2364:34: replace == with != in wait_for_dialable_targets in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:2365:12: delete ! in wait_for_dialable_targets in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2367:18: replace > with == in wait_for_dialable_targets in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2564:48: replace > with >= in startup_seqsigwit_keep in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2583:72: replace && with || in startup_seqsigwit_keep in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2583:52: replace && with || in startup_seqsigwit_keep in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/run.rs:2652:31: replace && with || in apply_startup_index_mode in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:2768:9: delete field peerless from struct IbdConfig expression in run_ibd_or_skip in 2s build + 3s test
+MISSED   crates/rbitcoin-node/src/run.rs:2768:9: delete field peerless from struct IbdConfig expression in run_ibd_or_skip in 2s build + 3s test
+MISSED   crates/rbitcoin-node/src/run.rs:2772:9: delete field connect from struct IbdConfig expression in run_ibd_or_skip in 2s build + 3s test
+MISSED   crates/rbitcoin-node/src/run.rs:3108:22: replace == with != in finish_tip_follow_wake in 85s build + 74s test
+MISSED   crates/rbitcoin-node/src/run.rs:3122:29: replace || with && in finish_tip_follow_wake in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/run.rs:3122:20: delete ! in finish_tip_follow_wake in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/tor_control.rs:410:60: replace + with - in keep in 2s build + 21s test
+MISSED   crates/rbitcoin-node/src/tor_control.rs:539:14: replace > with >= in read_reply_or_refusal in 2s build + 20s test
+MISSED   crates/rbitcoin-node/src/tor_control.rs:546:17: replace > with >= in read_reply_or_refusal in 2s build + 21s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:240:16: replace > with >= in decode_body_meta_v17 in 118s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:264:15: replace < with <= in edges_from_seqsigwit_payload in 15s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:479:30: replace | with ^ in OutputRecord::encode_unspent_into in 15s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:485:20: replace + with * in OutputRecord::encoded_len_for_script in 16s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:485:16: replace + with * in OutputRecord::encoded_len_for_script in 15s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:485:11: replace + with * in OutputRecord::encoded_len_for_script in 13s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:9: replace OutputRecord::encoded_len -> usize with 0 in 13s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:9: replace OutputRecord::encoded_len -> usize with 1 in 14s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:20: replace + with * in OutputRecord::encoded_len in 13s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:16: replace + with - in OutputRecord::encoded_len in 14s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:16: replace + with * in OutputRecord::encoded_len in 14s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:555:11: replace + with * in OutputRecord::encoded_len in 14s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:616:8: delete ! in pread_two_spans in 12s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:802:26: replace > with == in class_a_body_occupied in 14s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:802:26: replace > with < in class_a_body_occupied in 14s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:802:26: replace > with >= in class_a_body_occupied in 14s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:980:21: replace || with && in short_new_layout_input in 13s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1074:16: replace > with >= in class_a_skew_apply_truncate in 119s build + 105s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1077:29: replace > with < in class_a_skew_apply_truncate in 13s build + 104s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1077:29: replace > with >= in class_a_skew_apply_truncate in 14s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1080:28: replace > with >= in class_a_skew_apply_truncate in 13s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1091:50: replace || with && in class_a_skew_assert_aligned in 13s build + 102s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1692:26: replace != with == in TxTable::create_with_head_layout_seqsigwit in 13s build + 103s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1810:26: replace != with == in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1864:26: replace != with == in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1873:44: replace && with || in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1873:47: delete ! in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1887:13: replace || with && in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1957:49: replace > with == in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:1973:33: replace > with == in TxTable::open_seqsigwit in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2060:34: replace || with && in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2060:25: replace == with != in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2060:54: replace == with != in TxTable::open_seqsigwit in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2060:42: replace % with / in TxTable::open_seqsigwit in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2060:42: replace % with + in TxTable::open_seqsigwit in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2108:44: replace || with && in TxTable::tag_untagged_open_heads in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2108:27: replace || with && in TxTable::tag_untagged_open_heads in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2108:52: replace > with < in TxTable::tag_untagged_open_heads in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2118:47: replace - with + in TxTable::tag_untagged_open_heads in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2118:47: replace - with / in TxTable::tag_untagged_open_heads in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2144:36: replace - with + in TxTable::tag_head_range in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2144:36: replace - with / in TxTable::tag_head_range in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2144:28: replace + with * in TxTable::tag_head_range in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2177:9: replace TxTable::clear_durable_seqsigwit -> Result<(), StoreError> with Ok(()) in 5s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2280:36: replace - with + in TxTable::fuse_pairs_for_range in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2280:36: replace - with / in TxTable::fuse_pairs_for_range in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2280:28: replace + with * in TxTable::fuse_pairs_for_range in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2318:36: replace - with + in TxTable::fuse_pairs_from_txid_pread in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2318:36: replace - with / in TxTable::fuse_pairs_from_txid_pread in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2318:28: replace + with * in TxTable::fuse_pairs_from_txid_pread in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2323:19: replace < with == in TxTable::fuse_pairs_from_txid_pread in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2323:19: replace < with <= in TxTable::fuse_pairs_from_txid_pread in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2324:83: delete - in TxTable::fuse_pairs_from_txid_pread in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2366:9: replace TxTable::body_logical_len -> u64 with 0 in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2366:9: replace TxTable::body_logical_len -> u64 with 1 in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2393:9: replace TxTable::create_loc_count -> u64 with 0 in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2393:9: replace TxTable::create_loc_count -> u64 with 1 in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2405:25: replace && with || in TxTable::fill_txout_job_ranges in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2437:34: replace && with || in TxTable::fill_seqsigwit_job_ranges in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2437:42: replace > with == in TxTable::fill_seqsigwit_job_ranges in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2475:23: replace || with && in TxTable::body_ranges in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2475:31: replace < with == in TxTable::body_ranges in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2475:31: replace < with <= in TxTable::body_ranges in 3s build + 8s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2541:50: replace != with == in TxTable::overlay_stamped_n_in in 3s build + 9s test
+MISSED   crates/rbitcoin-store/src/tx_table/mod.rs:2683:24: replace || with && in TxTable::get_outs_by_range_batch in 3s build + 9s test
