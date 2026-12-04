@@ -36,6 +36,24 @@ assert_ok "|| after an if statement is a closure" \
   python3 "$PY" --root "$FIX/stmt-or" --baseline baseline.txt
 assert_fail "&& after an else block is a boolean operator" \
   python3 "$PY" --root "$FIX/block-and" --baseline baseline.txt
+assert_fail "union as a variable name is a boolean operand" \
+  python3 "$PY" --root "$FIX/union-name" --baseline baseline.txt
+assert_ok "&& after an if statement is a borrow" \
+  python3 "$PY" --root "$FIX/stmt-else" --baseline baseline.txt
+assert_fail "a block inside an if condition is not the body" \
+  python3 "$PY" --root "$FIX/cond-block" --baseline baseline.txt
+assert_fail "&& after a loop in a let is a boolean operator" \
+  python3 "$PY" --root "$FIX/loop-and" --baseline baseline.txt
+assert_ok "|| after a match statement is a closure" \
+  python3 "$PY" --root "$FIX/match-stmt" --baseline baseline.txt
+assert_fail "&& after a match in a let is a boolean operator" \
+  python3 "$PY" --root "$FIX/match-let" --baseline baseline.txt
+assert_fail "an if guard inside matches! does not hide the next &&" \
+  python3 "$PY" --root "$FIX/matches-guard" --baseline baseline.txt
+assert_fail "&& inside a call argument is a boolean operator" \
+  python3 "$PY" --root "$FIX/call-block" --baseline baseline.txt
+assert_ok "|| after an if-else statement is a closure" \
+  python3 "$PY" --root "$FIX/else-closure" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"

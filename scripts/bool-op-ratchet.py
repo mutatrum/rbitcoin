@@ -69,24 +69,12 @@ NON_EXPR = {
     "abstract",
 }
 
-# The next `{` belongs to this keyword. `raw` and `safe` are not here:
-# they are identifiers except in `raw const` / `safe` item position, and
-# neither of those positions is the left side of `&&`.
-STMT_BLOCK = {
-    "fn",
-    "struct",
-    "enum",
-    "impl",
-    "trait",
-    "mod",
-    "union",
-    "while",
-    "loop",
-    "for",
-    "extern",
-}
-# Closing this `{` produces a value (`else` block, `match`, `unsafe { }`).
-VALUE_BLOCK = {"else", "match", "unsafe", "async"}
+# These `{` bodies are never boolean operands. `union` is not here: it is
+# a name in `union && ready`.
+ITEM_BLOCK = {"fn", "struct", "enum", "impl", "trait", "mod", "extern"}
+# In statement position the closing brace is not a value, so `&&` / `||`
+# after it is a borrow or a closure. In expression position it is a value.
+BOUND_BLOCK = {"if", "match", "loop", "while", "for"}
 OPEN_EXPR = {"return", "break", "yield", "become"}
 
 
@@ -104,9 +92,17 @@ UNWRAP = _load_unwrap()
 class _State:
     def __init__(self) -> None:
         self.prev = "other"
-        self.stack: list[str] = []
+        # ("value"|"stmt"|"bound", "expr"|"stmt"|"")
+        self.stack: list[tuple[str, str]] = []
+        # Keywords whose `{` has not been seen. `paren` is the `(` depth
+        # where the keyword occurred, so an `if` inside `matches!(...)`
+        # dies at that `)`.
+        self.waiting: list[dict[str, object]] = []
         self.pending: str | None = None
-        self.open_expr = False
+        self.expr_pos = False
+        self.paren = 0
+        self.else_pos = "stmt"
+        self.last_bound = "stmt"
 
 
 def _ident(text: str, i: int) -> int:
@@ -116,8 +112,24 @@ def _ident(text: str, i: int) -> int:
     return j
 
 
+def _here(state: _State) -> str:
+    return "expr" if state.expr_pos else "stmt"
+
+
+def _push_waiting(state: _State, kw: str, pos: str) -> None:
+    state.waiting.append({"kw": kw, "pos": pos, "paren": state.paren})
+    state.pending = kw
+
+
+def _drop_closed_waits(state: _State) -> None:
+    while state.waiting and int(state.waiting[-1]["paren"]) > state.paren:
+        dropped = state.waiting.pop()
+        if state.pending == dropped["kw"]:
+            state.pending = None
+
+
 def _scan(text: str, state: _State) -> int:
-    """Count boolean && / ||. `state` carries the value and the brace stack."""
+    """Count boolean && / ||. `state` carries position across lines."""
     n = 0
     i = 0
     length = len(text)
@@ -130,34 +142,64 @@ def _scan(text: str, state: _State) -> int:
             if state.prev == "expr":
                 n += 1
             state.prev = "other"
-            state.open_expr = True
+            state.expr_pos = True
             i += 2
             continue
         if c == "{":
             pending = state.pending
-            state.pending = None
-            if pending == "if" or pending in STMT_BLOCK:
-                kind = "stmt"
-            elif pending in VALUE_BLOCK or state.open_expr or state.prev == "expr":
-                kind = "value"
+            bound = pending in BOUND_BLOCK
+            # `{ b }` after `&&` is still the condition. The body is the
+            # `{` that is not itself an operand.
+            if pending == "else" and not state.expr_pos:
+                state.stack.append(("bound", state.else_pos))
+                state.pending = None
+            elif bound and not state.expr_pos and state.waiting:
+                info = state.waiting.pop()
+                pos = str(info["pos"])
+                if pending == "else":
+                    pos = state.else_pos
+                state.stack.append(("bound", pos))
+                state.pending = None
+            elif pending in ITEM_BLOCK:
+                state.stack.append(("stmt", ""))
+                state.pending = None
+            elif pending in ("unsafe", "async") or state.expr_pos or state.prev == "expr":
+                # A plain block is a value, including `{ true } && false`
+                # in statement position. Do not drop a waiting `if`.
+                state.stack.append(("value", ""))
+                if pending in ("unsafe", "async"):
+                    state.pending = None
             else:
-                kind = "stmt"
-            state.stack.append(kind)
+                state.stack.append(("stmt", ""))
+                state.pending = None
             state.prev = "other"
-            state.open_expr = False
+            state.expr_pos = False
             i += 1
             continue
         if c == "}":
-            kind = state.stack.pop() if state.stack else "stmt"
-            # An if body without else is a statement. `if true {} || x`
-            # is a closure. An else or match block is a value.
-            state.prev = "expr" if kind == "value" else "other"
-            state.open_expr = False
+            kind, pos = state.stack.pop() if state.stack else ("stmt", "")
+            state.prev = "expr" if kind == "value" or pos == "expr" else "other"
+            if kind == "bound":
+                state.last_bound = pos
+            state.expr_pos = False
             i += 1
             continue
-        if c in ")]?]":
+        if c == "(":
+            state.paren += 1
+            state.prev = "other"
+            state.expr_pos = True
+            i += 1
+            continue
+        if c == ")":
+            state.paren = max(0, state.paren - 1)
+            _drop_closed_waits(state)
             state.prev = "expr"
-            state.open_expr = False
+            state.expr_pos = False
+            i += 1
+            continue
+        if c in "]?":
+            state.prev = "expr"
+            state.expr_pos = False
             i += 1
             continue
         if c == "'":
@@ -168,7 +210,7 @@ def _scan(text: str, state: _State) -> int:
             if j < length and (text[j].isalpha() or text[j] == "_"):
                 j = _ident(text, j)
                 state.prev = "other"
-                state.open_expr = False
+                state.expr_pos = False
                 i = j
                 continue
         if text.startswith("r#", i):
@@ -176,25 +218,39 @@ def _scan(text: str, state: _State) -> int:
             if j < length and (text[j].isalpha() or text[j] == "_"):
                 j = _ident(text, j)
                 state.prev = "expr"
-                state.open_expr = False
+                state.expr_pos = False
                 i = j
                 continue
         if c.isalpha() or c == "_":
             j = _ident(text, i)
             word = text[i:j]
-            if word in STMT_BLOCK or word in VALUE_BLOCK or word == "if":
+            if word == "else":
+                state.else_pos = state.last_bound
+                state.pending = "else"
+                state.prev = "other"
+                state.expr_pos = False
+            elif word == "if" and state.pending == "else":
+                _push_waiting(state, "if", state.else_pos)
+                state.expr_pos = True
+                state.prev = "other"
+            elif word in BOUND_BLOCK:
+                _push_waiting(state, word, _here(state))
+                # `loop` has no condition. The others parse an expr first.
+                state.expr_pos = word != "loop"
+                state.prev = "other"
+            elif word in ITEM_BLOCK or word in ("unsafe", "async"):
                 state.pending = word
                 state.prev = "other"
-                state.open_expr = False
+                state.expr_pos = False
             elif word in OPEN_EXPR:
                 state.prev = "other"
-                state.open_expr = True
+                state.expr_pos = True
             elif word in NON_EXPR:
                 state.prev = "other"
-                state.open_expr = False
+                state.expr_pos = False
             else:
                 state.prev = "expr"
-                state.open_expr = False
+                state.expr_pos = False
             i = j
             continue
         if c.isdigit():
@@ -202,27 +258,28 @@ def _scan(text: str, state: _State) -> int:
             while j < length and (text[j].isalnum() or text[j] in "._"):
                 j += 1
             state.prev = "expr"
-            state.open_expr = False
+            state.expr_pos = False
             i = j
             continue
         if text.startswith("=>", i):
             state.prev = "other"
-            state.open_expr = True
+            state.expr_pos = True
             i += 2
             continue
         if c == ";":
             state.pending = None
+            state.waiting.clear()
             state.prev = "other"
-            state.open_expr = False
+            state.expr_pos = False
             i += 1
             continue
-        if c in "=([,":
+        if c in "=[,":
             state.prev = "other"
-            state.open_expr = True
+            state.expr_pos = True
             i += 1
             continue
         state.prev = "other"
-        state.open_expr = True
+        state.expr_pos = True
         i += 1
     return n
 

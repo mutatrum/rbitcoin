@@ -1,3 +1,4 @@
 fn f(a: bool, b: bool) -> bool {
-    if a { true } else { false } && b
+    let value = if a { true } else { false } && b;
+    value
 }

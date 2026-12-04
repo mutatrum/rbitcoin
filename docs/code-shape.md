@@ -167,15 +167,16 @@ io_uring machine, or split `interpreter.rs` to silence a lint.
 lints only ask to join two `if`s into `&&` or `||`. cargo-mutants swaps
 those operators, and [`TESTING.md`](../TESTING.md) kills that miss by
 keeping the `if`s apart. Do not add a site allow for either lint.
-A new production `&&` or `||` fails `./scripts/bool-op-ratchet.sh`.
-The count is per file, against the merge-base with `origin/master`
+A net increase of `&&` or `||` in one production file fails
+`./scripts/bool-op-ratchet.sh`. Removing one and adding another in
+the same file does not. The count is per file, against the merge-base with `origin/master`
 (`--base REV` in CI, where the checkout's first parent is the base tip).
 A drop passes, so splitting an operator does not edit a baseline. The
 count skips closures (`||` with no value on the left), borrows (`&&`
 with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
 and comments. A string or character literal counts as one value, and
 operators inside it do not. It does not know which operators the suite can already tell
-apart. It stops a new one from landing. Do not turn this into an
+apart. It stops a net increase from landing. Do not turn this into an
 ast-grep style ban ([`quality.md`](./quality.md)).
 
 Complexity still drops because the types got better, not because clippy

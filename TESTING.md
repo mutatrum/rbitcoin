@@ -1664,8 +1664,8 @@ is removed or inverted. Kill a `MISSED` mutant in this order:
    subtracting `0x80` are the same `u8`, so that is not the join for
    the top bit. `&&` and `||` that have the same truth under every
    state the suite builds become separate `if`s. Deleting one of those
-   `if`s has to change a result the suite can see. A new production
-   `&&` or `||` fails the bool-op ratchet ([`docs/code-shape.md`](docs/code-shape.md)).
+   `if`s has to change a result the suite can see. A net increase of
+   production `&&` or `||` fails the bool-op ratchet ([`docs/code-shape.md`](docs/code-shape.md)).
 5. A unit whose assert is a counter, a log sentence, or a private field
    is not a kill. A unit added only to hold the line-coverage floor is
    not a kill.
