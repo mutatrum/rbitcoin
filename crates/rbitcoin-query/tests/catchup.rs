@@ -876,3 +876,49 @@ fn ibd_tip_flush_paces_rapid_batches_and_seals_on_join_and_disconnect() {
     assert_eq!(reopened.tip_height(), Some(Height(4)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// If explicit shutdown (`Query::flush`) fails while a Direct-IBD tip seal is
+/// deferred, the failure must latch `TipFlush::Failed` so `Drop` never retries
+/// the failed seal and advances disk `confirmed[]` after reporting failure.
+#[cfg(debug_assertions)]
+#[test]
+fn failed_shutdown_flush_of_deferred_tip_does_not_retry_on_drop() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-flush-fail-no-retry");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let (h2, ta2) = coinbase_block(2, fk1, Some(h1.hash));
+    let fk2 = q.connect_block(Height(2), &h2, &[ta2]).unwrap();
+    let (h3, ta3) = coinbase_block(3, fk2, Some(h2.hash));
+    let _fk3 = q.connect_block(Height(3), &h3, &[ta3]).unwrap();
+    assert!(q.tip_flush_deferred(), "paced seal must be deferred");
+
+    // Inject a one-shot flush failure on confirmed[]; a retry in Drop would succeed.
+    let confirmed_h = q.store.confirmed.arr.file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_flush(confirmed_h, 1);
+    let err = q.flush();
+    rbitcoin_store::io_handle::arm_fail_flush(confirmed_h, 0);
+    assert!(err.is_err(), "explicit shutdown flush must fail");
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    // Subsequent join_tip_flush must stay failed without retrying.
+    assert!(
+        q.join_tip_flush().is_err(),
+        "join_tip_flush must refuse after failed deferred shutdown flush"
+    );
+
+    let path = q.store.path().to_path_buf();
+    drop(q);
+    let reopened = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    assert_eq!(
+        reopened.tip_height(),
+        Some(Height(0)),
+        "Drop must not retry and advance the disk seal after Query::flush failed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -420,6 +420,12 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Latch the IBD tip flush slot as permanently failed until restart so
+    /// neither `join_tip_flush` nor `Drop` retries a failed deferred seal.
+    pub(crate) fn latch_tip_flush_failed(&self) {
+        *self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()) = TipFlush::Failed;
+    }
+
     /// Wait for the IBD tip barrier and seal any paced-deferred Direct-IBD tip.
     /// Its failure sticks: a failed `fsync` is not retried, so every later
     /// commit fails until restart.

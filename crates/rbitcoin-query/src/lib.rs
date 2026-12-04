@@ -4792,7 +4792,12 @@ impl Query {
         }
         let _commit = self.lock_tip_commit()?;
         self.require_pruned_keep_spills()?;
-        self.store.flush()?;
+        if let Err(e) = self.store.flush() {
+            if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                self.latch_tip_flush_failed();
+            }
+            return Err(e);
+        }
         self.tip_flush_deferred
             .store(false, AtomicOrdering::Release);
         if let Some(tip) = self.tip_height() {
