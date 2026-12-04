@@ -18,9 +18,7 @@
 
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
-use rbitcoin_primitives::{
-    le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
-};
+use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, uleb128_len, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -68,23 +66,44 @@ impl TxStatRow {
     }
 }
 
+#[inline]
+fn write_uleb_stack(buf: &mut [u8; 20], pos: &mut usize, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf[*pos] = byte;
+        *pos += 1;
+        if v == 0 {
+            break;
+        }
+    }
+}
+
 pub fn encode_stream(row: &TxStatRow) -> Result<Vec<u8>, StoreError> {
-    let mut v = Vec::new();
-    write_uleb128(&mut v, row.fee_sat);
-    write_uleb128(&mut v, u64::from(row.base));
-    write_uleb128(&mut v, u64::from(row.wit_extra));
-    Ok(v)
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    write_uleb_stack(&mut tmp, &mut len, row.fee_sat);
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.base));
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.wit_extra));
+    Ok(tmp[..len].to_vec())
 }
 
 pub fn pack_cell(row: &TxStatRow) -> Result<([u8; 8], Option<Vec<u8>>), StoreError> {
-    let s = encode_stream(row)?;
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    write_uleb_stack(&mut tmp, &mut len, row.fee_sat);
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.base));
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.wit_extra));
     let mut cell = [0u8; 8];
-    if s.len() <= 8 {
-        cell[..s.len()].copy_from_slice(&s);
+    if len <= 8 {
+        cell[..len].copy_from_slice(&tmp[..len]);
         Ok((cell, None))
     } else {
-        cell.copy_from_slice(&s[..8]);
-        Ok((cell, Some(s[8..].to_vec())))
+        cell.copy_from_slice(&tmp[..8]);
+        Ok((cell, Some(tmp[8..len].to_vec())))
     }
 }
 
@@ -573,6 +592,10 @@ impl TxStat {
             }
             return Ok(());
         }
+        if tails.is_empty() {
+            return Ok(());
+        }
+        let sorted = tails.windows(2).all(|w| w[0].0 <= w[1].0);
         let mut slots = Vec::new();
         for &(hfk, first, n) in ranges {
             let Some(first_id) = first.get() else {
@@ -580,13 +603,25 @@ impl TxStat {
             };
             let last = first_id.saturating_add(u64::from(n.saturating_sub(1)));
             let mut chunk = Vec::new();
-            for (fk, rest) in tails {
-                if *fk < first_id || *fk > last {
-                    continue;
+            if sorted {
+                let lo = tails.partition_point(|(fk, _)| *fk < first_id);
+                for (fk, rest) in &tails[lo..] {
+                    if *fk > last {
+                        break;
+                    }
+                    let idx = u16::try_from(*fk - first_id)
+                        .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
+                    chunk.push((idx, rest.clone()));
                 }
-                let idx = u16::try_from(*fk - first_id)
-                    .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
-                chunk.push((idx, rest.clone()));
+            } else {
+                for (fk, rest) in tails {
+                    if *fk < first_id || *fk > last {
+                        continue;
+                    }
+                    let idx = u16::try_from(*fk - first_id)
+                        .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
+                    chunk.push((idx, rest.clone()));
+                }
             }
             if chunk.is_empty() {
                 continue;
@@ -601,8 +636,25 @@ impl TxStat {
         // One overflow sync for the batch, before any slot names a blob. The
         // Class A barrier syncs the slots before Class C names the block.
         self.ovf.sync_data_only()?;
-        for (hfk, slot) in slots {
-            self.blk.write_at_pwrite(Self::slot_offset(hfk), &slot)?;
+        let mut i = 0usize;
+        while i < slots.len() {
+            let start_hfk = slots[i].0;
+            let mut j = i + 1;
+            while j < slots.len() && slots[j].0 == slots[j - 1].0.saturating_add(1) {
+                j += 1;
+            }
+            if j == i + 1 {
+                self.blk
+                    .write_at_pwrite(Self::slot_offset(start_hfk), &slots[i].1)?;
+            } else {
+                let mut run = Vec::with_capacity((j - i) * BLK_SLOT as usize);
+                for &(_, slot) in &slots[i..j] {
+                    run.extend_from_slice(&slot);
+                }
+                self.blk
+                    .write_at_pwrite(Self::slot_offset(start_hfk), &run)?;
+            }
+            i = j;
         }
         Ok(())
     }

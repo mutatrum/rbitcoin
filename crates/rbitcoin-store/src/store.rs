@@ -1463,7 +1463,7 @@ impl Store {
     /// Append Class A rows from shared pin Arc + inputs (no outs reclone).
     ///
     /// `pin` is `(TxRecord, outs)`.
-    pub fn put_tx_full_batch_from_pins<P: crate::tx_table::PackedCreate>(
+    pub fn put_tx_full_batch_from_pins<P: crate::tx_table::PackedCreate + Sync>(
         &self,
         items: &[(P, Vec<crate::InputRecord>)],
         index: bool,
@@ -1474,7 +1474,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
     /// Class A append. `input_edges` holds flattened [`crate::InputEdge`] rows.
     /// `encode_in` writes `seqsigwit` for that row.
-    pub fn put_tx_pins_encoded<P: crate::tx_table::PackedCreate>(
+    pub fn put_tx_pins_encoded<P: crate::tx_table::PackedCreate + Sync>(
         &self,
         pins: &[&P],
         index: bool,
@@ -1482,7 +1482,7 @@ impl Store {
         header_ranges: &[(Fk, Fk, u32)],
         input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         self.txs.put_pins_encoded(
             pins,

@@ -124,10 +124,9 @@ fn clamp_lowers_the_marker_and_leaves_the_delta_commit() {
         })
         .unwrap()
         .expect("one spent append");
-    s.txs
-        .spent
-        .write_body_blob_bulk(prep.start, &prep.body_blob)
-        .unwrap();
+    for (off, chunk) in &prep.body_chunks {
+        s.txs.spent.write_body_blob_bulk(*off, chunk).unwrap();
+    }
     let abs = prep.start;
     s.txs.spent.finish_prepared(prep).unwrap();
     s.note_open_spend_slots(&[(abs, [0u8; 8])]).unwrap();

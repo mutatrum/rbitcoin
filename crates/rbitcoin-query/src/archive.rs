@@ -346,6 +346,13 @@ impl CreatePinInner {
         }
     }
 
+    pub(crate) fn wire_shared_ref(&self) -> Option<&Arc<WireShared>> {
+        match self {
+            Self::Wire { shared, .. } => Some(shared),
+            Self::Records { .. } => None,
+        }
+    }
+
     #[inline]
     pub fn n_out(&self) -> usize {
         match self {
@@ -1888,7 +1895,11 @@ impl Query {
             return Ok((false, Vec::new(), Vec::new()));
         }
         let edge_rows = commit_input_edge_rows(&plan)?;
-        let seqsigwit_est = seqsigwit_append_est(&plan);
+        let seqsigwit_est = if plan.body_est > 0 {
+            ((plan.body_est as usize) * 2 / 3).max(plan.packed.len().saturating_mul(16))
+        } else {
+            seqsigwit_append_est(&plan)
+        };
         let t0 = Instant::now();
         let n_blocks = plan.per_header_ranges.len() as u64;
 
@@ -1935,10 +1946,54 @@ impl Query {
             pin.set_loc(*pair);
         }
         // seqsigwit and txout encode have finished with the wire tx. Later
-        // spends read the output blob. Drop the decoded block before head
-        // index work so the extra window does not keep it.
+        // spends read the output blob. Drop the decoded blocks before head
+        // index work so the extra window does not keep them.
+        let mut unique_shared: Vec<&Arc<WireShared>> = Vec::new();
+        let mut last_ptr: *const WireShared = std::ptr::null();
         for (pin, _) in &plan.packed {
-            pin.release_wire_block();
+            if let Some(shared) = pin.wire_shared_ref() {
+                let ptr = Arc::as_ptr(shared);
+                if ptr != last_ptr {
+                    last_ptr = ptr;
+                    unique_shared.push(shared);
+                }
+            }
+        }
+        if unique_shared.len() >= 2 && plan.packed.len() >= 256 {
+            let n_workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+                .min(unique_shared.len());
+            if n_workers <= 1 {
+                for shared in unique_shared {
+                    shared.release();
+                }
+            } else {
+                let step = unique_shared.len().div_ceil(n_workers);
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_workers - 1);
+                    for chunk in unique_shared.chunks(step).skip(1) {
+                        handles.push(s.spawn(move || {
+                            for shared in chunk {
+                                shared.release();
+                            }
+                        }));
+                    }
+                    if let Some(first) = unique_shared.chunks(step).next() {
+                        for shared in first {
+                            shared.release();
+                        }
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                });
+            }
+        } else {
+            for shared in unique_shared {
+                shared.release();
+            }
         }
 
         // Head write-behind: publish pending txid→fk so resolve can hit before drain.

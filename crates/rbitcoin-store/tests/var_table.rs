@@ -26,14 +26,16 @@ fn put_batch(
     t: &VarTable,
     n: usize,
     estimate_bytes: usize,
-    encode: impl FnMut(usize, &mut Vec<u8>),
+    encode: impl Fn(usize, &mut Vec<u8>) + Sync,
 ) -> Result<(Vec<Fk>, Vec<u64>, u64), StoreError> {
     let Some(prep) = t.prepare_batch_encode(n, estimate_bytes, encode)? else {
         return Ok((Vec::new(), Vec::new(), 0));
     };
     let start = prep.start;
     let starts = prep.starts.clone();
-    t.write_body_blob_bulk(prep.start, &prep.body_blob)?;
+    for (off, chunk) in &prep.body_chunks {
+        t.write_body_blob_bulk(*off, chunk)?;
+    }
     let fks = t.finish_prepared(prep)?;
     Ok((fks, starts, start))
 }
@@ -423,4 +425,65 @@ fn truncate_and_empty_helpers() {
     let empty = put_batch(&t, 0, 0, |_, _| {}).unwrap().0;
     assert!(empty.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
+    let dir_par = rbitcoin_store::testutil::fresh_path("var-par");
+    let dir_ser = rbitcoin_store::testutil::fresh_path("var-ser");
+    std::fs::create_dir_all(&dir_par).unwrap();
+    std::fs::create_dir_all(&dir_ser).unwrap();
+    let t_par = VarTable::create(&dir_par, "tx", TableKind::TxOut).unwrap();
+    let t_ser = VarTable::create(&dir_ser, "tx", TableKind::TxOut).unwrap();
+
+    let n = 600usize;
+    let encode = |i: usize, buf: &mut Vec<u8>| match i % 5 {
+        0 => {}
+        1 => buf.extend_from_slice(&[(i & 0xff) as u8; 3]),
+        2 => buf.extend_from_slice(&[(i & 0xff) as u8; 8]),
+        3 => buf.extend_from_slice(&[(i & 0xff) as u8; 19]),
+        _ => buf.extend_from_slice(&[(i & 0xff) as u8; 73]),
+    };
+
+    let prep_par = t_par
+        .prepare_batch_encode(n, n * 24, encode)
+        .unwrap()
+        .expect("non-empty par");
+    if std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        >= 2
+    {
+        assert!(
+            prep_par.body_chunks.len() > 1,
+            "large batch should encode in multiple parallel chunks"
+        );
+    }
+    let starts_par = prep_par.starts.clone();
+    let end_par = prep_par.end;
+    write_prepared_bodies_one_wave(&[(&t_par, &prep_par)], false).unwrap();
+    assert!(t_par.note_body_end(end_par, true));
+    let fks_par = t_par.finish_prepared(prep_par).unwrap();
+
+    let prep_ser = t_ser
+        .prepare_batch_encode_chunks(n, n * 24, 1, encode)
+        .unwrap()
+        .expect("non-empty ser");
+    assert_eq!(prep_ser.body_chunks.len(), 1);
+    let starts_ser = prep_ser.starts.clone();
+    let end_ser = prep_ser.end;
+    write_prepared_bodies_one_wave(&[(&t_ser, &prep_ser)], true).unwrap();
+    assert!(t_ser.note_body_end(end_ser, true));
+    let fks_ser = t_ser.finish_prepared(prep_ser).unwrap();
+
+    assert_eq!(fks_par, fks_ser);
+    assert_eq!(starts_par, starts_ser);
+    assert_eq!(end_par, end_ser);
+    let len = end_par - FILE_HEADER_LEN as u64;
+    let raw_par = read_at(&t_par, FILE_HEADER_LEN as u64, len);
+    let raw_ser = read_at(&t_ser, FILE_HEADER_LEN as u64, len);
+    assert_eq!(raw_par, raw_ser);
+
+    let _ = std::fs::remove_dir_all(&dir_par);
+    let _ = std::fs::remove_dir_all(&dir_ser);
 }
