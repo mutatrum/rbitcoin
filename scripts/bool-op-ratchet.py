@@ -56,7 +56,6 @@ NON_EXPR = {
     "as",
     "ref",
     "type",
-    "const",
     "static",
     "unsafe",
     "dyn",
@@ -103,6 +102,10 @@ class _State:
         self.paren = 0
         self.else_pos = "stmt"
         self.last_bound = "stmt"
+        # `break 'label expr` keeps the expression `break` opened.
+        self.break_value = False
+        # `const { ... }` is a value. `const NAME` is a declaration.
+        self.const_block = False
 
 
 def _ident(text: str, i: int) -> int:
@@ -117,7 +120,11 @@ def _here(state: _State) -> str:
 
 
 def _push_waiting(state: _State, kw: str, pos: str) -> None:
-    state.waiting.append({"kw": kw, "pos": pos, "paren": state.paren})
+    # `brace` is the block depth of the keyword, so a `;` inside a
+    # condition block does not drop the enclosing `if`.
+    state.waiting.append(
+        {"kw": kw, "pos": pos, "paren": state.paren, "brace": len(state.stack)}
+    )
     state.pending = kw
 
 
@@ -138,6 +145,12 @@ def _scan(text: str, state: _State) -> int:
         if c.isspace():
             i += 1
             continue
+        # A break label is the next token. Anything else ends that value.
+        # `const {` is the next `{`. A name or other token is a declaration.
+        if c != "'":
+            state.break_value = False
+        if c != "{":
+            state.const_block = False
         if text.startswith(("||", "&&"), i) and not text.startswith(("||=", "&&="), i):
             if state.prev == "expr":
                 n += 1
@@ -150,7 +163,12 @@ def _scan(text: str, state: _State) -> int:
             bound = pending in BOUND_BLOCK
             # `{ b }` after `&&` is still the condition. The body is the
             # `{` that is not itself an operand.
-            if pending == "else" and not state.expr_pos:
+            if state.const_block and not state.expr_pos:
+                # Inline `const { ... }` is a value. A declaration has a
+                # name before this brace, which clears `const_block`.
+                state.stack.append(("value", ""))
+                state.const_block = False
+            elif pending == "else" and not state.expr_pos:
                 state.stack.append(("bound", state.else_pos))
                 state.pending = None
             elif bound and not state.expr_pos and state.waiting:
@@ -203,14 +221,31 @@ def _scan(text: str, state: _State) -> int:
             i += 1
             continue
         if c == "'":
-            # Lifetime. Char literals are already a value mark.
+            # Lifetime or loop label. Char literals are already a value mark.
             j = i + 1
             if text.startswith("r#", j):
                 j += 2
             if j < length and (text[j].isalpha() or text[j] == "_"):
                 j = _ident(text, j)
+                k = j
+                while k < length and text[k].isspace():
+                    k += 1
+                if k < length and text[k] == ":":
+                    # `'out:` names the next loop. The colon is not an
+                    # operator, so it must not open an expression.
+                    state.prev = "other"
+                    state.break_value = False
+                    i = k + 1
+                    continue
+                if state.break_value:
+                    # `break 'label expr`. The label is not a lifetime.
+                    state.prev = "other"
+                    state.break_value = False
+                    i = j
+                    continue
                 state.prev = "other"
                 state.expr_pos = False
+                state.break_value = False
                 i = j
                 continue
         if text.startswith("r#", i):
@@ -242,7 +277,14 @@ def _scan(text: str, state: _State) -> int:
                 state.pending = word
                 state.prev = "other"
                 state.expr_pos = False
+            elif word == "const":
+                # The next `{` is an inline const block. A following name
+                # clears this and leaves a declaration.
+                state.const_block = True
+                state.prev = "other"
+                state.expr_pos = False
             elif word in OPEN_EXPR:
+                state.break_value = word == "break"
                 state.prev = "other"
                 state.expr_pos = True
             elif word in NON_EXPR:
@@ -267,8 +309,12 @@ def _scan(text: str, state: _State) -> int:
             i += 2
             continue
         if c == ";":
-            state.pending = None
-            state.waiting.clear()
+            # A statement inside `{ let x = a; x }` ends at this depth.
+            # An `if` recorded outside that block is still waiting for its body.
+            depth = len(state.stack)
+            state.waiting = [w for w in state.waiting if int(w["brace"]) < depth]
+            if not any(w["kw"] == state.pending for w in state.waiting):
+                state.pending = None
             state.prev = "other"
             state.expr_pos = False
             i += 1

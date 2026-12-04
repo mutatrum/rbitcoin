@@ -54,6 +54,18 @@ assert_fail "&& inside a call argument is a boolean operator" \
   python3 "$PY" --root "$FIX/call-block" --baseline baseline.txt
 assert_ok "|| after an if-else statement is a closure" \
   python3 "$PY" --root "$FIX/else-closure" --baseline baseline.txt
+assert_fail "&& after a break label is a boolean operator" \
+  python3 "$PY" --root "$FIX/break-label" --baseline baseline.txt
+assert_fail "&& after a break-label if is a boolean operator" \
+  python3 "$PY" --root "$FIX/break-label-if" --baseline baseline.txt
+assert_fail "&& after an inline const block is a boolean operator" \
+  python3 "$PY" --root "$FIX/const-block" --baseline baseline.txt
+assert_fail "&& after an if condition that contains a semicolon is a boolean operator" \
+  python3 "$PY" --root "$FIX/cond-semi" --baseline baseline.txt
+assert_fail "&& after a labeled loop in a let is a boolean operator" \
+  python3 "$PY" --root "$FIX/label-loop" --baseline baseline.txt
+assert_ok "|| after a labeled loop statement is a closure" \
+  python3 "$PY" --root "$FIX/label-stmt" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"
