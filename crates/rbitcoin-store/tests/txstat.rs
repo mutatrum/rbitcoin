@@ -299,3 +299,37 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
     let _ = std::fs::remove_dir_all(dir.path());
 }
+
+#[test]
+fn append_batch_parallel_pack_matches_cell_and_overflow_order() {
+    let dir = TempDir::labeled("txstat-par-pack").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    let n = 2_500usize;
+    let rows: Vec<TxStatRow> = (0..n)
+        .map(|i| {
+            if i % 250 == 0 {
+                // Force overflow tail (>8 ULEB bytes).
+                TxStatRow {
+                    fee_sat: 1_000_000_000 + i as u64,
+                    base: 200_000 + i as u32,
+                    wit_extra: 300_000 + i as u32,
+                }
+            } else {
+                tiny((i + 1) as u64, 150 + (i % 50) as u32, (i % 30) as u32)
+            }
+        })
+        .collect();
+    let tails = t.append_batch(0, &rows).unwrap();
+    assert_eq!(tails.len(), n / 250);
+    assert!(tails.windows(2).all(|w| w[0].0 < w[1].0));
+    t.put_overflows_for_headers(&[(Fk(1), Fk(1), n as u32)], &tails)
+        .unwrap();
+    t.flush().unwrap();
+    let blob = t.header_blob(Fk(1)).unwrap();
+    let got = t.get_range(1, n as u64, Some(&blob)).unwrap();
+    assert_eq!(got.len(), n);
+    for (i, row) in got.iter().enumerate() {
+        assert_eq!(*row, Some(rows[i]), "row mismatch at {i}");
+    }
+    let _ = std::fs::remove_dir_all(dir.path());
+}

@@ -348,7 +348,6 @@ pub fn assemble_non_cb_tx(
     let fee_sat = rbitcoin_consensus::block::fee_sat(fee)?;
     *fees = rbitcoin_consensus::block::add_fee(*fees, fee)?;
     if build_script_jobs {
-        let t_job = Instant::now();
         let mut job = match (wire, prevouts) {
             (Some(w), rbitcoin_consensus::block::JobPrevouts::Shared(v)) => {
                 rbitcoin_consensus::block::ScriptCheckJob::try_from_parts(
@@ -388,7 +387,7 @@ pub fn assemble_non_cb_tx(
             }
         }
         script_jobs.push(job);
-        *clk_job = clk_job.saturating_add(t_job.elapsed().as_nanos() as u64);
+        let _ = clk_job;
     }
     Ok(fee_sat)
 }
@@ -1147,20 +1146,29 @@ pub fn structural_create_heights(
     scratch: &mut StructuralScratch,
 ) -> Result<(), ConfirmError> {
     // `confirmed[h]` for a height in this batch is written at Class C, after
-    // structural; the batch index owns coinbase identity there.
+    // structural; the batch index owns coinbase identity there. Skip heights
+    // whose create already carries a cached coinbase flag on `batch_parents`.
     scratch.height_list.extend(
         scratch
             .height_by_id
             .iter()
-            .filter(|&(&id, &h)| run_create_height.get(rbitcoin_primitives::Fk(id)) != Some(h))
+            .filter(|&(&id, &h)| {
+                let fk = rbitcoin_primitives::Fk(id);
+                batch_parents.get_parent_coinbase(fk).is_none()
+                    && run_create_height.get(fk) != Some(h)
+            })
             .map(|(_, &h)| h),
     );
-    scratch.height_list.sort_unstable();
-    scratch.height_list.dedup();
-    let coinbase_fk_by_height = query
-        .store()
-        .coinbase_fk_at_heights(&scratch.height_list)
-        .map_err(ConfirmError::from)?;
+    let coinbase_fk_by_height = if scratch.height_list.is_empty() {
+        U32Map::default()
+    } else {
+        scratch.height_list.sort_unstable();
+        scratch.height_list.dedup();
+        query
+            .store()
+            .coinbase_fk_at_heights(&scratch.height_list)
+            .map_err(ConfirmError::from)?
+    };
     let n_unique = scratch.unique_fks.len();
     for i in 0..n_unique {
         let create_fk = scratch.unique_fks[i];

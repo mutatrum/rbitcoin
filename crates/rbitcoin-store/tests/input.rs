@@ -482,3 +482,25 @@ fn append_flat_roundtrips_and_rejects_mismatched_counts() {
     };
     assert!(t.append_flat(&bad).is_err());
 }
+
+#[test]
+fn append_flat_parallel_edge_pack_roundtrips() {
+    let dir = TempDir::labeled("input-flat-par").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let n_tx = 2_500usize;
+    let mut flat = rbitcoin_store::FlatInputEdges::with_capacity(n_tx, n_tx * 2);
+    for i in 0..n_tx {
+        flat.counts.push(2);
+        flat.edges.push(edge((i + 1) as u64, 0));
+        flat.edges.push(edge((i + 1) as u64, 1));
+    }
+    t.append_flat(&flat).unwrap();
+    assert_eq!(
+        t.edges(Fk(1)).unwrap().unwrap(),
+        vec![edge(1, 0), edge(1, 1)]
+    );
+    assert_eq!(
+        t.edges(Fk(n_tx as u64)).unwrap().unwrap(),
+        vec![edge(n_tx as u64, 0), edge(n_tx as u64, 1)]
+    );
+}

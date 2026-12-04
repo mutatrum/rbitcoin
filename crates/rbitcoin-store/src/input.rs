@@ -377,21 +377,79 @@ impl Input {
         }
         let base = self.count.load(Ordering::Acquire);
         let mut loc_bytes = Vec::with_capacity(counts.len() * 2);
-        let mut body_bytes = Vec::with_capacity(edges.len() * REC_LEN as usize);
+        let total_body_bytes = edges.len() * REC_LEN as usize;
+        let mut body_bytes: Vec<u8> = Vec::with_capacity(total_body_bytes);
         let mut new_offs: Vec<(u64, u64)> = Vec::new();
         let mut body_at = self.body_end.load(Ordering::Acquire);
-        let mut edge_at = 0usize;
         for (i, &n_in) in counts.iter().enumerate() {
             let fk = base + 1 + i as u64;
             loc_bytes.extend_from_slice(&n_in.to_le_bytes());
-            let end = edge_at + usize::from(n_in);
-            for edge in &edges[edge_at..end] {
-                body_bytes.extend_from_slice(&edge.pack()?);
-            }
-            edge_at = end;
             body_at = body_at.saturating_add(u64::from(n_in) * REC_LEN);
             if fk.is_multiple_of(LOC_WINDOW) {
                 new_offs.push((fk / LOC_WINDOW - 1, body_at));
+            }
+        }
+        const PAR_EDGE_THRESHOLD: usize = 4096;
+        let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+        if edges.len() >= PAR_EDGE_THRESHOLD && par_slots > 1 {
+            let step = edges.len().div_ceil(par_slots);
+            let active = edges.len().div_ceil(step);
+            let mut rest = &mut body_bytes.spare_capacity_mut()[..total_body_bytes];
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
+                Vec::with_capacity(active);
+            let mut errs: Vec<std::sync::Mutex<Option<StoreError>>> =
+                Vec::with_capacity(active);
+            for c in 0..active {
+                let lo = c * step;
+                let n_c = (lo + step).min(edges.len()) - lo;
+                let (head, tail) = rest.split_at_mut(n_c * REC_LEN as usize);
+                dst_slices.push(std::sync::Mutex::new(Some(head)));
+                errs.push(std::sync::Mutex::new(None));
+                rest = tail;
+            }
+            rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                let lo = c * step;
+                let hi = (lo + step).min(edges.len());
+                let Some(dst) = dst_slices[c]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                for (local_i, edge) in edges[lo..hi].iter().enumerate() {
+                    match edge.pack() {
+                        Ok(packed) => {
+                            let off = local_i * REC_LEN as usize;
+                            // SAFETY: `packed` is initialized bytes matching `MaybeUninit<u8>` layout.
+                            let src_uninit = unsafe {
+                                std::slice::from_raw_parts(
+                                    packed.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                                    packed.len(),
+                                )
+                            };
+                            dst[off..off + REC_LEN as usize].copy_from_slice(src_uninit);
+                        }
+                        Err(e) => {
+                            *errs[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                            return;
+                        }
+                    }
+                }
+            });
+            for err in errs {
+                if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(e);
+                }
+            }
+            // SAFETY: every disjoint slice across `0..total_body_bytes` was
+            // initialized and no chunk returned an error.
+            unsafe {
+                body_bytes.set_len(total_body_bytes);
+            }
+        } else {
+            for edge in edges {
+                body_bytes.extend_from_slice(&edge.pack()?);
             }
         }
         let loc_at = FILE_HEADER_LEN as u64 + base * LOC_SLOT;

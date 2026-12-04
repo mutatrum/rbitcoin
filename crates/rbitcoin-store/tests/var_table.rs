@@ -440,7 +440,7 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
         1 => buf.extend_from_slice(&[(i & 0xff) as u8; 3]),
         2 => buf.extend_from_slice(&[(i & 0xff) as u8; 8]),
         3 => buf.extend_from_slice(&[(i & 0xff) as u8; 19]),
-        _ => buf.extend_from_slice(&[(i & 0xff) as u8; 73]),
+        _ => buf.extend_from_slice(&[(i & 0xff) as u8; 2048]),
     };
 
     let prep_par = t_par

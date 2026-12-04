@@ -533,13 +533,78 @@ impl TxStat {
             return Err(StoreError::Corrupt("txstat.body count mismatch on append"));
         }
         let start = TXSTAT_BODY_HEADER + base_count * TXSTAT_ENTRY_LEN;
-        let mut blob = Vec::with_capacity(rows.len() * TXSTAT_ENTRY_LEN as usize);
+        let total_bytes = rows.len() * TXSTAT_ENTRY_LEN as usize;
+        let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
         let mut tails = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let (cell, tail) = pack_cell(row)?;
-            blob.extend_from_slice(&cell);
-            if let Some(t) = tail {
-                tails.push((base_count + 1 + i as u64, t));
+        const PAR_PACK_THRESHOLD: usize = 2048;
+        let par_slots = rbitcoin_primitives::aux_pool::worker_count().saturating_add(1);
+        if rows.len() >= PAR_PACK_THRESHOLD && par_slots > 1 {
+            let step = rows.len().div_ceil(par_slots);
+            let active = rows.len().div_ceil(step);
+            let mut rest = &mut blob.spare_capacity_mut()[..total_bytes];
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
+                Vec::with_capacity(active);
+            type TailSlot = std::sync::Mutex<Option<Result<Vec<(u64, Vec<u8>)>, StoreError>>>;
+            let mut tail_parts: Vec<TailSlot> = Vec::with_capacity(active);
+            for c in 0..active {
+                let lo = c * step;
+                let n_c = (lo + step).min(rows.len()) - lo;
+                let (head, tail) = rest.split_at_mut(n_c * TXSTAT_ENTRY_LEN as usize);
+                dst_slices.push(std::sync::Mutex::new(Some(head)));
+                tail_parts.push(std::sync::Mutex::new(None));
+                rest = tail;
+            }
+            rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                let lo = c * step;
+                let hi = (lo + step).min(rows.len());
+                let Some(dst) = dst_slices[c]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let mut local_tails = Vec::new();
+                let res: Result<(), StoreError> = (|| {
+                    for (local_i, row) in rows[lo..hi].iter().enumerate() {
+                        let (cell, tail) = pack_cell(row)?;
+                        let off = local_i * TXSTAT_ENTRY_LEN as usize;
+                        // SAFETY: `cell` is 8 initialized bytes; layout matches `MaybeUninit<u8>`.
+                        let cell_uninit = unsafe {
+                            std::slice::from_raw_parts(
+                                cell.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                                cell.len(),
+                            )
+                        };
+                        dst[off..off + TXSTAT_ENTRY_LEN as usize].copy_from_slice(cell_uninit);
+                        if let Some(t) = tail {
+                            local_tails.push((base_count + 1 + (lo + local_i) as u64, t));
+                        }
+                    }
+                    Ok(())
+                })();
+                *tail_parts[c].lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(res.map(|()| local_tails));
+            });
+            for part in tail_parts {
+                let mut local = part
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("txstat pack chunk populated")?;
+                tails.append(&mut local);
+            }
+            // SAFETY: all `total_bytes` were written across disjoint slices
+            // after every chunk returned `Ok(())`.
+            unsafe {
+                blob.set_len(total_bytes);
+            }
+        } else {
+            for (i, row) in rows.iter().enumerate() {
+                let (cell, tail) = pack_cell(row)?;
+                blob.extend_from_slice(&cell);
+                if let Some(t) = tail {
+                    tails.push((base_count + 1 + i as u64, t));
+                }
             }
         }
         // Append-only: under the sector rule committed bytes land unchanged.

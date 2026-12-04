@@ -3798,3 +3798,45 @@ fn checkpoint_coalesces_segment_record_writes_across_pages_and_roll() {
         );
     }
 }
+
+#[test]
+fn slots_at_parallel_batch_matches_open_sealed_and_zero() {
+    let (_guard, d) = CleanDir::new();
+    const PAGE_BYTES: u64 = 4096;
+    let policy = Policy::DEFAULT;
+    let mut body = MemBody::new((64 * PAGE_BYTES) as usize);
+    let log = SpendPageLog::create_with(&d, policy).unwrap();
+    let mut sealed_notes = Vec::new();
+    for i in 0..400u64 {
+        let abs = (1 + i / 20) * PAGE_BYTES + (i % 20) * 8;
+        sealed_notes.push((abs, spent_meta(0x10_0000 + i)));
+    }
+    log.note_slots(&sealed_notes).unwrap();
+    reporting_commit(&log, 10, |_| Ok(true), &mut body, Some(10)).unwrap();
+
+    let mut open_notes = Vec::new();
+    for i in 0..400u64 {
+        let abs = (25 + i / 20) * PAGE_BYTES + (i % 20) * 8;
+        open_notes.push((abs, spent_meta(0x20_0000 + i)));
+    }
+    log.note_slots(&open_notes).unwrap();
+
+    let mut queries = Vec::with_capacity(1_200);
+    let mut expect = Vec::with_capacity(1_200);
+    for &(abs, meta) in &sealed_notes {
+        queries.push(abs);
+        expect.push(Some(meta));
+    }
+    for &(abs, meta) in &open_notes {
+        queries.push(abs);
+        expect.push(Some(meta));
+    }
+    for i in 0..400u64 {
+        queries.push((50 + i / 20) * PAGE_BYTES + (i % 20) * 8);
+        expect.push(Some([0u8; 8]));
+    }
+    let got = log
+        .slots_at_backend(&queries, rbitcoin_store::io_backend::read_io_backend())
+        .unwrap();
+    assert_eq!(got, expect);
+}

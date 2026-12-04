@@ -519,15 +519,54 @@ fn assemble_prepared_chunks(
         (buf, end)
     } else {
         let total_len: usize = encoded.iter().map(|(b, _)| b.len()).sum();
-        let mut blob = Vec::with_capacity(total_len);
+        let mut blob: Vec<u8> = Vec::with_capacity(total_len);
         let mut offset = start;
-        for (buf, rel_starts) in encoded {
+        let mut chunk_lens = Vec::with_capacity(encoded.len());
+        for (buf, rel_starts) in &encoded {
             let chunk_base = offset;
-            for rel in rel_starts {
+            for &rel in rel_starts {
                 starts.push(chunk_base + rel);
             }
             offset = offset.saturating_add(buf.len() as u64);
-            blob.extend_from_slice(&buf);
+            chunk_lens.push(buf.len());
+        }
+        const PAR_COPY_THRESHOLD: usize = 256 * 1024;
+        if total_len >= PAR_COPY_THRESHOLD && rbitcoin_primitives::aux_pool::worker_count() > 0 {
+            let mut rest = &mut blob.spare_capacity_mut()[..total_len];
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
+                Vec::with_capacity(encoded.len());
+            for &len in &chunk_lens {
+                let (head, tail) = rest.split_at_mut(len);
+                dst_slices.push(std::sync::Mutex::new(Some(head)));
+                rest = tail;
+            }
+            rbitcoin_primitives::aux_pool::for_each_index(encoded.len(), |c| {
+                if let Some(dst) = dst_slices[c]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let src = &encoded[c].0;
+                    // SAFETY: `src` is valid initialized bytes of length `dst.len()`;
+                    // casting `&[u8]` to `&[MaybeUninit<u8>]` preserves layout.
+                    let src_uninit = unsafe {
+                        std::slice::from_raw_parts(
+                            src.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                            src.len(),
+                        )
+                    };
+                    dst.copy_from_slice(src_uninit);
+                }
+            });
+            // SAFETY: every disjoint slice covering `0..total_len` was initialized
+            // by `copy_from_slice` before `for_each_index` returned.
+            unsafe {
+                blob.set_len(total_len);
+            }
+        } else {
+            for (buf, _) in encoded {
+                blob.extend_from_slice(&buf);
+            }
         }
         (blob, offset)
     };
