@@ -2712,9 +2712,8 @@ impl TxTable {
         let out = if jobs.len() >= OUTS_DECODE_PAR_THRESHOLD && par_slots > 1 {
             let step = jobs.len().div_ceil(par_slots);
             let active = jobs.len().div_ceil(step);
-            let slots: Vec<std::sync::Mutex<Option<Result<Vec<_>, StoreError>>>> = (0..active)
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<_>, StoreError>>>> =
+                (0..active).map(|_| std::sync::Mutex::new(None)).collect();
             rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
                 let lo = c * step;
                 let hi = (lo + step).min(jobs.len());

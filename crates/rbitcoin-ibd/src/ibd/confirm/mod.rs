@@ -3801,8 +3801,7 @@ fn batch_wire_sizes(batch: &rbitcoin_query::ScriptOkBatch) -> Vec<u64> {
                     .iter()
                     .map(|&(_, total)| u64::from(total))
                     .sum();
-                let header_and_cnt =
-                    80u64 + rbitcoin_primitives::compact_size_len(n as u64) as u64;
+                let header_and_cnt = 80u64 + rbitcoin_primitives::compact_size_len(n as u64) as u64;
                 sizes.push(header_and_cnt.saturating_add(txs_bytes));
                 off += n;
             }

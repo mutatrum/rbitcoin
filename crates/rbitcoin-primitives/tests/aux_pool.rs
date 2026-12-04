@@ -95,9 +95,10 @@ fn effective_worker_count_scales_down_while_script_pool_is_busy() {
 
     aux_pool::set_script_pool_busy(true);
     let busy = aux_pool::effective_worker_count();
-    assert!(
-        busy <= idle.min(1),
-        "busy effective_worker_count ({busy}) must cap to at most 1 helper (idle={idle})"
+    assert_eq!(
+        busy,
+        idle.min(2),
+        "busy effective_worker_count ({busy}) must cap to at most 2 helpers (idle={idle})"
     );
     aux_pool::set_script_pool_busy(false);
     assert_eq!(aux_pool::effective_worker_count(), idle);

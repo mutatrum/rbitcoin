@@ -487,9 +487,8 @@ fn decode_raw_batch(raw_batch: &[RawDecodeItem]) -> Vec<DecodedBlock> {
     }
     let step = raw_batch.len().div_ceil(workers);
     let active = raw_batch.len().div_ceil(step);
-    let slots: Vec<std::sync::Mutex<Option<Vec<DecodedBlock>>>> = (0..active)
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
+    let slots: Vec<std::sync::Mutex<Option<Vec<DecodedBlock>>>> =
+        (0..active).map(|_| std::sync::Mutex::new(None)).collect();
     rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
         let lo = c * step;
         let hi = (lo + step).min(raw_batch.len());

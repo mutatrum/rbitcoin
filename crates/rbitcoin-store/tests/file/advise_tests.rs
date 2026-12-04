@@ -795,10 +795,7 @@ fn script_worker_cannot_pread() {
 
 #[test]
 fn hint_writeback_through_advances_monotonically_by_stride() {
-    let path = std::env::temp_dir().join(format!(
-        "rbitcoin-writeback-hint-{}",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("rbitcoin-writeback-hint-{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let tf = TableFile::create(&path, TableKind::TxOut).unwrap();
     let stride = rbitcoin_store::file::WRITEBACK_HINT_STRIDE;

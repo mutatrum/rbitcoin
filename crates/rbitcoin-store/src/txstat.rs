@@ -729,9 +729,8 @@ impl TxStat {
     /// names an unsynced overflow blob. Returns `true` when at least one slot
     /// was written (and `self.blk` now needs a sync).
     pub fn flush_pending_blk_after_ovf_sync(&self) -> Result<bool, StoreError> {
-        let staged = std::mem::take(
-            &mut *self.pending_blk.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+        let staged =
+            std::mem::take(&mut *self.pending_blk.lock().unwrap_or_else(|e| e.into_inner()));
         if staged.is_empty() {
             return Ok(false);
         }
@@ -751,8 +750,7 @@ impl TxStat {
                 for &(_, slot) in &entries[i..j] {
                     run.extend_from_slice(&slot);
                 }
-                self.blk
-                    .write_at_pwrite(Self::slot_offset(start_hfk), &run)
+                self.blk.write_at_pwrite(Self::slot_offset(start_hfk), &run)
             };
             if let Err(e) = write_res {
                 let mut pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());

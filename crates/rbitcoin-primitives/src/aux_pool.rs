@@ -28,13 +28,13 @@ pub fn set_script_pool_busy(busy: bool) {
 }
 
 /// Helper worker count adjusted for active script verification waves: uses the
-/// full helper pool while scripts are idle, and caps to at most 1 helper while
+/// full helper pool while scripts are idle, and caps to at most 2 helpers while
 /// `rbtc-scripts-*` saturates all cores.
 #[inline]
 pub fn effective_worker_count() -> usize {
     let n = worker_count();
     if SCRIPT_POOL_BUSY.load(Ordering::Relaxed) {
-        n.min(1)
+        n.min(2)
     } else {
         n
     }
@@ -165,11 +165,7 @@ impl Drop for BatchGuard<'_> {
             let mut q = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
             q.retain(|b| !Arc::ptr_eq(b, &self.batch));
         }
-        let mut g = self
-            .batch
-            .done_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut g = self.batch.done_mu.lock().unwrap_or_else(|e| e.into_inner());
         while self.batch.active.load(Ordering::Acquire) > 0 {
             g = self
                 .batch

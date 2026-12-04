@@ -762,11 +762,7 @@ pub mod crypto {
         let ext_flag = u8::from(leaf.is_some());
 
         let mut eng = Sha256Engine::from_midstate(TAP_SIGHASH_MIDSTATE, 64);
-        if !anyone_can_pay
-            && output_type == SIGHASH_ALL
-            && annex_hash.is_none()
-            && leaf.is_none()
-        {
+        if !anyone_can_pay && output_type == SIGHASH_ALL && annex_hash.is_none() && leaf.is_none() {
             let [sha_amounts, sha_scriptpubkeys] = spent.get(job)?;
             let mut buf = [0u8; 175];
             buf[0] = 0;

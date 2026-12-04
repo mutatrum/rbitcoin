@@ -286,10 +286,47 @@ pub fn with_bulk_session<R>(
     }
 }
 
+const PARALLEL_URING_MIN_OPS: usize = 512;
+const PARALLEL_URING_MIN_CHUNK: usize = 256;
+
+/// Number of parallel thread-local Linux `io_uring` chunks for a bulk pread wave.
+#[doc(hidden)]
+#[inline]
+pub fn parallel_uring_chunks(op_count: usize, slots: usize) -> usize {
+    if op_count < PARALLEL_URING_MIN_OPS || slots <= 1 {
+        return 1;
+    }
+    slots.min(op_count / PARALLEL_URING_MIN_CHUNK).max(1)
+}
+
 /// Pipelined bulk pread via thread-local [`crate::uring_session::UringSession`].
 /// `user_data = op index`. Returns false → caller uses pread fallback.
+///
+/// On Linux `io_uring`, large waves fan out across `aux_pool` so each warm
+/// worker submits on its own persistent thread-local ring.
 #[doc(hidden)]
 pub fn pread_batch_uring(ops: &mut [ReadOp<'_>]) -> bool {
+    if PROBED_KIND.get() == Some(&crate::uring_session::SessionKind::Uring) {
+        let slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+        let active = parallel_uring_chunks(ops.len(), slots);
+        if active > 1 {
+            let chunk_len = ops.len().div_ceil(active);
+            let chunks: Vec<std::sync::Mutex<&mut [ReadOp<'_>]>> = ops
+                .chunks_mut(chunk_len)
+                .map(std::sync::Mutex::new)
+                .collect();
+            let all_ok = AtomicBool::new(true);
+            rbitcoin_primitives::aux_pool::for_each_index(chunks.len(), |c| {
+                let mut guard = chunks[c].lock().unwrap_or_else(|e| e.into_inner());
+                all_ok.fetch_and(pread_batch_uring_serial(&mut guard), Ordering::Relaxed);
+            });
+            return all_ok.load(Ordering::Relaxed);
+        }
+    }
+    pread_batch_uring_serial(ops)
+}
+
+fn pread_batch_uring_serial(ops: &mut [ReadOp<'_>]) -> bool {
     for op in ops.iter_mut() {
         op.result = if op.buf.is_empty() { 0 } else { i32::MIN };
     }

@@ -884,5 +884,8 @@ fn try_p2sh_nested_segwit_direct_matches_general_path() {
     )
     .expect("canonical P2SH-P2WSH hits direct path")
     .expect_err("empty witness fails p2wsh");
-    assert!(format!("{err_w}").contains("p2wsh empty witness"), "{err_w}");
+    assert!(
+        format!("{err_w}").contains("p2wsh empty witness"),
+        "{err_w}"
+    );
 }

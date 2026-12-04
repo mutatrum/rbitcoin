@@ -159,15 +159,11 @@ pub fn assemble_run(
         .sum();
     let mut pending_spent: crate::OutPointSet =
         crate::OutPointSet::with_capacity_and_hasher(total_ins, Default::default());
-    let mut pending_creates =
-        rbitcoin_consensus::block::PendingCreates::with_capacity_and_hasher(
-            total_txs,
-            Default::default(),
-        );
-    let mut spent_txids = rbitcoin_consensus::TxidSet::with_capacity_and_hasher(
-        total_ins,
+    let mut pending_creates = rbitcoin_consensus::block::PendingCreates::with_capacity_and_hasher(
+        total_txs,
         Default::default(),
     );
+    let mut spent_txids = crate::block_pipeline::SpentTxidFilter::default();
     let mut time_window: Vec<u32> = Vec::with_capacity(11);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(metas.len());
     let mut tx_fees: Vec<u64> = Vec::with_capacity(total_txs);

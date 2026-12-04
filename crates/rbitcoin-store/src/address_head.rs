@@ -769,9 +769,8 @@ impl AddressHead {
         }
         let step = mixed.len().div_ceil(workers);
         let active = mixed.len().div_ceil(step);
-        let slots: Vec<std::sync::Mutex<Option<Vec<Vec<Fk>>>>> = (0..active)
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
+        let slots: Vec<std::sync::Mutex<Option<Vec<Vec<Fk>>>>> =
+            (0..active).map(|_| std::sync::Mutex::new(None)).collect();
         rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
             let lo = c * step;
             let hi = (lo + step).min(mixed.len());

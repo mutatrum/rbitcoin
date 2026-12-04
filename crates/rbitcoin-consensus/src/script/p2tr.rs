@@ -218,7 +218,11 @@ pub fn verify_script_path(
     slices.extend(input.witness.iter());
 
     // Strip annex from the initial stack (still included in CHECKSIG sighash).
-    let annex = if slices.len() >= 2 && slices.last().is_some_and(|b| !b.is_empty() && b[0] == rbitcoin_primitives::OP_RESERVED) {
+    let annex = if slices.len() >= 2
+        && slices
+            .last()
+            .is_some_and(|b| !b.is_empty() && b[0] == rbitcoin_primitives::OP_RESERVED)
+    {
         slices.pop()
     } else {
         None

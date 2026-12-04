@@ -1774,9 +1774,11 @@ impl Query {
                 if let Some(pid) = create_fk.get() {
                     let in_same_hdr = match cur_hdr_range {
                         Some((s, e)) => pid >= s && pid < e,
-                        None => {
-                            ArchiveWritePlan::create_in_header_ranges(&per_header_ranges, tx_fk, pid)
-                        }
+                        None => ArchiveWritePlan::create_in_header_ranges(
+                            &per_header_ranges,
+                            tx_fk,
+                            pid,
+                        ),
                     };
                     if !in_same_hdr {
                         external_parent_vouts

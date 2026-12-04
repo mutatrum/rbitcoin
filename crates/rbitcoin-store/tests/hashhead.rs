@@ -938,7 +938,10 @@ fn slot_page_cache_dirty_slots_arm_only_touched_pages() {
     let slot_lo = 130u64; // offset 3152..3176 (strictly inside page 0)
     let key = [0x11u8; 16];
     cache.write_slot(slot_lo, &key, 42).unwrap();
-    let chunk = cache.chunks.get(&(slot_lo / rbitcoin_store::hashhead::SLOTS_PER_CHUNK)).unwrap();
+    let chunk = cache
+        .chunks
+        .get(&(slot_lo / rbitcoin_store::hashhead::SLOTS_PER_CHUNK))
+        .unwrap();
     assert_eq!(
         chunk.dirty_slot_pages(),
         vec![0],

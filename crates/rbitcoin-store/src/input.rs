@@ -397,8 +397,7 @@ impl Input {
             let mut rest = &mut body_bytes.spare_capacity_mut()[..total_body_bytes];
             let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [std::mem::MaybeUninit<u8>]>>> =
                 Vec::with_capacity(active);
-            let mut errs: Vec<std::sync::Mutex<Option<StoreError>>> =
-                Vec::with_capacity(active);
+            let mut errs: Vec<std::sync::Mutex<Option<StoreError>>> = Vec::with_capacity(active);
             for c in 0..active {
                 let lo = c * step;
                 let n_c = (lo + step).min(edges.len()) - lo;
