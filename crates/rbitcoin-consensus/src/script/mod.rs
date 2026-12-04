@@ -50,10 +50,24 @@ pub use classify::is_anyone_can_spend;
 ///
 /// On failure, [`ConsensusError::Script`] messages are annotated with `txid=` and
 /// `vin=` so IBD logs name the failing spend (batch-first height alone is not enough).
+/// Verify all inputs of `job`.
 pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
+    verify_job_input_range(job, 0, job.tx.input.len() as u32)
+}
+
+/// Verify inputs `start..end` (clamped to `tx.input.len()`) of `job`.
+///
+/// Shares `job.pre` and `job.tap_spent` across parallel slices of the same
+/// multi-input transaction so Taproot `sha_amounts`/`sha_scriptpubkeys` and
+/// BIP143 midstates are computed at most once per transaction.
+pub fn verify_job_input_range(
+    job: &ScriptCheckJob,
+    start: u32,
+    end: u32,
+) -> Result<(), ConsensusError> {
     // JobTx may be shared wire Arc — always take &Transaction (not &JobTx).
     let tx: &Transaction = &job.tx;
-    let mut inputs = job.inputs();
+    let mut inputs = job.input_range(start, end);
     let Some(first) = inputs.next() else {
         return Ok(());
     };
@@ -61,10 +75,17 @@ pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError>
     if !pure_anyone_can_spend(tx, first, script0) {
         return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs);
     }
-    for i in inputs {
-        let (_, script) = job.prevout_parts(i)?;
-        if !pure_anyone_can_spend(tx, i, script) {
-            return verify_loaded_inputs(job, tx);
+    for ii in inputs {
+        let (value, script) = job.prevout_parts(ii)?;
+        if !pure_anyone_can_spend(tx, ii, script) {
+            return verify_loaded_inputs_from(
+                job,
+                tx,
+                ii,
+                value,
+                script,
+                job.input_range(ii.get() as u32 + 1, end),
+            );
         }
     }
     Ok(())
@@ -88,15 +109,6 @@ fn midstate_row(job: &ScriptCheckJob) -> Result<&crate::TxScriptPrecompute, Cons
     }
 }
 
-fn verify_loaded_inputs(job: &ScriptCheckJob, tx: &Transaction) -> Result<(), ConsensusError> {
-    let mut inputs = job.inputs();
-    let Some(first) = inputs.next() else {
-        return Ok(());
-    };
-    let (value0, script0) = job.prevout_parts(first)?;
-    verify_loaded_inputs_from(job, tx, first, value0, script0, inputs)
-}
-
 fn verify_loaded_inputs_from(
     job: &ScriptCheckJob,
     tx: &Transaction,
@@ -107,14 +119,14 @@ fn verify_loaded_inputs_from(
 ) -> Result<(), ConsensusError> {
     let mut cache = None;
     let pre = midstate_row(job)?;
-    let tap_spent = crypto::TapSpentHashes::default();
+    let tap_spent = &job.tap_spent;
     verify_input(
         job,
         first,
         tx,
         &mut cache,
         pre,
-        &tap_spent,
+        tap_spent,
         Amount::from_sat(value0),
         script0,
     )
@@ -127,7 +139,7 @@ fn verify_loaded_inputs_from(
             tx,
             &mut cache,
             pre,
-            &tap_spent,
+            tap_spent,
             Amount::from_sat(value),
             script,
         )
@@ -654,7 +666,7 @@ pub mod crypto {
     ///
     /// Hashes borrowed script bytes from the job. Does not build `TxOut`.
     #[derive(Default)]
-    pub struct TapSpentHashes(std::cell::OnceCell<[[u8; 32]; 2]>);
+    pub struct TapSpentHashes(std::sync::OnceLock<[[u8; 32]; 2]>);
 
     impl TapSpentHashes {
         #[doc(hidden)]

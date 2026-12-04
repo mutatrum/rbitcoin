@@ -1116,7 +1116,10 @@ pub struct ScriptCheckJob {
     pub(crate) legacy_budget: crate::script::interpreter::LegacyBudget,
     /// Lookup/structure `TxPrecompute`. Set on the confirm path; tests lazy-`from_tx`.
     pub pre: std::sync::OnceLock<JobPre>,
+    /// Shared BIP341 spent-output hashes across parallel input slices of this tx.
+    pub(crate) tap_spent: crate::script::crypto::TapSpentHashes,
     skip_segwit_midstates: bool,
+    signet_challenge: bool,
 }
 
 impl Deref for ScriptCheckJob {
@@ -1147,6 +1150,13 @@ impl ScriptCheckJob {
     pub fn inputs(&self) -> impl Iterator<Item = InputIndex> {
         let n = self.tx.input.len() as u32;
         (0..n).map(InputIndex)
+    }
+
+    /// Input indices in `start..end`, clamped to `self.tx.input.len()`.
+    #[inline]
+    pub fn input_range(&self, start: u32, end: u32) -> impl Iterator<Item = InputIndex> {
+        let n = self.tx.input.len() as u32;
+        (start.min(n)..end.min(n)).map(InputIndex)
     }
 
     /// Build a job hashing `tx` once for [`Self::txid`] (tests / detached verify).
@@ -1234,8 +1244,22 @@ impl ScriptCheckJob {
             flags,
             legacy_budget: crate::script::interpreter::LegacyBudget::unarmed(),
             pre: std::sync::OnceLock::new(),
+            tap_spent: crate::script::crypto::TapSpentHashes::default(),
             skip_segwit_midstates,
+            signet_challenge: false,
         }
+    }
+
+    /// True when this job checks a BIP325 signet block challenge (never skipped
+    /// by milestones or mempool preverification).
+    #[inline]
+    pub fn is_signet_challenge(&self) -> bool {
+        self.signet_challenge
+    }
+
+    #[inline]
+    pub(crate) fn mark_signet_challenge(&mut self) {
+        self.signet_challenge = true;
     }
 
     /// No witness items. Verify uses the static base row and leaves [`Self::pre`] empty.
@@ -1463,7 +1487,26 @@ pub fn reject_one_create(
 
 #[inline]
 pub fn verify_one_script_job(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    crate::script::verify_job_all_inputs(job)
+    if job.is_signet_challenge() {
+        crate::signet::verify_challenge_job(job)
+    } else {
+        crate::script::verify_job_all_inputs(job)
+    }
+}
+
+/// Verify a subrange `start..end` of inputs on `job` (for parallel verification
+/// of multi-input transactions).
+#[inline]
+pub fn verify_script_job_range(
+    job: &ScriptCheckJob,
+    start: u32,
+    end: u32,
+) -> Result<(), ConsensusError> {
+    if job.is_signet_challenge() {
+        crate::signet::verify_challenge_job(job)
+    } else {
+        crate::script::verify_job_input_range(job, start, end)
+    }
 }
 
 /// Halving subsidy. Regtest interval is 150; other networks 210_000 (Core).

@@ -550,3 +550,28 @@ fn modified_merkle_three_leaves() {
     assert_ne!(root.to_byte_array(), cb.compute_txid().to_byte_array());
     let _ = cb;
 }
+
+#[test]
+fn build_signet_challenge_job_with_txids_matches_and_rejects_bad_challenge() {
+    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
+    let block: Block = deserialize(raw).unwrap();
+    let txids: Vec<[u8; 32]> = block
+        .txdata
+        .iter()
+        .map(|tx| tx.compute_txid().to_byte_array())
+        .collect();
+    let challenge = default_signet_challenge();
+    let job = build_signet_challenge_job(&block, challenge.as_script(), Some(&txids))
+        .unwrap()
+        .expect("non-genesis signet block produces a challenge job");
+    assert!(job.is_signet_challenge());
+    rbitcoin_consensus::block::verify_one_script_job(&job).expect("real signet block 1 verifies");
+
+    let reject_challenge = ScriptBuf::from_bytes(vec![0x00]); // OP_FALSE
+    let bad_job = build_signet_challenge_job(&block, reject_challenge.as_script(), Some(&txids))
+        .unwrap()
+        .expect("challenge job built");
+    let err = rbitcoin_consensus::block::verify_one_script_job(&bad_job)
+        .expect_err("failing challenge must reject");
+    assert_eq!(err.to_string(), "bad block: signet solution invalid");
+}
