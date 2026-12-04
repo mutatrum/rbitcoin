@@ -889,10 +889,55 @@ fn flush_through_skips_put_lock_for_already_durable_headers() {
         "flush_through past durable_count must wait on put_lock"
     );
     drop(g);
-    rx2.recv_timeout(Duration::from_secs(2))
-        .expect("flush_through did not finish after put_lock release")
-        .unwrap();
+    let slow_res = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("flush_through did not finish after put_lock release");
+    assert!(
+        matches!(slow_res, Err(StoreError::NotFound)),
+        "flush_through past count() must return NotFound after flushing: {slow_res:?}"
+    );
     slow_thr.join().unwrap();
     assert_eq!(fk1, Fk(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed `head.insert_many` poisons the header table: `flush()` must not
+/// copy `count` into `durable_count` over missing index entries, and
+/// `flush_through` must reject both poisoned tables and FKs beyond `count()`.
+#[cfg(debug_assertions)]
+#[test]
+fn flush_does_not_certify_missing_head_entries_or_nonexistent_fks() {
+    let dir = tmp();
+    let t = HeaderTable::create_tiny(&dir).unwrap();
+    let fk1 = t.ensure(&sample([0xD1; 32])).unwrap();
+    assert_eq!(t.durable_count(), fk1.0);
+
+    // Requesting an FK beyond stored count must not succeed.
+    assert!(
+        matches!(t.flush_through(fk1.0 + 1), Err(StoreError::NotFound)),
+        "flush_through past count() must return NotFound"
+    );
+
+    // Fail the next header.head write so body appends & count advances to 2,
+    // while head.insert_many fails and poisons `t.body`.
+    let head_h = t.head.gens.read().unwrap()[0].file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_pread_after(head_h, 1, 1);
+    let res = t.ensure(&sample([0xD2; 32]));
+    rbitcoin_store::io_handle::arm_fail_preads(head_h, 0);
+    assert!(res.is_err(), "failed head flush must fail ensure");
+    assert!(t.body.poisoned(), "failed head insert must poison body");
+    assert_eq!(t.count(), 2);
+    assert_eq!(t.durable_count(), 1);
+
+    let _ = t.flush();
+    assert_eq!(
+        t.durable_count(),
+        1,
+        "flush must not advance durable_count over missing header.head entries"
+    );
+    assert!(
+        t.flush_through(2).is_err(),
+        "flush_through must fail for unindexed poisoned header"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1127,4 +1127,17 @@ fn flush_class_c_tip_syncs_strong_and_ranges_before_confirmed() {
         confirmed_len_before,
         "confirmed.body must not advance on disk when strong_tx sync fails"
     );
+
+    // Injecting an after-payload failure on strong_tx must also stop strictly
+    // between the pre-tip wave and the confirmed[] wave.
+    rbitcoin_store::chain::fail_next_array_flush_after_payload(s.strong_tx.table.file.path());
+    assert!(
+        s.flush_class_c_tip().is_err(),
+        "after-payload hook on strong_tx must fail flush_class_c_tip"
+    );
+    assert_eq!(
+        s.confirmed.arr.file.logical_len(),
+        confirmed_len_before,
+        "confirmed.body must not advance when strong_tx fails after its wave"
+    );
 }

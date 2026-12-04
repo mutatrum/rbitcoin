@@ -111,6 +111,19 @@ impl FlatInputEdges {
     pub fn is_empty(&self) -> bool {
         self.counts.is_empty()
     }
+
+    /// Validate that `edges.len()` matches `counts.iter().sum()` and every edge
+    /// satisfies its packed bit-width invariants.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let expected_edges: usize = self.counts.iter().map(|&n| usize::from(n)).sum();
+        if expected_edges != self.edges.len() {
+            return Err(StoreError::Corrupt("input edge flat batch length"));
+        }
+        for &edge in &self.edges {
+            edge.pack()?;
+        }
+        Ok(())
+    }
 }
 
 impl Input {
@@ -424,12 +437,12 @@ impl Input {
             let _ = file.publish_end(at + bytes.len() as u64, false);
             Ok(())
         };
-        if counts.is_empty() {
-            return Ok(());
-        }
         let expected_edges: usize = counts.iter().map(|&n| usize::from(n)).sum();
         if expected_edges != edges.len() {
             return Err(StoreError::Corrupt("input edge flat batch length"));
+        }
+        if counts.is_empty() {
+            return Ok(());
         }
         let base = self.count.load(Ordering::Acquire);
         let mut loc_bytes = Vec::with_capacity(counts.len() * 2);

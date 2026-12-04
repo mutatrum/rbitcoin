@@ -580,4 +580,40 @@ fn build_signet_challenge_job_with_txids_matches_and_rejects_bad_challenge() {
         ),
         "{err}"
     );
+
+    // Multi-tx block: precomputed non-coinbase txids must produce the exact
+    // same Signet challenge job as recomputing txids from scratch.
+    let dummy = |n: u8| Transaction {
+        version: bitcoin::transaction::Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array([n; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut multi = block.clone();
+    multi.txdata.push(dummy(1));
+    multi.txdata.push(dummy(2));
+    let multi_txids: Vec<[u8; 32]> = multi
+        .txdata
+        .iter()
+        .map(|tx| tx.compute_txid().to_byte_array())
+        .collect();
+    let job_cached = build_signet_challenge_job(&multi, challenge.as_script(), Some(&multi_txids))
+        .unwrap()
+        .expect("multi-tx cached job");
+    let job_fresh = build_signet_challenge_job(&multi, challenge.as_script(), None)
+        .unwrap()
+        .expect("multi-tx fresh job");
+    assert_eq!(job_cached.tx.compute_txid(), job_fresh.tx.compute_txid());
+    assert_eq!(job_cached.txid, job_fresh.txid);
 }

@@ -697,6 +697,7 @@ impl HeaderTable {
         #[cfg(not(debug_assertions))]
         let hold_armed = false;
         if !hold_armed
+            && !self.body.poisoned()
             && min_fk
                 <= self
                     .durable_count
@@ -704,17 +705,28 @@ impl HeaderTable {
         {
             return Ok(());
         }
-        self.flush()
+        self.flush()?;
+        self.body.refuse_if_poisoned()?;
+        if min_fk
+            > self
+                .durable_count
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
         let _g = self.put_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.body.flush()?;
         self.head.flush()?;
-        self.durable_count.store(
-            self.count.load(std::sync::atomic::Ordering::Acquire),
-            std::sync::atomic::Ordering::Release,
-        );
+        if !self.body.poisoned() {
+            self.durable_count.store(
+                self.count.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         #[cfg(debug_assertions)]
         flush_hold::wait();
         Ok(())

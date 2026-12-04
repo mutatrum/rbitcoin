@@ -1601,5 +1601,10 @@ pub async fn ibd_cancellable(
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
     }
+    if !cancelled_exit {
+        if let Err(e) = hub.query.join_tip_flush() {
+            return Err(NetError::Consensus(format!("IBD tip flush failed: {e}")));
+        }
+    }
     Ok(n)
 }

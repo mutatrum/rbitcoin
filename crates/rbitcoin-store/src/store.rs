@@ -2796,6 +2796,29 @@ impl Store {
             && !self.header_txs.count.is_fd_only()
     }
 
+    fn flush_class_c_tip_inner(&self) -> Result<(Option<Height>, bool), StoreError> {
+        self.txs.sync_class_a_data()?;
+        let need_header_fk = self
+            .confirmed
+            .max_header_fk()
+            .max(self.header_txs.first.len())
+            .min(self.headers.count());
+        self.headers.flush_through(need_header_fk)?;
+        // One mark for the four Class C files, then tip_seal. Confirmed is
+        // last in the persist order so a kill cannot advance tip first.
+        {
+            let _write = self.header_txs.write_guard();
+            flush_class_c_tables(&[
+                &self.strong_tx.table,
+                &self.header_txs.first,
+                &self.header_txs.count,
+                &self.confirmed.arr,
+            ])?;
+        }
+        let published = self.publish_tip_seal()?;
+        Ok((self.confirmed.tip_height(), published))
+    }
+
     /// Full Class C **connect** barrier: Class A `sync_data`, the pre-tip
     /// tables, then `confirmed[]` last, then the soft
     /// [`crate::integrity::TIP_SEAL_NAME`].
@@ -2813,28 +2836,12 @@ impl Store {
     /// every uncommitted in-memory body, including `loadq` and the
     /// process-local body queue; restart re-downloads them.
     ///
-    /// The tip this call sealed, `None` for an empty chain. After a failed
-    /// Class A write or sync, the latch fails this call.
+    /// The tip this call sealed, `None` for an empty chain or when the tip
+    /// header could not be read to publish `tip_seal`. After a failed Class A
+    /// write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {
-        self.txs.sync_class_a_data()?;
-        let need_header_fk = self
-            .confirmed
-            .max_header_fk()
-            .max(self.header_txs.first.len());
-        self.headers.flush_through(need_header_fk)?;
-        // One mark for the four Class C files, then tip_seal. Confirmed is
-        // last in the persist order so a kill cannot advance tip first.
-        {
-            let _write = self.header_txs.write_guard();
-            flush_class_c_tables(&[
-                &self.strong_tx.table,
-                &self.header_txs.first,
-                &self.header_txs.count,
-                &self.confirmed.arr,
-            ])?;
-        }
-        self.publish_tip_seal()?;
-        Ok(self.confirmed.tip_height())
+        let (tip, published) = self.flush_class_c_tip_inner()?;
+        Ok(if published { tip } else { None })
     }
 
     /// Flush only `confirmed[]` (tip length / tip header map).
@@ -2905,10 +2912,22 @@ impl Store {
         let headers_synced = headers.is_ok();
         step("headers", headers);
         let tip_seal = if seal_tip && headers_synced {
-            match self.flush_class_c_tip() {
-                Ok(landed) => {
+            match self.flush_class_c_tip_inner() {
+                Ok((landed, true)) => {
                     step("tip seal", Ok(()));
                     ShutdownTipSeal::Landed(landed)
+                }
+                Ok((Some(tip), false)) => {
+                    rbitcoin_log::warn!(
+                        "store: shutdown flush — tip seal unpublished for height {} \
+                         (tip header unreadable); the next start resumes from the previous seal",
+                        tip.0
+                    );
+                    ShutdownTipSeal::Skipped
+                }
+                Ok((None, false)) => {
+                    step("tip seal", Ok(()));
+                    ShutdownTipSeal::Landed(None)
                 }
                 Err(e) => {
                     step("tip seal", Err(e));

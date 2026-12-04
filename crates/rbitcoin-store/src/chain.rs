@@ -1225,9 +1225,18 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
     };
     let mut spans = Vec::with_capacity(dirty.len());
     persist_class_c_wave(&dirty[..split], &mut spans)?;
+    #[cfg(debug_assertions)]
+    for (t, _, _) in &dirty[..split] {
+        if take_fail_after_payload(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected array payload failure"),
+            ));
+        }
+    }
     persist_class_c_wave(&dirty[split..], &mut spans)?;
     #[cfg(debug_assertions)]
-    for (t, _, _) in &dirty {
+    for (t, _, _) in &dirty[split..] {
         if take_fail_after_payload(t.file.path()) {
             return Err(StoreError::io(
                 t.file.path(),

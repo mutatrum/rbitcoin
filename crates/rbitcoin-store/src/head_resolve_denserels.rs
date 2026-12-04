@@ -227,6 +227,7 @@ pub fn resolve_fk_and_range_batch_cancellable(
 ) -> Result<Vec<crate::tx_table::TxidFkRange>, StoreError> {
     if txids.is_empty() {
         crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
         return Ok(Vec::new());
     }
     match io_backend::read_io_backend() {
@@ -254,6 +255,7 @@ pub fn resolve_fk_only_batch_cancellable(
 ) -> Result<Vec<TxidFk>, StoreError> {
     if txids.is_empty() {
         crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
         return Ok(Vec::new());
     }
     let ident = match io_backend::read_io_backend() {
@@ -325,20 +327,57 @@ fn has_fenced_match(
     mixed_key: &[u8; 32],
     fence: &HeightFence,
     ctx: &mut crate::IoCtx<'_>,
+    body_lookups: &mut u64,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, StoreError> {
-    let mut probed = table.head.probe_candidates_batch_wave(
+    if cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
+    let side = table.txid_sidefile();
+    let check_cands = |cands: Vec<Fk>, body_lookups: &mut u64| -> Result<bool, StoreError> {
+        for fk in cands {
+            if fence.height_of(fk).is_some() {
+                continue;
+            }
+            if cancelled() {
+                return Err(StoreError::Cancelled("txid batch"));
+            }
+            *body_lookups = body_lookups.saturating_add(1);
+            match side.get_read_at(fk) {
+                Ok(g) if g == *txid => return Ok(true),
+                Ok(_) | Err(StoreError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    };
+    let mut open = table.head.probe_candidates_batch_wave(
         std::slice::from_ref(mixed_key),
-        HeadProbeWave::All,
+        HeadProbeWave::Open,
         None,
         ctx,
     )?;
-    let Some(all_cands) = probed.pop() else {
-        return Ok(false);
-    };
-    let side = table.txid_sidefile();
-    Ok(all_cands
-        .into_iter()
-        .any(|fk| fence.height_of(fk).is_none() && side.get_read_at(fk).is_ok_and(|g| g == *txid)))
+    if let Some(cands) = open.pop() {
+        if check_cands(cands, body_lookups)? {
+            return Ok(true);
+        }
+    }
+    let n_segs = table.head.segment_count();
+    let mixed_slice = std::slice::from_ref(mixed_key);
+    for si in (0..n_segs).rev() {
+        if cancelled() {
+            return Err(StoreError::Cancelled("txid batch"));
+        }
+        let cands = table
+            .head
+            .probe_sealed_segment(mixed_slice, si, &[0], ctx)?;
+        for (_, list) in cands {
+            if check_cands(list, body_lookups)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[doc(hidden)]
@@ -350,6 +389,14 @@ pub fn resolve_identity_core(
     session: Option<&mut UringSession>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<IdentityHits, StoreError> {
+    if txids.is_empty() {
+        crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
+        return Ok(IdentityHits { picked: Vec::new() });
+    }
+    if cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
     crate::head_resolve_stats::add_keys(txids.len() as u64);
 
     let mixed: Vec<[u8; 32]> = txids.iter().map(|t| table.secret.mix_txid(t)).collect();
@@ -382,6 +429,9 @@ pub fn resolve_identity_core(
     cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &open));
     let fence_filter = if tip_only { heights } else { None };
     retain_fence_cands(&mut open, fence_filter);
+    if open.is_empty() && cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
     if !open.is_empty() {
         id_idx_wave(
             txids,
@@ -465,6 +515,8 @@ pub fn resolve_identity_core(
                     &mixed[first_miss],
                     fence,
                     &mut ctx,
+                    &mut body_lookups,
+                    cancelled,
                 )?
             {
                 had_id[first_miss] = true;

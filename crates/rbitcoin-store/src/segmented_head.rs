@@ -1327,8 +1327,8 @@ impl Drop for SegmentedTxHead {
     }
 }
 
-/// Snapshot whose footer generation equals `count`. Missing, generation 0
-/// (when `count` is not 0), a short image, or a read error is `None`.
+/// Snapshot whose non-zero footer generation equals `count`. Missing,
+/// generation 0, a short image, or a read error is `None`.
 fn load_trusted_snapshot(
     path: &Path,
     layout: HeadLayout,
@@ -1346,7 +1346,7 @@ fn load_trusted_snapshot(
     if image.layout().bits != layout.bits {
         return Err(StoreError::Corrupt("tx.head segment layout mismatch"));
     }
-    if image.generation() != count {
+    if image.generation() == 0 || image.generation() != count {
         return Ok(None);
     }
     Ok(image.load().map_or_else(|e| ignored_snapshot(&e), Some))

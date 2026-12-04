@@ -30,6 +30,7 @@ pub enum ScriptWorkItem {
     Whole(ScriptCheckJob),
     Slice {
         job: Arc<ScriptCheckJob>,
+        tap_spent: Arc<rbitcoin_consensus::script::crypto::TapSpentHashes>,
         start: u32,
         end: u32,
     },
@@ -67,11 +68,14 @@ pub fn take_script_jobs(
             let n_in = job.tx.input.len() as u32;
             if n_in > SCRIPT_INPUT_SLICE {
                 let shared = Arc::new(job);
+                let tap_spent =
+                    Arc::new(rbitcoin_consensus::script::crypto::TapSpentHashes::default());
                 let mut start = 0u32;
                 while start < n_in {
                     let end = start.saturating_add(SCRIPT_INPUT_SLICE).min(n_in);
                     jobs.push(ScriptWorkItem::Slice {
                         job: Arc::clone(&shared),
+                        tap_spent: Arc::clone(&tap_spent),
                         start,
                         end,
                     });
@@ -131,7 +135,12 @@ pub fn outcome_from(
 pub fn apply_script(item: &ScriptWorkItem) -> Result<(), ConsensusError> {
     match item {
         ScriptWorkItem::Whole(job) => verify_one_script_job(job),
-        ScriptWorkItem::Slice { job, start, end } => verify_script_job_range(job, *start, *end),
+        ScriptWorkItem::Slice {
+            job,
+            tap_spent,
+            start,
+            end,
+        } => verify_script_job_range(job, *start, *end, tap_spent),
     }
 }
 

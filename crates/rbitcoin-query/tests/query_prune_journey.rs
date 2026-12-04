@@ -1245,6 +1245,8 @@ fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
     assert_eq!(q.tip_height(), Some(Height(keep)));
     assert_eq!(q.sealed_tip.get(), Some(Height(keep)));
 
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
     q.enter_direct_index_mode_sh(false).unwrap();
     let (prev, parent) = resume(&q, &mut hashes);
     connect_range(&q, prev, Some(parent), 3, &[0x73], &mut hashes);

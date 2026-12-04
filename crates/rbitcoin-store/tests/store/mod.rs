@@ -1879,8 +1879,8 @@ fn tiponly_unconnected_candidates_skip_txid_body_reads() {
     assert!(hits.iter().all(|(_, row)| row.is_none()));
     assert_eq!(
         rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
-        0,
-        "unconnected open-tail candidates must not trigger txid.body preads in TipOnly mode"
+        1,
+        "unconnected open-tail candidates must only run the single diagnostic LeftoverMissOn::Fence pread"
     );
     let (on, cands) = rbitcoin_store::head_resolve_stats::take_leftover_miss().expect("classified");
     assert_eq!(on, LeftoverMissOn::Fence);
@@ -3469,4 +3469,161 @@ fn store_fence_and_seqsigwit_cells() {
     keys.sort();
     let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
     assert_eq!(hits.len(), 2);
+}
+
+/// Malformed `FlatInputEdges` passed to `put_pins_encoded` must fail before
+/// writing any Class A tables or latching a Class A failure.
+#[test]
+fn put_pins_encoded_validates_flat_input_edges_before_writing_class_a() {
+    struct TestPin(TxRecord);
+    impl rbitcoin_store::PackedCreate for TestPin {
+        fn packed_txid(&self) -> [u8; 32] {
+            self.0.txid
+        }
+        fn packed_tx(&self) -> &TxRecord {
+            &self.0
+        }
+        fn packed_n_out(&self) -> u32 {
+            1
+        }
+        fn packed_outs_est(&self) -> usize {
+            16
+        }
+        fn encode_txout_body(
+            &self,
+            buf: &mut Vec<u8>,
+            secret: Option<&rbitcoin_store::StoreSecret>,
+        ) {
+            let mut raw = vec![0u8; 16];
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut raw);
+            }
+            buf.extend_from_slice(&raw);
+        }
+    }
+
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let pin = TestPin(TxRecord {
+        txid: [0x61; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    });
+    let txstat = [rbitcoin_store::TxStatRow {
+        fee_sat: 0,
+        base: 60,
+        wit_extra: 0,
+    }];
+    // counts.len() == 1 matches pins.len(), but edges.len() == 0 != counts[0] == 2.
+    let bad_edges = rbitcoin_store::FlatInputEdges {
+        counts: vec![2],
+        edges: Vec::new(),
+    };
+    let err = s
+        .txs
+        .put_pins_encoded(&[&pin], true, &txstat, &[], &bad_edges, 0, |_, _| {})
+        .expect_err("mismatched flat edge count must fail");
+    assert!(matches!(
+        err,
+        StoreError::Corrupt("input edge flat batch length")
+    ));
+    assert_eq!(
+        s.txs.body.count(),
+        0,
+        "malformed FlatInputEdges must not write Class A bodies before validation"
+    );
+    // Subsequent valid Class A append must succeed (Class A must NOT be latched failed).
+    let good_edges = rbitcoin_store::FlatInputEdges {
+        counts: vec![1],
+        edges: vec![rbitcoin_store::InputEdge::coinbase()],
+    };
+    let (fks, _) = s
+        .txs
+        .put_pins_encoded(&[&pin], true, &txstat, &[], &good_edges, 0, |_, _| {})
+        .expect("subsequent valid append must succeed without Class A latch");
+    assert_eq!(fks, vec![Fk(1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TipOnly lookup must check cancellation even when fence filtering empties
+/// open candidates, reset `last_batch_body_lookups` on empty batches, and
+/// propagate non-`NotFound` `txid.body` errors during `has_fenced_match`.
+#[cfg(debug_assertions)]
+#[test]
+fn tiponly_empty_batch_cancelled_filter_and_fenced_pread_error() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let txid = [0x6B; 32];
+    let rec = TxRecord {
+        txid,
+        version: 1,
+        locktime: 0,
+        input_count: 0,
+        output_count: 1,
+    };
+    s.put_tx_full_batch_indexed(
+        &[(rec, vec![], vec![OutputRecord::unspent(1, vec![0x51])])],
+        true,
+    )
+    .unwrap();
+
+    // 1. Cancelled callback must fire even when fence filtering empties open candidates.
+    let fence = s.height_fence_snapshot();
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &|| true,
+    )
+    .expect_err("cancelled TipOnly lookup with filtered open candidates must return Cancelled");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+
+    // 2. Diagnostic `has_fenced_match` must propagate I/O error on `txid.body` pread.
+    let side_h = s.txs.txid_sidefile().file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_preads(side_h, 1);
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &|| false,
+    );
+    rbitcoin_store::io_handle::arm_fail_preads(side_h, 0);
+    assert!(
+        matches!(err, Err(StoreError::Io { .. })),
+        "has_fenced_match must propagate txid.body pread I/O errors: {err:?}"
+    );
+
+    // 3. Normal miss records diagnostic pread (> 0), then an empty batch resets it to 0.
+    let _ = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        1,
+        "diagnostic has_fenced_match pread must be counted in last_batch_body_lookups"
+    );
+    let empty = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[],
+        Some(&fence),
+        true,
+        &|| false,
+    )
+    .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        0,
+        "empty batch must reset last_batch_body_lookups to 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

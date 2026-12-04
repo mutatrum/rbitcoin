@@ -1116,8 +1116,6 @@ pub struct ScriptCheckJob {
     pub(crate) legacy_budget: crate::script::interpreter::LegacyBudget,
     /// Lookup/structure `TxPrecompute`. Set on the confirm path; tests lazy-`from_tx`.
     pub pre: std::sync::OnceLock<JobPre>,
-    /// Shared BIP341 spent-output hashes across parallel input slices of this tx.
-    pub(crate) tap_spent: crate::script::crypto::TapSpentHashes,
     skip_segwit_midstates: bool,
     signet_challenge: bool,
 }
@@ -1244,7 +1242,6 @@ impl ScriptCheckJob {
             flags,
             legacy_budget: crate::script::interpreter::LegacyBudget::unarmed(),
             pre: std::sync::OnceLock::new(),
-            tap_spent: crate::script::crypto::TapSpentHashes::default(),
             skip_segwit_midstates,
             signet_challenge: false,
         }
@@ -1495,17 +1492,19 @@ pub fn verify_one_script_job(job: &ScriptCheckJob) -> Result<(), ConsensusError>
 }
 
 /// Verify a subrange `start..end` of inputs on `job` (for parallel verification
-/// of multi-input transactions).
+/// of multi-input transactions), sharing `tap_spent` across slices of the same
+/// verification wave.
 #[inline]
 pub fn verify_script_job_range(
     job: &ScriptCheckJob,
     start: u32,
     end: u32,
+    tap_spent: &crate::script::crypto::TapSpentHashes,
 ) -> Result<(), ConsensusError> {
     if job.is_signet_challenge() {
         crate::signet::verify_challenge_job(job)
     } else {
-        crate::script::verify_job_input_range(job, start, end)
+        crate::script::verify_job_input_range_with_tap_spent(job, start, end, tap_spent)
     }
 }
 

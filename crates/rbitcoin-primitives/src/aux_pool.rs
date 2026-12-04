@@ -148,9 +148,17 @@ fn run_worker_batch(batch: &Batch) {
         }));
         if let Err(payload) = res {
             batch.cancelled.store(true, Ordering::Release);
-            let mut slot = batch.panic.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(payload);
+            let extra = {
+                let mut slot = batch.panic.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(payload);
+                    None
+                } else {
+                    Some(payload)
+                }
+            };
+            if let Some(extra) = extra {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(extra)));
             }
             return;
         }
@@ -176,6 +184,18 @@ impl Drop for BatchGuard<'_> {
                 .done_cv
                 .wait(g)
                 .unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        if std::thread::panicking() {
+            let stored = self
+                .batch
+                .panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(stored) = stored {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(stored)));
+            }
         }
     }
 }

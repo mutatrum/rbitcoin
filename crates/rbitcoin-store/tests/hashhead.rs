@@ -947,11 +947,45 @@ fn slot_page_cache_dirty_slots_arm_only_touched_pages() {
         vec![0],
         "touching one slot inside page 0 must not arm page 4096 of the same 3 KiB chunk"
     );
-    cache.flush().unwrap();
-    drop(h);
-    let reopened = HashHead::open(&path).unwrap();
-    let mut full = [0u8; 32];
-    full[..16].copy_from_slice(&key);
-    assert_eq!(reopened.get(&full).unwrap(), None); // key was placed at slot_lo directly
-    cleanup_hh(&path);
+    #[cfg(debug_assertions)]
+    {
+        // Observe the actual guard mark armed by production `SlotPageCache::flush`.
+        fail_next_hash_head_flush_after_ahead(&path);
+        assert!(
+            cache.flush().is_err(),
+            "failpoint must stop after arming guard/header.head"
+        );
+        let mark_path = path.parent().unwrap().join("guard/header.head");
+        let mark = std::fs::read(&mark_path).expect("guard/header.head must be armed");
+        let count = u32::from_le_bytes(mark[8..12].try_into().unwrap());
+        assert_eq!(
+            count, 1,
+            "production SlotPageCache::flush must arm only 1 page (page 0), not page 4096"
+        );
+        let name_len = u16::from_le_bytes(mark[12..14].try_into().unwrap()) as usize;
+        let off_start = 14 + name_len;
+        let armed_off = u64::from_le_bytes(mark[off_start..off_start + 8].try_into().unwrap());
+        assert_eq!(
+            armed_off, 0,
+            "armed guard page offset must be 0, got {armed_off}"
+        );
+        // Clean up the halted mark via reopen + fresh flush.
+        drop(cache);
+        drop(h);
+        let reopened = HashHead::open(&path).unwrap();
+        let mut full = [0u8; 32];
+        full[..16].copy_from_slice(&key);
+        assert_eq!(reopened.get(&full).unwrap(), None);
+        cleanup_hh(&path);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        cache.flush().unwrap();
+        drop(h);
+        let reopened = HashHead::open(&path).unwrap();
+        let mut full = [0u8; 32];
+        full[..16].copy_from_slice(&key);
+        assert_eq!(reopened.get(&full).unwrap(), None); // key was placed at slot_lo directly
+        cleanup_hh(&path);
+    }
 }

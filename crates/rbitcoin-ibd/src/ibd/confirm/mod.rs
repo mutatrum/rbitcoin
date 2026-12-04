@@ -1294,6 +1294,8 @@ pub enum ConfirmEvent {
         sender: Option<usize>,
         parent: RejectParent,
     },
+    /// Deferred or exit IBD Class C tip seal failed; the IBD loop must halt.
+    TipFlushFailed { err: String },
 }
 
 thread_local! {
@@ -2432,6 +2434,7 @@ pub fn spawn_confirm_engine(
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
+            let mut tip_flush_failed = false;
             loop {
                 if let Some(clear) = pending_clear.take() {
                     finish_archived_clear(&hub_wb.query, clear);
@@ -2472,6 +2475,11 @@ pub fn spawn_confirm_engine(
                             if hub_wb.query.tip_flush_deferred() {
                                 if let Err(e) = hub_wb.query.join_tip_flush() {
                                     warn!("ibd: idle tip flush: {e}");
+                                    tip_flush_failed = true;
+                                    let _ = event_tx_wb.send(ConfirmEvent::TipFlushFailed {
+                                        err: format!("IBD tip flush failed: {e}"),
+                                    });
+                                    break;
                                 }
                             }
                             continue;
@@ -2541,16 +2549,17 @@ pub fn spawn_confirm_engine(
                 let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
                 match write_batch_trusted(&hub_wb, &mut batch) {
                     Ok(_fks) => {
-                        drop_reaper.drop_async(batch);
                         if let Err(e) =
                             hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
                         {
                             warn!("ibd: confirm write note tip: {e}");
                         }
+                        drop(template_hold);
+                        drop_reaper.drop_async(batch);
                         let t_deq = Instant::now();
                         for (index, (height, raw)) in heights_hashes.iter().enumerate() {
                             let hash = BlockHash::from_byte_array(*raw);
-                            if let Err(e) = hub_wb.query.block_queue_dequeue_height(*height) {
+                            if let Err(e) = hub_wb.query.block_queue_dequeue_if_hash(*height, *raw) {
                                 rbitcoin_log::debug!(Ibd,
                                     "block_queue dequeue h={height}: {e}"
                                 );
@@ -2612,7 +2621,7 @@ pub fn spawn_confirm_engine(
                                         for (index, (h, raw)) in heights_hashes.iter().enumerate() {
                                             let ha = BlockHash::from_byte_array(*raw);
                                             if let Err(e) =
-                                                hub_wb.query.block_queue_dequeue_height(*h)
+                                                hub_wb.query.block_queue_dequeue_if_hash(*h, *raw)
                                             {
                                                 rbitcoin_log::debug!(Ibd,
                                                     "block_queue dequeue h={h}: {e}"
@@ -2741,9 +2750,12 @@ pub fn spawn_confirm_engine(
                     }
                 }
             }
-            if hub_wb.query.tip_flush_deferred() {
+            if !tip_flush_failed {
                 if let Err(e) = hub_wb.query.join_tip_flush() {
                     warn!("ibd: exit tip flush: {e}");
+                    let _ = event_tx_wb.send(ConfirmEvent::TipFlushFailed {
+                        err: format!("IBD tip flush failed: {e}"),
+                    });
                 }
             }
             info!("ibd: confirm write exit");

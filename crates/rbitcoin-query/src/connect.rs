@@ -355,10 +355,6 @@ impl Query {
                 match r {
                     Ok(Some(h)) => {
                         self.sealed_tip.landed(h);
-                        *self
-                            .last_ibd_tip_flush
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                         Ok(())
                     }
                     Ok(None) => Ok(()),
@@ -444,7 +440,7 @@ impl Query {
     pub const IBD_TIP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
     fn should_defer_ibd_tip_flush(&self) -> bool {
-        if !self.store.class_c_all_in_ram() {
+        if !self.confirm_write_attached() || !self.store.class_c_all_in_ram() {
             return false;
         }
         #[cfg(debug_assertions)]

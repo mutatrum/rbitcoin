@@ -160,6 +160,10 @@ impl Sha256Engine {
 
     #[inline]
     pub const fn from_midstate(state: [u32; 8], hashed_bytes: u64) -> Self {
+        assert!(
+            hashed_bytes.is_multiple_of(64),
+            "Sha256Engine::from_midstate requires a 64-byte block-aligned length"
+        );
         Self {
             state,
             buf: [0u8; 64],

@@ -3710,16 +3710,17 @@ impl TxTable {
         est_seqsigwit: usize,
         encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
-        if pins.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        self.refuse_if_class_a_failed()?;
         if txstat.len() != pins.len() {
             return Err(StoreError::Corrupt("txstat batch length"));
         }
         if input_edges.len() != pins.len() {
             return Err(StoreError::Corrupt("input edge batch length"));
         }
+        input_edges.validate()?;
+        if pins.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.refuse_if_class_a_failed()?;
         let base = self.body.count();
         if (!self.prune_seqsigwit_mode() && self.seqsigwit.count() != base)
             || self.spent.count() != base
@@ -3791,7 +3792,6 @@ impl TxTable {
             Ok((fks, loc))
         })?;
         self.settle(base, pins.len());
-        self.hint_class_a_writeback();
         if index {
             let heads: Vec<([u8; 32], Fk)> = ids.into_iter().zip(fks.iter().copied()).collect();
             self.head_insert_many(&heads)?;
@@ -4611,7 +4611,14 @@ impl TxTable {
     /// Stream newly appended complete pages of the main Class A append files
     /// into background writeback so later `fdatasync` barriers do not stall on
     /// hundreds of megabytes of cold dirty pages at once.
-    fn hint_class_a_writeback(&self) {
+    /// Issue advisory async writeback hints for newly appended Class A pages.
+    ///
+    /// Skipped under `--datadir-hdd` and invoked outside the HDD spindle hold so
+    /// Linux `SYNC_FILE_RANGE_WRITE` queue pressure cannot stall HDD readers.
+    pub fn hint_class_a_writeback(&self) {
+        if self.datadir_hdd() {
+            return;
+        }
         for f in [
             &self.body.body,
             &self.seqsigwit.body,

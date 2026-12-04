@@ -151,3 +151,9 @@ fn sha256_engine_compact_size_matches_wire_encoding() {
         assert_eq!(eng.finish(), sha256(expected_wire), "compact_size n={n}");
     }
 }
+
+#[test]
+#[should_panic(expected = "64-byte")]
+fn from_midstate_panics_on_unaligned_length() {
+    let _ = Sha256Engine::from_midstate(SHA256_IV, 1);
+}

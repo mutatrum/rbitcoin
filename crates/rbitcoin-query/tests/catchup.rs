@@ -837,6 +837,8 @@ fn direct_without_shindex_leaves_the_index_flag_off() {
 #[test]
 fn ibd_tip_flush_paces_rapid_batches_and_seals_on_join_and_disconnect() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-tip-pace");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
     q.enter_direct_index_mode_sh(false).unwrap();
     let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -884,6 +886,8 @@ fn ibd_tip_flush_paces_rapid_batches_and_seals_on_join_and_disconnect() {
 #[test]
 fn failed_shutdown_flush_of_deferred_tip_does_not_retry_on_drop() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-flush-fail-no-retry");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
     q.enter_direct_index_mode_sh(false).unwrap();
     let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -930,6 +934,8 @@ fn failed_shutdown_flush_of_deferred_tip_does_not_retry_on_drop() {
 #[test]
 fn failed_flush_for_shutdown_of_deferred_tip_does_not_retry_on_drop() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-shutdown-fail-no-retry");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
     q.enter_direct_index_mode_sh(false).unwrap();
     let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -975,6 +981,8 @@ fn failed_flush_for_shutdown_of_deferred_tip_does_not_retry_on_drop() {
 #[test]
 fn flush_for_shutdown_error_after_landed_seal_does_not_latch_tip_flush_failed() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-shutdown-seal-landed");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
     q.enter_direct_index_mode_sh(false).unwrap();
     let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -1014,5 +1022,111 @@ fn flush_for_shutdown_error_after_landed_seal_does_not_latch_tip_flush_failed() 
     drop(q);
     let reopened = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
     assert_eq!(reopened.tip_height(), Some(Height(3)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tip-follow can stay in `IndexMode::Direct` if scripthash materialization
+/// failed at the IBD→Tip handoff. Once `ibd-confirm-write` is detached, no
+/// idle timer runs, so live blocks must seal instead of deferring.
+#[test]
+fn direct_mode_without_confirm_write_seals_without_deferring() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("direct-no-cw");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    assert!(!q.confirm_write_attached());
+
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+    assert!(!q.tip_flush_deferred());
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    assert!(
+        !q.tip_flush_deferred(),
+        "Direct mode without an active confirm writer must not defer tip seals"
+    );
+    let (h2, ta2) = coinbase_block(2, fk1, Some(h1.hash));
+    let _fk2 = q.connect_block(Height(2), &h2, &[ta2]).unwrap();
+    assert!(
+        !q.tip_flush_deferred(),
+        "consecutive blocks without confirm writer must not defer tip seals"
+    );
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Joining an older already-finished background tip flush inside a later commit
+/// must not reset the pacing timestamp to `now` and falsely defer the new seal.
+#[test]
+fn join_inflight_tip_flush_does_not_extend_pacing_window() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("join-no-repace");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    // Wait past the pacing interval WITHOUT joining block 0's background flush.
+    std::thread::sleep(
+        rbitcoin_query::Query::IBD_TIP_FLUSH_INTERVAL + std::time::Duration::from_millis(100),
+    );
+
+    // Block 1 joins block 0's old flush; since > 2 s have passed since block 0
+    // launched its flush, block 1 must launch a new flush rather than defer.
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let _fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    assert!(
+        !q.tip_flush_deferred(),
+        "joining an old flush must not refresh last_ibd_tip_flush and defer a due seal"
+    );
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(1)));
+    q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An optional scripthash index flush failure inside `Query::flush` must not
+/// latch `TipFlush::Failed` or block subsequent chain commits and tip sealing.
+#[test]
+fn scripthash_flush_failure_in_query_flush_does_not_latch_tip_flush_failed() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-flush-no-latch");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    assert!(q.tip_flush_deferred(), "block 1 seal must be deferred");
+
+    // Force `scripthash.flush()` to fail when clearing `scripthash.dirty` by
+    // replacing the marker file with a directory.
+    drop(q.store.scripthash.begin_dirty_write().unwrap());
+    let dirty_path = q.store.path().join("scripthash.dirty");
+    std::fs::remove_file(&dirty_path).unwrap();
+    std::fs::create_dir(&dirty_path).unwrap();
+
+    let err = q
+        .flush()
+        .expect_err("scripthash flush failure must return Err");
+    let _ = err;
+    std::fs::remove_dir(&dirty_path).unwrap();
+
+    // Chain sealing and further commits must NOT be blocked by TipFlush::Failed.
+    q.join_tip_flush()
+        .expect("scripthash flush error must not latch TipFlush::Failed");
+    assert_eq!(q.sealed_tip.get(), Some(Height(1)));
+
+    let (h2, ta2) = coinbase_block(2, fk1, Some(h1.hash));
+    let _fk2 = q
+        .connect_block(Height(2), &h2, &[ta2])
+        .expect("subsequent chain commit must still succeed");
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(2)));
+    q.detach_confirm_write();
     let _ = std::fs::remove_dir_all(&dir);
 }

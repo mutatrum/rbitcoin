@@ -254,6 +254,9 @@ pub fn apply_archive_plan(
             .archive_commit_plan_defer_head_parents(plan)
             .map_err(ConfirmError::from)?
     };
+    if committed {
+        query.store.txs.hint_class_a_writeback();
+    }
     ns.header_ranges = header_ranges;
     ns.class_a_ns = t_ca.elapsed().as_nanos() as u64;
     if !committed {

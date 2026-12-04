@@ -449,6 +449,7 @@ pub fn assemble_non_cb_tx(
     let fee_sat = rbitcoin_consensus::block::fee_sat(fee)?;
     *fees = rbitcoin_consensus::block::add_fee(*fees, fee)?;
     if build_script_jobs {
+        let t_job = Instant::now();
         let mut job = match (wire, prevouts) {
             (Some(w), rbitcoin_consensus::block::JobPrevouts::Shared(v)) => {
                 rbitcoin_consensus::block::ScriptCheckJob::try_from_parts(
@@ -488,7 +489,7 @@ pub fn assemble_non_cb_tx(
             }
         }
         script_jobs.push(job);
-        let _ = clk_job;
+        *clk_job = clk_job.saturating_add(t_job.elapsed().as_nanos() as u64);
     }
     Ok(fee_sat)
 }

@@ -947,3 +947,33 @@ fn drop_retries_deferred_meta_after_snapshot_succeeded_and_meta_failed() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A crash during the first snapshot of a newly rolled segment (meta count=0)
+/// can leave populated slots on disk with footer generation=0. Reopen must
+/// reject generation=0 snapshots unconditionally so stale slots never survive.
+#[test]
+fn reopen_rejects_generation_zero_snapshot_even_when_meta_count_is_zero() {
+    let dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    h.ensure_open_for(1).unwrap();
+    let (_, descs) = read_meta(&dir).unwrap();
+    assert_eq!(descs[0].count, 0);
+
+    // Populate a snapshot with non-empty slots but uncommitted generation=0
+    // (simulating crash between slot-image sync and footer-generation sync).
+    let stale = rbitcoin_store::address_head::AddressHead::empty(layout);
+    stale
+        .insert_many_in_place(&mut [(mixed(1), Fk(1))])
+        .unwrap();
+    let seg_path = segment_head_path(&dir, descs[0].file_id);
+    stale.write_snapshot(&seg_path, 0).unwrap();
+    drop(h);
+
+    let reopened = SegmentedTxHead::open(&dir).unwrap();
+    assert!(
+        reopened.probe_candidates(&mixed(1)).unwrap().is_empty(),
+        "generation=0 snapshot must never be trusted when meta count is 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

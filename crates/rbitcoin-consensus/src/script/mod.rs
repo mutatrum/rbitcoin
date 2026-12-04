@@ -52,18 +52,18 @@ pub use classify::is_anyone_can_spend;
 /// `vin=` so IBD logs name the failing spend (batch-first height alone is not enough).
 /// Verify all inputs of `job`.
 pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    verify_job_input_range(job, 0, job.tx.input.len() as u32)
+    let tap_spent = crypto::TapSpentHashes::default();
+    verify_job_input_range_with_tap_spent(job, 0, job.tx.input.len() as u32, &tap_spent)
 }
 
-/// Verify inputs `start..end` (clamped to `tx.input.len()`) of `job`.
-///
-/// Shares `job.pre` and `job.tap_spent` across parallel slices of the same
-/// multi-input transaction so Taproot `sha_amounts`/`sha_scriptpubkeys` and
-/// BIP143 midstates are computed at most once per transaction.
-pub fn verify_job_input_range(
+/// Verify inputs `start..end` (clamped to `tx.input.len()`) of `job` using a
+/// caller-scoped [`crypto::TapSpentHashes`] cache shared across parallel slices
+/// of the same multi-input transaction wave.
+pub fn verify_job_input_range_with_tap_spent(
     job: &ScriptCheckJob,
     start: u32,
     end: u32,
+    tap_spent: &crypto::TapSpentHashes,
 ) -> Result<(), ConsensusError> {
     // JobTx may be shared wire Arc — always take &Transaction (not &JobTx).
     let tx: &Transaction = &job.tx;
@@ -73,7 +73,7 @@ pub fn verify_job_input_range(
     };
     let (value0, script0) = job.prevout_parts(first)?;
     if !pure_anyone_can_spend(tx, first, script0) {
-        return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs);
+        return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs, tap_spent);
     }
     for ii in inputs {
         let (value, script) = job.prevout_parts(ii)?;
@@ -85,6 +85,7 @@ pub fn verify_job_input_range(
                 value,
                 script,
                 job.input_range(ii.get() as u32 + 1, end),
+                tap_spent,
             );
         }
     }
@@ -116,10 +117,10 @@ fn verify_loaded_inputs_from(
     value0: u64,
     script0: &[u8],
     rest: impl Iterator<Item = crate::block::InputIndex>,
+    tap_spent: &crypto::TapSpentHashes,
 ) -> Result<(), ConsensusError> {
     let mut cache = None;
     let pre = midstate_row(job)?;
-    let tap_spent = &job.tap_spent;
     verify_input(
         job,
         first,

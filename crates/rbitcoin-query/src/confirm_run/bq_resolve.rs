@@ -517,7 +517,7 @@ enum RawBatchOutcome {
 
 struct RawBatchMeta<'a> {
     raw_h: &'a HashSet<u32>,
-    resolved_by_h: &'a HashMap<u32, ResolvedWire>,
+    resolved_by_h: &'a HashMap<u32, ([u8; 32], ResolvedWire)>,
     n_inputs_at: &'a U32Map<u32>,
     header_fk_at: &'a U32Map<u64>,
     sender_at: &'a U32Map<u64>,
@@ -548,8 +548,7 @@ fn collect_raw_decode_batch(
         if !meta.raw_h.contains(&rh) {
             continue;
         }
-        let hash = query.block_queue_hash_at_height(rh).unwrap_or([0u8; 32]);
-        let Ok(Some(payload)) = query.block_queue_raw_payload(rh) else {
+        let Some((hash, payload)) = query.block_queue_raw_entry(rh) else {
             continue;
         };
         let sighash = !crate::milestone_gate::skips_on_query(milestone, query, rh, &hash);
@@ -568,7 +567,8 @@ fn decode_and_promote_raw_batch<S: BuildHasher>(
     let t_dec_batch = Instant::now();
     let decoded_batch = decode_raw_batch(&raw_batch);
     let batch_wall = t_dec_batch.elapsed().as_nanos() as u64;
-    let mut to_promote: Vec<(u32, ResolvedWire, u64)> = Vec::with_capacity(raw_batch.len());
+    let mut to_promote: Vec<(u32, [u8; 32], ResolvedWire, u64)> =
+        Vec::with_capacity(raw_batch.len());
     let mut batch_pre_sum = 0u64;
     let mut outcome = RawBatchOutcome::Continue;
     for ((rh, hash, _payload, _sighash), decoded) in raw_batch.into_iter().zip(decoded_batch) {
@@ -578,9 +578,13 @@ fn decode_and_promote_raw_batch<S: BuildHasher>(
         }
         let Some((block, pres_vec, pre_ns)) = decoded else {
             // A row that never decodes would hold this height in hand
-            // forever: drop it so the hash is fetched again.
-            query.block_queue_dequeue_height(rh)?;
-            outcome = RawBatchOutcome::Undecodable(rh, hash);
+            // forever: drop it only if the queue row still names this hash so
+            // a concurrent reorg replacement at `rh` is not deleted.
+            if query.block_queue_dequeue_if_hash(rh, hash)? > 0 {
+                outcome = RawBatchOutcome::Undecodable(rh, hash);
+            } else {
+                outcome = RawBatchOutcome::Stopped;
+            }
             break;
         };
         batch_pre_sum = batch_pre_sum.saturating_add(pre_ns);
@@ -611,7 +615,7 @@ fn decode_and_promote_raw_batch<S: BuildHasher>(
             .saturating_add(t_col.elapsed().as_nanos() as u64);
         w.spend_keys = Arc::from(spends);
         let charge = crate::block_wire_len_from_pres(w.block.txdata.len(), w.pres.as_ref()) as u64;
-        to_promote.push((rh, w.clone(), charge));
+        to_promote.push((rh, hash, w.clone(), charge));
         state.wires.push((rh, hash, w));
         state.done.push(rh);
     }
@@ -678,10 +682,10 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
             h
         })
         .collect();
-    let mut resolved_by_h: HashMap<u32, ResolvedWire> = HashMap::new();
-    for (h, wire) in intake.resolved {
+    let mut resolved_by_h: HashMap<u32, ([u8; 32], ResolvedWire)> = HashMap::new();
+    for (h, hash, wire) in intake.resolved {
         n_inputs_at.insert(h, wire.n_inputs);
-        resolved_by_h.insert(h, wire);
+        resolved_by_h.insert(h, (hash, wire));
     }
 
     let mut selected: Vec<u32> = Vec::new();
@@ -742,9 +746,8 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
             break;
         }
         let h = selected[pos];
-        if let Some(wire) = resolved_by_h.remove(&h) {
+        if let Some((hash, wire)) = resolved_by_h.remove(&h) {
             pos += 1;
-            let hash = query.block_queue_hash_at_height(h).unwrap_or([0u8; 32]);
             let block = Arc::clone(&wire.block);
             let pres = Arc::clone(&wire.pres);
             wires.push((h, hash, wire));
@@ -767,7 +770,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
                 let charge =
                     crate::block_wire_len_from_pres(w.block.txdata.len(), w.pres.as_ref()) as u64;
                 query
-                    .block_queue_promote_wave(vec![(h, w.clone(), charge)])
+                    .block_queue_promote_wave(vec![(h, hash, w.clone(), charge)])
                     .map_err(ConfirmError::from)?;
             }
             done.push(h);
@@ -884,9 +887,9 @@ pub fn take_wave_items_for_load(
     if !query.advance_lookup_taken_hi(gen, last) {
         return Ok(false);
     }
-    for (h, _, _) in items {
+    for (h, hash, _) in items {
         query
-            .block_queue_dequeue_height(*h)
+            .block_queue_dequeue_if_hash(*h, *hash)
             .map_err(ConfirmError::from)?;
     }
     Ok(true)

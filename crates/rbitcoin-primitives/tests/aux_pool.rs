@@ -103,3 +103,93 @@ fn effective_worker_count_scales_down_while_script_pool_is_busy() {
     aux_pool::set_script_pool_busy(false);
     assert_eq!(aux_pool::effective_worker_count(), idle);
 }
+
+#[test]
+fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    aux_pool::set_script_pool_busy(false);
+    if aux_pool::worker_count() < 2 {
+        return;
+    }
+
+    // 1. Force a helper thread to panic while a second helper thread holds a
+    // stack borrow; the caller must wait for the borrowing helper before unwinding.
+    let caller_tid = std::thread::current().id();
+    let stack_val = 0x5A5Au64;
+    let entered = Barrier::new(3);
+    let first_helper_panicked = AtomicBool::new(false);
+    let helper_borrow_finished = AtomicBool::new(false);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let borrow = &stack_val;
+        aux_pool::for_each_index(3, |_| {
+            entered.wait();
+            if std::thread::current().id() == caller_tid {
+                // Caller does not panic — lets the two helpers race.
+                return;
+            }
+            if !first_helper_panicked.swap(true, Ordering::AcqRel) {
+                panic!("helper panic while sibling helper borrows stack");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert_eq!(*borrow, 0x5A5Au64);
+            helper_borrow_finished.store(true, Ordering::Release);
+        });
+    }));
+    assert!(res.is_err(), "helper panic must propagate");
+    assert!(
+        helper_borrow_finished.load(Ordering::Acquire),
+        "caller unwound before borrowing helper finished"
+    );
+
+    // 2. Simultaneous panics with a payload whose Drop ALSO panics must not
+    // kill a worker thread or abort during caller unwinding.
+    struct BombOnDrop(bool);
+    impl Drop for BombOnDrop {
+        fn drop(&mut self) {
+            if self.0 {
+                panic!("drop of duplicate panic payload also panics");
+            }
+        }
+    }
+    let workers = aux_pool::worker_count();
+    let arrived = AtomicUsize::new(0);
+    let target = (workers + 1).min(3);
+    let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aux_pool::for_each_index(target, |_| {
+            arrived.fetch_add(1, Ordering::AcqRel);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while arrived.load(Ordering::Acquire) < target && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            std::panic::panic_any(BombOnDrop(true));
+        });
+    }));
+    // Defuse the winning payload before dropping it on the test thread.
+    if let Err(mut payload) = dup {
+        if let Some(bomb) = payload.downcast_mut::<BombOnDrop>() {
+            bomb.0 = false;
+        }
+    } else {
+        panic!("expected panic from workers");
+    }
+
+    // Verify every helper worker is still alive (no worker died unwinding BombOnDrop).
+    let seen_helpers = Mutex::new(std::collections::HashSet::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    aux_pool::for_each_index(workers + 1, |_| {
+        let tid = std::thread::current().id();
+        if tid != caller_tid {
+            seen_helpers.lock().unwrap().insert(tid);
+        }
+        while seen_helpers.lock().unwrap().len() < workers && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    assert_eq!(
+        seen_helpers.lock().unwrap().len(),
+        workers,
+        "all aux_pool workers must remain alive after duplicate panic payload Drop panic"
+    );
+}

@@ -327,7 +327,8 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
 fn append_batch_parallel_pack_matches_cell_and_overflow_order() {
     let dir = TempDir::labeled("txstat-par-pack").unwrap();
     let t = TxStat::create(&dir).unwrap();
-    let n = 2_500usize;
+    // Strictly above PAR_ROW_THRESHOLD (4_096) so the parallel packing branch runs.
+    let n = 4_500usize;
     let rows: Vec<TxStatRow> = (0..n)
         .map(|i| {
             if i % 250 == 0 {

@@ -514,3 +514,22 @@ fn append_flat_parallel_edge_pack_roundtrips() {
     assert!(matches!(err, Err(StoreError::Corrupt("input vout"))));
     assert_eq!(t.count(), n_tx as u64);
 }
+
+#[test]
+fn append_flat_rejects_nonempty_edges_with_empty_counts() {
+    let dir = TempDir::labeled("input-flat-empty-counts").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let bad = rbitcoin_store::FlatInputEdges {
+        counts: Vec::new(),
+        edges: vec![edge(1, 0)],
+    };
+    let err = t.append_flat(&bad);
+    assert!(
+        matches!(
+            err,
+            Err(StoreError::Corrupt("input edge flat batch length"))
+        ),
+        "empty counts with stray edges must fail: {err:?}"
+    );
+    assert_eq!(t.count(), 0);
+}
