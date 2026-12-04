@@ -3840,3 +3840,34 @@ fn slots_at_parallel_batch_matches_open_sealed_and_zero() {
         .unwrap();
     assert_eq!(got, expect);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn failed_append_records_does_not_publish_short_segment_end() {
+    let d = dir();
+    let pub_len = 4 * 4096u64;
+    let a = [0x11u8; 8];
+    let b = [0x22u8; 8];
+    let c = [0x33u8; 8];
+    let log = SpendPageLog::create(&d).unwrap();
+    log.note_slots(&[(16, a)]).unwrap();
+    commit(&log, 1, pub_len, |_| Ok(true));
+    log.note_slots(&[(4096 + 16, b)]).unwrap();
+    commit(&log, 5, pub_len, |_| Ok(true));
+
+    // Two single-slot sparse records coalesce into one 40-byte run; fail that
+    // write_uncommitted call so the segment file never reaches the planned end.
+    log.note_slots(&[(2 * 4096 + 16, c), (3 * 4096 + 16, c)])
+        .unwrap();
+    let mut body = MemBody::new(pub_len as usize);
+    rbitcoin_store::io_handle::arm_short_pwrite_len(40, 1);
+    let err = reporting_commit(&log, 6, |_| Ok(true), &mut body, Some(6));
+    rbitcoin_store::io_handle::arm_short_pwrite_len(0, 0);
+    assert!(err.is_err(), "short pwrite must fail append_records");
+
+    // Filtering a generation with no page rewrites publishes the active cursor.
+    // If failed append_records advanced `w.active.end`, reopen rejects the segment as short.
+    log.drop_spends_above(3, |_| Ok(true)).unwrap();
+    let reopened = reload(&d, pub_len).expect("reopen must not see active.end past segment EOF");
+    assert_eq!(reopened.slot(16).unwrap(), Some(a));
+}

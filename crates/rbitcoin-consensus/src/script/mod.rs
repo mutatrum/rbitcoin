@@ -686,34 +686,50 @@ pub mod crypto {
     ///
     /// Hashes borrowed script bytes from the job. Does not build `TxOut`.
     #[derive(Default)]
-    pub struct TapSpentHashes(std::sync::OnceLock<[[u8; 32]; 2]>);
+    pub struct TapSpentHashes {
+        hashes: std::sync::OnceLock<[[u8; 32]; 2]>,
+        init: std::sync::Mutex<()>,
+    }
 
     impl TapSpentHashes {
+        #[doc(hidden)]
+        pub fn get_or_try_init(
+            &self,
+            compute: impl FnOnce() -> Result<[[u8; 32]; 2], ConsensusError>,
+        ) -> Result<[[u8; 32]; 2], ConsensusError> {
+            if let Some(hashes) = self.hashes.get() {
+                return Ok(*hashes);
+            }
+            let _guard = self.init.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hashes) = self.hashes.get() {
+                return Ok(*hashes);
+            }
+            let hashes = compute()?;
+            Ok(*self.hashes.get_or_init(|| hashes))
+        }
+
         #[doc(hidden)]
         pub fn get(
             &self,
             job: &crate::block::ScriptCheckJob,
         ) -> Result<[[u8; 32]; 2], ConsensusError> {
-            if let Some(hashes) = self.0.get() {
-                return Ok(*hashes);
-            }
-            let mut failed: Option<ConsensusError> = None;
-            let hashes = crate::TxScriptPrecompute::hash_spent_parts(job.inputs(), |i| {
-                match job.prevout_parts(i) {
-                    Ok((value, script)) => Some((value as i64, script)),
-                    Err(e) => {
-                        failed = Some(e);
-                        None
-                    }
-                }
-            });
-            let Some(hashes) = hashes else {
-                // `failed` is set whenever the callback returns `None`.
-                return Err(
+            self.get_or_try_init(|| {
+                let mut failed: Option<ConsensusError> = None;
+                let hashes =
+                    crate::TxScriptPrecompute::hash_spent_parts(job.inputs(), |i| {
+                        match job.prevout_parts(i) {
+                            Ok((value, script)) => Some((value as i64, script)),
+                            Err(e) => {
+                                failed = Some(e);
+                                None
+                            }
+                        }
+                    });
+                hashes.ok_or_else(|| {
+                    // `failed` is set whenever the callback returns `None`.
                     failed.unwrap_or(ConsensusError::Script("tapscript sighash prevouts".into()))
-                );
-            };
-            Ok(*self.0.get_or_init(|| hashes))
+                })
+            })
         }
     }
 

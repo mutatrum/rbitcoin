@@ -474,7 +474,8 @@ fn encode_chunk_range(
     if head_pad > 0 {
         buf.resize(head_pad, 0);
     }
-    let mut cursor = head_pad as u64;
+    let base = head_pad as u64;
+    let mut cursor = 0u64;
     for i in lo..hi {
         let aligned = next_aligned_tx_start(cursor);
         let pad = aligned.saturating_sub(cursor) as usize;
@@ -482,7 +483,7 @@ fn encode_chunk_range(
             buf.resize(buf.len() + pad, 0);
             cursor = aligned;
         }
-        rel_starts.push(cursor);
+        rel_starts.push(base + cursor);
         let before = buf.len();
         encode(i, &mut buf);
         // Loc strides must be strictly monotone. Zero-length payloads (empty

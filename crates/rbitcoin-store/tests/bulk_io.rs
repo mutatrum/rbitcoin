@@ -984,3 +984,16 @@ fn pread_batch_parallel_uring_chunks_and_large_wave_parity() {
         );
     }
 }
+
+#[test]
+fn try_with_bulk_session_preserves_uring_mode() {
+    let was_enabled = io_uring_enabled();
+    let res = try_with_bulk_session(|_| 7u32);
+    if was_enabled {
+        assert_eq!(res, Some(7));
+        assert!(
+            io_uring_enabled(),
+            "try_with_bulk_session must not disable uring"
+        );
+    }
+}

@@ -326,7 +326,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
         unsafe { compress_blocks_x86_shani(state, blocks) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         // SAFETY: `sha2` (and baseline `neon`) was verified above.
         unsafe { compress_blocks_aarch64_sha2(state, blocks) };
@@ -460,7 +460,7 @@ unsafe fn compress_blocks_x86_shani(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "sha2")]
 unsafe fn compress_blocks_aarch64_sha2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::aarch64::{

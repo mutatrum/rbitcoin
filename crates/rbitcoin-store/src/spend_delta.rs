@@ -3117,6 +3117,7 @@ impl SpendPageLog {
         };
         let cap = BLOCK + self.policy.segment_cap;
         let mut first = true;
+        let mut cursor = w.active.end;
         for plan in plans {
             let mut run: Option<(u64, usize, usize)> = None;
             for p in &plan.pages {
@@ -3124,23 +3125,26 @@ impl SpendPageLog {
                 let len = rec_len as u64;
                 if first {
                     first = false;
-                    let aligned = align_block(w.active.end.max(BLOCK));
+                    let aligned = align_block(cursor.max(BLOCK));
                     if aligned + len <= cap {
-                        w.active.end = aligned;
+                        cursor = aligned;
                     } else {
                         self.roll(w)?;
+                        cursor = w.active.end;
                     }
-                } else if w.active.end + len > cap {
+                } else if cursor + len > cap {
                     if let Some((off, start, end)) = run.take() {
                         w.active
                             .file
                             .write_uncommitted(off, &plan.bytes[start..end])?;
+                        w.active.end = off + (end - start) as u64;
                         out.seg_writes += 1;
                     }
                     self.roll(w)?;
+                    cursor = w.active.end;
                 }
                 let page = p.page_off / PAGE;
-                let at = Placed::rec(w.active.id, w.active.end, rec_len, p.base)?;
+                let at = Placed::rec(w.active.id, cursor, rec_len, p.base)?;
                 match run {
                     Some((_, _, ref mut end)) if *end == p.at.start => {
                         *end = p.at.end;
@@ -3149,14 +3153,15 @@ impl SpendPageLog {
                         w.active
                             .file
                             .write_uncommitted(off, &plan.bytes[start..end])?;
+                        w.active.end = off + (end - start) as u64;
                         out.seg_writes += 1;
-                        run = Some((w.active.end, p.at.start, p.at.end));
+                        run = Some((cursor, p.at.start, p.at.end));
                     }
                     None => {
-                        run = Some((w.active.end, p.at.start, p.at.end));
+                        run = Some((cursor, p.at.start, p.at.end));
                     }
                 }
-                w.active.end += len;
+                cursor += len;
                 out.record_bytes += len;
                 out.wrote_segs.insert(w.active.id);
                 out.pages = out.pages.max(page + 1);
@@ -3166,6 +3171,7 @@ impl SpendPageLog {
                 w.active
                     .file
                     .write_uncommitted(off, &plan.bytes[start..end])?;
+                w.active.end = off + (end - start) as u64;
                 out.seg_writes += 1;
             }
         }

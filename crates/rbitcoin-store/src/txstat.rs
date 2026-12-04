@@ -257,6 +257,10 @@ pub struct TxStat {
     /// and syncs `txstat.blk`. Guarantees `txstat.blk` on disk never names an
     /// unsynced `txstat.ovf` blob without per-batch `fdatasync`.
     pending_blk: Mutex<BTreeMap<u64, [u8; 16]>>,
+    /// Serializes `txstat.blk` slot writes between [`Self::put_header_blob`]
+    /// and [`Self::flush_pending_blk_after_ovf_sync`] so a flush never
+    /// clobbers a concurrent read-side stamp.
+    blk_write: Mutex<()>,
 }
 
 /// Write stamp bytes in place, then sync them.
@@ -276,8 +280,9 @@ fn stamp(file: &TableFile, start: u64, bytes: &[u8]) -> Result<(), StoreError> {
 impl TxStat {
     pub fn flush(&self) -> Result<(), StoreError> {
         self.body.flush()?;
+        let ovf_synced_end = self.ovf.logical_len();
         self.ovf.flush()?;
-        let _ = self.flush_pending_blk_after_ovf_sync()?;
+        let _ = self.flush_pending_blk_after_ovf_sync(ovf_synced_end)?;
         self.blk.flush()?;
         Ok(())
     }
@@ -316,6 +321,7 @@ impl TxStat {
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
             pending_blk: Mutex::new(BTreeMap::new()),
+            blk_write: Mutex::new(()),
         })
     }
 
@@ -382,6 +388,7 @@ impl TxStat {
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
             pending_blk: Mutex::new(BTreeMap::new()),
+            blk_write: Mutex::new(()),
         })
     }
 
@@ -714,41 +721,65 @@ impl TxStat {
         Ok(())
     }
 
-    /// Write all staged `txstat.blk` slots in coalesced contiguous runs.
+    /// Write staged `txstat.blk` slots whose overflow blobs lie within
+    /// `ovf_synced_end` in coalesced contiguous runs.
     ///
-    /// Callers must sync `self.ovf` before invoking this so no on-disk slot
-    /// names an unsynced overflow blob. Returns `true` when at least one slot
-    /// was written (and `self.blk` now needs a sync).
-    pub fn flush_pending_blk_after_ovf_sync(&self) -> Result<bool, StoreError> {
-        let staged =
-            std::mem::take(&mut *self.pending_blk.lock().unwrap_or_else(|e| e.into_inner()));
-        if staged.is_empty() {
+    /// Callers must snapshot `ovf_synced_end = self.ovf.logical_len()` before
+    /// syncing `self.ovf` so no on-disk slot ever names an unsynced overflow
+    /// blob. Staged entries stay visible in `pending_blk` until their disk
+    /// write succeeds, serialized against [`Self::put_header_blob`], and
+    /// in-place rewrites below `self.blk.logical_len()` never coalesce across
+    /// a 512-byte sector boundary. Returns `true` when at least one slot was
+    /// written (and `self.blk` now needs a sync).
+    pub fn flush_pending_blk_after_ovf_sync(
+        &self,
+        ovf_synced_end: u64,
+    ) -> Result<bool, StoreError> {
+        let _blk = self.blk_write.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<(u64, [u8; 16])> = {
+            let pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .iter()
+                .filter(|&(_, slot)| {
+                    let off = le_u64!(slot, 0);
+                    let len = u64::from(le_u32!(slot, 8));
+                    len == 0 || off.saturating_add(len) <= ovf_synced_end
+                })
+                .map(|(&hfk, &slot)| (hfk, slot))
+                .collect()
+        };
+        if entries.is_empty() {
             return Ok(false);
         }
-        let entries: Vec<(u64, [u8; 16])> = staged.into_iter().collect();
         let mut i = 0usize;
         while i < entries.len() {
+            let blk_end = self.blk.logical_len();
             let start_hfk = entries[i].0;
+            let start_off = Self::slot_offset(start_hfk);
+            let is_append = start_off >= blk_end;
+            let start_sector = start_off / 512;
             let mut j = i + 1;
             while j < entries.len() && entries[j].0 == entries[j - 1].0.saturating_add(1) {
+                let next_off = Self::slot_offset(entries[j].0);
+                if !is_append && next_off / 512 != start_sector {
+                    break;
+                }
                 j += 1;
             }
-            let write_res = if j == i + 1 {
-                self.blk
-                    .write_at_pwrite(Self::slot_offset(start_hfk), &entries[i].1)
+            if j == i + 1 {
+                self.blk.write_at_pwrite(start_off, &entries[i].1)?;
             } else {
                 let mut run = Vec::with_capacity((j - i) * BLK_SLOT as usize);
                 for &(_, slot) in &entries[i..j] {
                     run.extend_from_slice(&slot);
                 }
-                self.blk.write_at_pwrite(Self::slot_offset(start_hfk), &run)
-            };
-            if let Err(e) = write_res {
-                let mut pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
-                for &(hfk, slot) in &entries[i..] {
-                    pending.entry(hfk).or_insert(slot);
+                self.blk.write_at_pwrite(start_off, &run)?;
+            }
+            let mut pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
+            for &(hfk, slot) in &entries[i..j] {
+                if pending.get(&hfk) == Some(&slot) {
+                    pending.remove(&hfk);
                 }
-                return Err(e);
             }
             i = j;
         }
@@ -766,6 +797,7 @@ impl TxStat {
             self.ovf.sync_data_only()?;
             slot
         };
+        let _blk = self.blk_write.lock().unwrap_or_else(|e| e.into_inner());
         stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
         self.pending_blk
             .lock()

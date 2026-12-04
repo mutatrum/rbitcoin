@@ -4350,7 +4350,7 @@ impl TxTable {
     /// latch: `TableFile::flush` retries a failed sync, and a retry can
     /// return 0 over pages the kernel dropped.
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.class_a_latched(|| self.flush_class_a_files())?;
+        self.run_class_a_quiescent(false, || self.flush_class_a_files())?;
         self.head.flush()?;
         Ok(())
     }
@@ -4404,6 +4404,15 @@ impl TxTable {
     /// finish. Any other thread waits until the count is zero, so a failure
     /// an append latched is seen before the seal.
     fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
+        let named = named.unwrap_or(0);
+        self.run_class_a_quiescent(true, || self.sync_class_a_stems(named))
+    }
+
+    fn run_class_a_quiescent(
+        &self,
+        run_hook: bool,
+        mut op: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4414,7 +4423,9 @@ impl TxTable {
             }
             let mut sealed = false;
             self.class_a_latched(|| {
-                run_before_seal_hook(self);
+                if run_hook {
+                    run_before_seal_hook(self);
+                }
                 let mine = class_a_writer_depth(self as *const Self as *const ());
                 if self.class_a_writes.load(Ordering::Acquire) != mine {
                     return Ok(());
@@ -4423,9 +4434,7 @@ impl TxTable {
                 // have done both since the check at entry, so check again
                 // after the count, before the seal.
                 self.refuse_if_class_a_failed()?;
-                // The sidecar only rises: a lower `named` leaves it.
-                let named = named.unwrap_or(0);
-                self.sync_class_a_stems(named)?;
+                op()?;
                 sealed = true;
                 Ok(())
             })?;
@@ -4568,10 +4577,14 @@ impl TxTable {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
+        let ovf_synced_end = self.txstat.ovf.logical_len();
         crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
-        // `txstat.ovf` is now durable; flush any staged `txstat.blk` overflow
-        // slots and sync `txstat.blk` once for the barrier.
-        if self.txstat.flush_pending_blk_after_ovf_sync()? {
+        // `txstat.ovf` through `ovf_synced_end` is now durable; flush staged
+        // `txstat.blk` overflow slots within that bound and sync `txstat.blk`.
+        if self
+            .txstat
+            .flush_pending_blk_after_ovf_sync(ovf_synced_end)?
+        {
             self.txstat.blk.sync_data_only()?;
         }
         // The sidecar moves even with an append in flight: a spend commit

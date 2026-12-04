@@ -71,17 +71,21 @@ fn default_worker_count() -> usize {
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let n = default_worker_count();
-        let p = Pool {
-            n_workers: n,
+        let mut spawned = 0usize;
+        for i in 0..n {
+            if thread::Builder::new()
+                .name(format!("rbtc-ibd-aux-{i}"))
+                .spawn(worker_loop)
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Pool {
+            n_workers: spawned,
             mu: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
-        };
-        for i in 0..n {
-            let _ = thread::Builder::new()
-                .name(format!("rbtc-ibd-aux-{i}"))
-                .spawn(worker_loop);
         }
-        p
     })
 }
 
@@ -215,6 +219,11 @@ where
         func_call: trampoline::<F>,
     });
 
+    let guard = BatchGuard {
+        pool: p,
+        batch: Arc::clone(&batch),
+    };
+
     {
         let mut q = p.mu.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(Arc::clone(&batch));
@@ -223,11 +232,6 @@ where
     for _ in 0..wake {
         p.cv.notify_one();
     }
-
-    let guard = BatchGuard {
-        pool: p,
-        batch: Arc::clone(&batch),
-    };
 
     loop {
         if batch.cancelled.load(Ordering::Acquire) {

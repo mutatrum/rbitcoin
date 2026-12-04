@@ -333,3 +333,55 @@ fn append_batch_parallel_pack_matches_cell_and_overflow_order() {
     }
     let _ = std::fs::remove_dir_all(dir.path());
 }
+
+#[test]
+fn flush_pending_blk_respects_ovf_synced_end_and_sector_rule() {
+    let dir = TempDir::labeled("txstat-ovf-bound").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    let fat = tiny(u64::from(u32::MAX), 4_000_000, 4_000_000);
+    let rows = vec![fat; 40];
+    let tails = t.append_batch(0, &rows).unwrap();
+    assert_eq!(tails.len(), 40);
+
+    // Stage headers 1..=35 first, snapshot ovf end, then stage headers 36..=40.
+    let first_ranges: Vec<(Fk, Fk, u32)> = (1..=35u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    let second_ranges: Vec<(Fk, Fk, u32)> = (36..=40u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    t.put_overflows_for_headers(&first_ranges, &tails[..35])
+        .unwrap();
+    let ovf_synced_end = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    t.put_overflows_for_headers(&second_ranges, &tails[35..])
+        .unwrap();
+
+    // Flush ONLY up to `ovf_synced_end`: headers 1..=35 land in txstat.blk,
+    // while headers 36..=40 remain staged (not written past the synced ovf end).
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_synced_end).unwrap());
+    let blk_after_first = t.blk.logical_len();
+    assert_eq!(
+        blk_after_first,
+        32 + 35 * 16,
+        "only headers within ovf_synced_end may land in txstat.blk"
+    );
+    // Headers 36..=40 are still visible to live readers via staged map.
+    assert!(!t.header_blob(Fk(40)).unwrap().is_empty());
+
+    // Now sync ovf and flush remaining headers 36..=40.
+    let ovf_all = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_all).unwrap());
+    assert_eq!(t.blk.logical_len(), 32 + 40 * 16);
+
+    // Re-stage headers 30..=35 below blk.logical_len() (straddling the 512 B
+    // sector boundary between slot 30 at byte 496 and slot 31 at byte 512):
+    // flush must split at the sector boundary (no unguarded multi-sector write).
+    let restage_ranges: Vec<(Fk, Fk, u32)> = (30..=35u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    t.put_overflows_for_headers(&restage_ranges, &tails[29..35])
+        .unwrap();
+    let ovf_restage = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_restage).unwrap());
+    for h in 1..=40u64 {
+        assert!(!t.header_blob(Fk(h)).unwrap().is_empty(), "h={h}");
+    }
+    let _ = std::fs::remove_dir_all(dir.path());
+}
