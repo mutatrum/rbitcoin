@@ -25,6 +25,7 @@ pub const SCRIPT_INPUT_SLICE: u32 = 4;
 
 /// One unit of parallel script work on `rbtc-scripts-*`.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant)] // 99%+ of items are Whole; boxing adds a heap alloc per tx
 pub enum ScriptWorkItem {
     Whole(ScriptCheckJob),
     Slice {

@@ -564,6 +564,35 @@ pub struct AddressHead {
     dirty: AtomicBool,
 }
 
+/// Minimum mixed keys before [`AddressHead::probe_fks_batch`] fans out across
+/// worker threads for DRAM memory-level parallelism.
+#[doc(hidden)]
+pub const PROBE_PAR_THRESHOLD: usize = 512;
+
+const PROBE_PAR_MAX_THREADS: usize = 6;
+const PROBE_PREFETCH_AHEAD: usize = 12;
+
+#[inline]
+fn prefetch_slot(slots: &[AtomicU32], idx: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(slot) = slots.get(idx) {
+            // SAFETY: `slot` is a live reference inside `slots` and `_mm_prefetch`
+            // is a non-faulting read hint.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    (slot as *const AtomicU32).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (slots, idx);
+    }
+}
+
 impl AddressHead {
     /// Private zeroed table. Does not create a file.
     pub fn empty(layout: HeadLayout) -> Self {
@@ -709,18 +738,55 @@ impl AddressHead {
         }
     }
 
+    fn probe_slice(&self, mixed: &[[u8; 32]]) -> Vec<Vec<Fk>> {
+        let bits = self.layout.bits;
+        let slots = self.slots();
+        let mut out = Vec::with_capacity(mixed.len());
+        for (i, m) in mixed.iter().enumerate() {
+            if let Some(ahead) = mixed.get(i + PROBE_PREFETCH_AHEAD) {
+                prefetch_slot(slots, self.slot_at(ahead, 0));
+            }
+            let scan = self.hop(m, fingerprint(m, bits));
+            out.push(scan.cands.iter().map(|&(_, rel)| Fk(rel)).collect());
+        }
+        out
+    }
+
     /// Candidates per mixed key through the map, in probe order (callers
     /// reverse for deepest-first). No syscall.
     #[doc(hidden)]
     pub fn probe_fks_batch(&self, mixed: &[[u8; 32]]) -> Vec<Vec<Fk>> {
-        let bits = self.layout.bits;
-        mixed
-            .iter()
-            .map(|m| {
-                let scan = self.hop(m, fingerprint(m, bits));
-                scan.cands.iter().map(|&(_, rel)| Fk(rel)).collect()
-            })
-            .collect()
+        if mixed.len() < PROBE_PAR_THRESHOLD {
+            return self.probe_slice(mixed);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, PROBE_PAR_MAX_THREADS)
+            .min(mixed.len() / (PROBE_PAR_THRESHOLD / 2))
+            .max(1);
+        if workers <= 1 {
+            return self.probe_slice(mixed);
+        }
+        let step = mixed.len().div_ceil(workers);
+        let mut parts: Vec<Vec<Vec<Fk>>> = Vec::with_capacity(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for chunk in mixed.chunks(step).skip(1) {
+                handles.push(s.spawn(move || self.probe_slice(chunk)));
+            }
+            if let Some(first) = mixed.chunks(step).next() {
+                parts.push(self.probe_slice(first));
+            }
+            for h in handles {
+                parts.push(h.join().expect("AddressHead probe worker panicked"));
+            }
+        });
+        let mut out = Vec::with_capacity(mixed.len());
+        for mut part in parts {
+            out.append(&mut part);
+        }
+        out
     }
 
     /// Write the fingerprint of rows that predate tags: `(mixed, rel)` whose

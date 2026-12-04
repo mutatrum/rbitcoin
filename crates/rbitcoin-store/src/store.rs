@@ -1686,7 +1686,7 @@ impl Store {
     pub fn get_fk_only_by_txid_batch(
         &self,
         txids: &[[u8; 32]],
-    ) -> Result<Vec<([u8; 32], Option<Fk>)>, StoreError> {
+    ) -> Result<Vec<crate::head_resolve_denserels::TxidFk>, StoreError> {
         let t_fence = std::time::Instant::now();
         let fence = self.fence().clone();
         crate::head_resolve_stats::add_probe(t_fence.elapsed().as_nanos() as u64);

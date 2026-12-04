@@ -384,9 +384,8 @@ pub fn structural_run(
     }
     let mut tot = StructuralPhaseNs::default();
     let bip34_ancestor = bip34_ancestor_for_write(query, params, prepared);
-    // Each block reads its slice of this one prefetch. A parent this batch
-    // appended has an empty slot, so that slot is not read. A parent this
-    // batch is only connecting again still has its slot.
+    // Collect both read-only prefetches up front so `spent` meta reads and
+    // BIP30 TipOnly `tx.head` probes overlap concurrently on disjoint tables.
     let mut read_at = Vec::new();
     for &(id, _, abs, _, _) in abs_jobs.iter().flatten() {
         if !appended.contains(rbitcoin_primitives::Fk(id)) {
@@ -394,40 +393,6 @@ pub fn structural_run(
         }
         reuse.scratch.meta_offs.push(abs);
     }
-    if !reuse.scratch.meta_offs.is_empty() {
-        let empty = Some((rbitcoin_primitives::Fk::NULL, 0, 0));
-        let mut slots = vec![empty; reuse.scratch.meta_offs.len()];
-        if !read_at.is_empty() {
-            let read_offs: Vec<u64> = read_at
-                .iter()
-                .map(|&i| reuse.scratch.meta_offs[i])
-                .collect();
-            let meta_backend = rbitcoin_store::spend_meta_backend();
-            let t_meta = Instant::now();
-            let (got, io) = query
-                .store()
-                .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend)
-                .map_err(ConfirmError::from)?;
-            if got.len() != read_offs.len() {
-                return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
-                    "invariant: structural meta batch length",
-                )));
-            }
-            for (&i, meta) in read_at.iter().zip(got) {
-                slots[i] = meta;
-            }
-            let meta_ns = t_meta.elapsed().as_nanos() as u64;
-            crate::note_confirm(&query.confirm_stats().spend_meta_read_bytes, io.read_bytes);
-            crate::note_confirm(&query.confirm_stats().spend_meta_kept_bytes, io.kept_bytes);
-            crate::note_confirm(&query.confirm_stats().spend_meta_ns, meta_ns);
-            let _ = meta_backend;
-        }
-        crate::note_confirm(&query.confirm_stats().spend_meta_n, read_at.len() as u64);
-        reuse.scratch.meta_prefetch = slots;
-    }
-    reuse.scratch.meta_at = Some(0);
-    // Batch BIP30 TipOnly create_fk lookup once across all checked blocks in this
-    // write batch instead of running a head probe per block.
     let mut bip30_txids: Vec<[u8; 32]> = Vec::new();
     for p in prepared {
         let ctx = ValidationContext::at(params, p.height, milestone);
@@ -443,15 +408,69 @@ pub fn structural_run(
         }
         bip30_txids.extend_from_slice(&p.txids);
     }
-    if !bip30_txids.is_empty() {
-        let t_bip30 = Instant::now();
-        reuse.scratch.bip30_prefetch = query
-            .store()
-            .get_fk_only_by_txid_batch(&bip30_txids)
-            .map_err(ConfirmError::from)?;
-        tot.spent_ns = tot
-            .spent_ns
-            .saturating_add(t_bip30.elapsed().as_nanos() as u64);
+    let read_offs: Vec<u64> = read_at
+        .iter()
+        .map(|&i| reuse.scratch.meta_offs[i])
+        .collect();
+    let meta_backend = rbitcoin_store::spend_meta_backend();
+    let (meta_res, bip30_res) = if !read_offs.is_empty() && !bip30_txids.is_empty() {
+        std::thread::scope(|s| {
+            let meta_h = s.spawn(|| {
+                let t_meta = Instant::now();
+                let got = query
+                    .store()
+                    .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
+                (got, t_meta.elapsed().as_nanos() as u64)
+            });
+            let t_bip30 = Instant::now();
+            let bip30 = query.store().get_fk_only_by_txid_batch(&bip30_txids);
+            let bip30_ns = t_bip30.elapsed().as_nanos() as u64;
+            let meta = meta_h.join().expect("structural meta prefetch panicked");
+            (Some(meta), Some((bip30, bip30_ns)))
+        })
+    } else {
+        let meta = if !read_offs.is_empty() {
+            let t_meta = Instant::now();
+            let got = query
+                .store()
+                .get_spender_meta_at_abs_batch_backend(&read_offs, meta_backend);
+            Some((got, t_meta.elapsed().as_nanos() as u64))
+        } else {
+            None
+        };
+        let bip30 = if !bip30_txids.is_empty() {
+            let t_bip30 = Instant::now();
+            let got = query.store().get_fk_only_by_txid_batch(&bip30_txids);
+            Some((got, t_bip30.elapsed().as_nanos() as u64))
+        } else {
+            None
+        };
+        (meta, bip30)
+    };
+    if !reuse.scratch.meta_offs.is_empty() {
+        let empty = Some((rbitcoin_primitives::Fk::NULL, 0, 0));
+        let mut slots = vec![empty; reuse.scratch.meta_offs.len()];
+        if let Some((got, meta_ns)) = meta_res {
+            let (got, io) = got.map_err(ConfirmError::from)?;
+            if got.len() != read_offs.len() {
+                return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
+                    "invariant: structural meta batch length",
+                )));
+            }
+            for (&i, meta) in read_at.iter().zip(got) {
+                slots[i] = meta;
+            }
+            crate::note_confirm(&query.confirm_stats().spend_meta_read_bytes, io.read_bytes);
+            crate::note_confirm(&query.confirm_stats().spend_meta_kept_bytes, io.kept_bytes);
+            crate::note_confirm(&query.confirm_stats().spend_meta_ns, meta_ns);
+        }
+        crate::note_confirm(&query.confirm_stats().spend_meta_n, read_at.len() as u64);
+        reuse.scratch.meta_prefetch = slots;
+    }
+    reuse.scratch.meta_at = Some(0);
+    if let Some((got, bip30_ns)) = bip30_res {
+        reuse.scratch.bip30_prefetch = got.map_err(ConfirmError::from)?;
+        tot.spent_ns = tot.spent_ns.saturating_add(bip30_ns);
     }
     reuse.scratch.bip30_at = Some(0);
     for (i, p) in prepared.iter().enumerate() {

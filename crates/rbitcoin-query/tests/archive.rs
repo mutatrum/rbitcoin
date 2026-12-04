@@ -2275,7 +2275,26 @@ fn records_pin_has_no_retained_outs_addr() {
 /// Coinbase or a null prev txid is not an external parent.
 #[test]
 fn collect_plan_need_skips_coinbase_and_null_prev() {
-    use rbitcoin_query::archive::{collect_plan_need_external, PlanIn, PlanRow};
+    use bitcoin::hashes::Hash as _;
+    use rbitcoin_query::archive::{collect_plan_need_external, PlanRow};
+    let mut blk = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    blk.txdata[0].input = vec![
+        bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::null(),
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        },
+        bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array([0u8; 32]),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        },
+    ];
     let work = [PlanRow {
         tx_fk: Fk(1),
         tx: TxRecord {
@@ -2285,21 +2304,7 @@ fn collect_plan_need_skips_coinbase_and_null_prev() {
             input_count: 2,
             output_count: 1,
         },
-        ins: vec![
-            PlanIn {
-                prev_txid: [9u8; 32],
-                prev_index: u32::MAX,
-                is_coinbase: true,
-            },
-            PlanIn {
-                prev_txid: [0u8; 32],
-                prev_index: 0,
-                is_coinbase: false,
-            },
-        ],
-        block: Arc::new(bitcoin::blockdata::constants::genesis_block(
-            bitcoin::Network::Regtest,
-        )),
+        block: Arc::new(blk),
         tx_index: 0,
     }];
     let need = collect_plan_need_external(

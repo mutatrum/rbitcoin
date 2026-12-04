@@ -910,7 +910,6 @@ pub struct PlanIn {
 pub struct PlanRow {
     pub tx_fk: Fk,
     pub tx: TxRecord,
-    pub ins: Vec<PlanIn>,
     pub block: Arc<bitcoin::Block>,
     pub tx_index: u32,
 }
@@ -958,7 +957,11 @@ pub fn collect_plan_need_external(
         }
     }
     for row in work {
-        for inp in row.ins.iter() {
+        let Some(tx_wire) = row.block.txdata.get(row.tx_index as usize) else {
+            continue;
+        };
+        for txin in &tx_wire.input {
+            let inp = plan_in_from_txin(txin);
             if inp.is_coinbase || inp.prev_txid == [0u8; 32] {
                 continue;
             }
@@ -1590,9 +1593,11 @@ impl Query {
         let n_headers = need.iter().filter(|(_, b, _)| !b.txdata.is_empty()).count() as u64;
 
         let t_assign = Instant::now();
-        let mut batch_map: crate::TxidMap<Fk> = crate::TxidMap::default();
+        let total_txs: usize = need.iter().map(|(_, b, _)| b.txdata.len()).sum();
+        let mut batch_map: crate::TxidMap<Fk> =
+            crate::TxidMap::with_capacity_and_hasher(total_txs, Default::default());
         let mut batch_repeats: crate::TxidMap<Vec<Fk>> = crate::TxidMap::default();
-        let mut work: Vec<PlanRow> = Vec::new();
+        let mut work: Vec<PlanRow> = Vec::with_capacity(total_txs);
         let mut per_header_ranges: Vec<(Fk, Fk, u32)> = Vec::with_capacity(need.len());
 
         for (header_fk, block, txids) in need {
@@ -1620,11 +1625,9 @@ impl Query {
                         .push(tx_fk);
                 }
                 let rec = tx_record_from_wire(tx, *txid);
-                let ins: Vec<PlanIn> = tx.input.iter().map(plan_in_from_txin).collect();
                 work.push(PlanRow {
                     tx_fk,
                     tx: rec,
-                    ins,
                     block: Arc::clone(block),
                     tx_index: tx_index as u32,
                 });
@@ -1702,8 +1705,10 @@ impl Query {
         let mut batch_pin: Vec<CreatePin> = Vec::with_capacity(work.len());
         let mut planned_fks: Vec<Fk> = Vec::with_capacity(work.len());
         let mut body_est = 0u64;
-        let mut edges: crate::SpendEdges = crate::SpendEdges::default();
-        let mut external_parent_vouts: crate::U64Map<Vec<u32>> = crate::U64Map::default();
+        let mut edges: crate::SpendEdges =
+            crate::SpendEdges::with_capacity_and_hasher(work.len(), Default::default());
+        let mut external_parent_vouts: crate::U64Map<Vec<u32>> =
+            crate::U64Map::with_capacity_and_hasher(resolved.len(), Default::default());
         let mut batch_stamp = 0u64;
         let mut resolved_stamp = 0u64;
         let mut block_shared: Option<(*const bitcoin::Block, Arc<WireShared>)> = None;
@@ -1711,12 +1716,16 @@ impl Query {
             let PlanRow {
                 tx_fk,
                 tx,
-                ins,
                 block,
                 tx_index,
             } = row;
-            let mut tx_edges: Vec<crate::SpendEdge> = Vec::with_capacity(ins.len());
-            for (i, inp) in ins.iter().enumerate() {
+            let tx_wire = block
+                .txdata
+                .get(tx_index as usize)
+                .ok_or(StoreError::Corrupt("invariant: plan tx_index"))?;
+            let mut tx_edges: Vec<crate::SpendEdge> = Vec::with_capacity(tx_wire.input.len());
+            for (i, txin) in tx_wire.input.iter().enumerate() {
+                let inp = plan_in_from_txin(txin);
                 if inp.is_coinbase {
                     tx_edges.push(crate::SpendEdge {
                         prev_txid: [0u8; 32],
@@ -1772,10 +1781,6 @@ impl Query {
                     });
                 }
             }
-            let tx_wire = block
-                .txdata
-                .get(tx_index as usize)
-                .ok_or(StoreError::Corrupt("invariant: plan tx_index"))?;
             wire_edges_match(tx_wire, tx_fk, &tx_edges)?;
             if let Some(sid) = tx_fk.get() {
                 edges.insert(sid, tx_edges);

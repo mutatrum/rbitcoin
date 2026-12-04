@@ -732,6 +732,17 @@ impl SegmentedTxHead {
             let Some(head) = seg.head.as_ref() else {
                 continue;
             };
+            if active.is_none() {
+                let rel_lists = head.probe_fks_batch(mixed);
+                for (orig_i, rels) in rel_lists.into_iter().enumerate() {
+                    for r in rels.into_iter().rev() {
+                        if let Some(fk) = rel_to_abs(seg.first_fk, r.0) {
+                            out[orig_i].push(fk);
+                        }
+                    }
+                }
+                continue;
+            }
             let mut pass_i: Vec<usize> = Vec::new();
             let mut pass_keys: Vec<[u8; 32]> = Vec::new();
             for (i, key) in mixed.iter().enumerate() {

@@ -263,8 +263,8 @@ impl io::Write for Sha256Engine {
 #[inline]
 fn state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for (dst, &word) in out.chunks_exact_mut(4).zip(state) {
-        dst.copy_from_slice(&word.to_be_bytes());
+    for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *dst = word.to_be_bytes();
     }
     out
 }

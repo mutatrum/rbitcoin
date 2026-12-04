@@ -78,8 +78,8 @@ fn scalar_compress_matches_dispatch_compress() {
     pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
     compress_blocks_scalar(&mut scalar_state, &[pad]);
     let mut scalar_digest = [0u8; 32];
-    for (chunk, word) in scalar_digest.chunks_exact_mut(4).zip(scalar_state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+    for (chunk, word) in scalar_digest.as_chunks_mut::<4>().0.iter_mut().zip(scalar_state) {
+        *chunk = word.to_be_bytes();
     }
     assert_eq!(scalar_digest, sha256(&flat));
     assert_eq!(scalar_digest, bh_sha256::Hash::hash(&flat).to_byte_array());

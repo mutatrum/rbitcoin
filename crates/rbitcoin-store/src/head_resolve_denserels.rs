@@ -240,6 +240,9 @@ pub fn resolve_fk_and_range_batch_cancellable(
     }
 }
 
+/// Single `(txid, Option<create_fk>)` row returned by [`resolve_fk_only_batch_cancellable`].
+pub type TxidFk = ([u8; 32], Option<Fk>);
+
 /// Resolve `txids -> Option<Fk>` without reading `create.loc` (for callers like
 /// BIP30 that only need the connected `create_fk`, not its body range).
 pub fn resolve_fk_only_batch_cancellable(
@@ -248,7 +251,7 @@ pub fn resolve_fk_only_batch_cancellable(
     heights: Option<&HeightFence>,
     tip_only: bool,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<([u8; 32], Option<Fk>)>, StoreError> {
+) -> Result<Vec<TxidFk>, StoreError> {
     if txids.is_empty() {
         crate::head_resolve_stats::clear_leftover_miss();
         return Ok(Vec::new());

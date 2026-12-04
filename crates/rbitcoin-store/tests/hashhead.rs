@@ -885,10 +885,12 @@ fn flush_and_flush_async_run_the_table_persists() {
 
 #[test]
 fn insert_many_2000_headers_fits_single_slot_cache_wave() {
-    assert!(
-        rbitcoin_store::hashhead::CHUNK_CACHE_MAX >= 2_000,
-        "2000-header batch should fit inside one SlotPageCache wave"
-    );
+    const {
+        assert!(
+            rbitcoin_store::hashhead::CHUNK_CACHE_MAX >= 2_000,
+            "2000-header batch should fit inside one SlotPageCache wave"
+        );
+    }
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 16_384).unwrap();
     let mut seed = [0u8; 32];
