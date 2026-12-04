@@ -172,8 +172,9 @@ The count is per file, against the merge-base with `origin/master`
 (`--base REV` in CI, where the checkout's first parent is the base tip).
 A drop passes, so splitting an operator does not edit a baseline. The
 count skips closures (`||` with no value on the left), borrows (`&&`
-with no value on the left), `#[cfg(test)]` items, `tests/`, comments,
-and strings. It does not know which operators the suite can already tell
+with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
+and comments. A string or character literal counts as one value, and
+operators inside it do not. It does not know which operators the suite can already tell
 apart. It stops a new one from landing. Do not turn this into an
 ast-grep style ban ([`quality.md`](./quality.md)).
 

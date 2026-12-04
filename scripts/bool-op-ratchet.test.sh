@@ -24,6 +24,18 @@ assert_ok "operators in strings and comments are not counted" \
   python3 "$PY" --root "$FIX/text" --baseline baseline.txt
 assert_ok "a leading && is a borrow, not a boolean and" \
   python3 "$PY" --root "$FIX/borrow" --baseline baseline.txt
+assert_fail "raw as a variable name is a boolean operand" \
+  python3 "$PY" --root "$FIX/keyword" --baseline baseline.txt
+assert_fail "a raw identifier is one value" \
+  python3 "$PY" --root "$FIX/raw-ident" --baseline baseline.txt
+assert_fail "a string literal is a value on the left of &&" \
+  python3 "$PY" --root "$FIX/literal-and" --baseline baseline.txt
+assert_ok "a lifetime is not a value in front of &&" \
+  python3 "$PY" --root "$FIX/lifetime" --baseline baseline.txt
+assert_ok "|| after an if statement is a closure" \
+  python3 "$PY" --root "$FIX/stmt-or" --baseline baseline.txt
+assert_fail "&& after an else block is a boolean operator" \
+  python3 "$PY" --root "$FIX/block-and" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"

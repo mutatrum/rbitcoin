@@ -65,11 +65,29 @@ NON_EXPR = {
     "yield",
     "become",
     "super",
-    "raw",
-    "safe",
     "gen",
     "abstract",
 }
+
+# The next `{` belongs to this keyword. `raw` and `safe` are not here:
+# they are identifiers except in `raw const` / `safe` item position, and
+# neither of those positions is the left side of `&&`.
+STMT_BLOCK = {
+    "fn",
+    "struct",
+    "enum",
+    "impl",
+    "trait",
+    "mod",
+    "union",
+    "while",
+    "loop",
+    "for",
+    "extern",
+}
+# Closing this `{` produces a value (`else` block, `match`, `unsafe { }`).
+VALUE_BLOCK = {"else", "match", "unsafe", "async"}
+OPEN_EXPR = {"return", "break", "yield", "become"}
 
 
 def _load_unwrap():
@@ -83,8 +101,23 @@ def _load_unwrap():
 UNWRAP = _load_unwrap()
 
 
-def _scan(text: str, prev: str) -> tuple[int, str]:
-    """Count boolean && / ||. `prev` is 'expr' when the left side is a value."""
+class _State:
+    def __init__(self) -> None:
+        self.prev = "other"
+        self.stack: list[str] = []
+        self.pending: str | None = None
+        self.open_expr = False
+
+
+def _ident(text: str, i: int) -> int:
+    j = i + 1
+    while j < len(text) and (text[j].isalnum() or text[j] == "_"):
+        j += 1
+    return j
+
+
+def _scan(text: str, state: _State) -> int:
+    """Count boolean && / ||. `state` carries the value and the brace stack."""
     n = 0
     i = 0
     length = len(text)
@@ -94,45 +127,134 @@ def _scan(text: str, prev: str) -> tuple[int, str]:
             i += 1
             continue
         if text.startswith(("||", "&&"), i) and not text.startswith(("||=", "&&="), i):
-            if prev == "expr":
+            if state.prev == "expr":
                 n += 1
-            prev = "other"
+            state.prev = "other"
+            state.open_expr = True
             i += 2
             continue
-        if c in ")]}?":
-            prev = "expr"
+        if c == "{":
+            pending = state.pending
+            state.pending = None
+            if pending == "if" or pending in STMT_BLOCK:
+                kind = "stmt"
+            elif pending in VALUE_BLOCK or state.open_expr or state.prev == "expr":
+                kind = "value"
+            else:
+                kind = "stmt"
+            state.stack.append(kind)
+            state.prev = "other"
+            state.open_expr = False
             i += 1
             continue
-        if c.isalpha() or c == "_":
+        if c == "}":
+            kind = state.stack.pop() if state.stack else "stmt"
+            # An if body without else is a statement. `if true {} || x`
+            # is a closure. An else or match block is a value.
+            state.prev = "expr" if kind == "value" else "other"
+            state.open_expr = False
+            i += 1
+            continue
+        if c in ")]?]":
+            state.prev = "expr"
+            state.open_expr = False
+            i += 1
+            continue
+        if c == "'":
+            # Lifetime. Char literals are already a value mark.
             j = i + 1
-            while j < length and (text[j].isalnum() or text[j] == "_"):
-                j += 1
+            if text.startswith("r#", j):
+                j += 2
+            if j < length and (text[j].isalpha() or text[j] == "_"):
+                j = _ident(text, j)
+                state.prev = "other"
+                state.open_expr = False
+                i = j
+                continue
+        if text.startswith("r#", i):
+            j = i + 2
+            if j < length and (text[j].isalpha() or text[j] == "_"):
+                j = _ident(text, j)
+                state.prev = "expr"
+                state.open_expr = False
+                i = j
+                continue
+        if c.isalpha() or c == "_":
+            j = _ident(text, i)
             word = text[i:j]
-            prev = "other" if word in NON_EXPR else "expr"
+            if word in STMT_BLOCK or word in VALUE_BLOCK or word == "if":
+                state.pending = word
+                state.prev = "other"
+                state.open_expr = False
+            elif word in OPEN_EXPR:
+                state.prev = "other"
+                state.open_expr = True
+            elif word in NON_EXPR:
+                state.prev = "other"
+                state.open_expr = False
+            else:
+                state.prev = "expr"
+                state.open_expr = False
             i = j
             continue
         if c.isdigit():
             j = i + 1
             while j < length and (text[j].isalnum() or text[j] in "._"):
                 j += 1
-            prev = "expr"
+            state.prev = "expr"
+            state.open_expr = False
             i = j
             continue
-        prev = "other"
+        if text.startswith("=>", i):
+            state.prev = "other"
+            state.open_expr = True
+            i += 2
+            continue
+        if c == ";":
+            state.pending = None
+            state.prev = "other"
+            state.open_expr = False
+            i += 1
+            continue
+        if c in "=([,":
+            state.prev = "other"
+            state.open_expr = True
+            i += 1
+            continue
+        state.prev = "other"
+        state.open_expr = True
         i += 1
-    return n, prev
+    return n
 
 
-def bool_ops_on_line(code: str, prev: str) -> int:
-    kind = "other"
-    if prev.strip():
-        _, kind = _scan(prev, "other")
-    count, _ = _scan(code, kind)
-    return count
+def _file_count(path: str) -> int:
+    state = _State()
+
+    def line_fn(code: str, _prev: str) -> int:
+        return _scan(code, state)
+
+    return UNWRAP.file_count(path, line_fn, literal_mark="0")
 
 
 def scan(root: str) -> dict[str, int]:
-    return UNWRAP.scan(root, bool_ops_on_line)
+    crates = os.path.join(root, "crates")
+    counts: dict[str, int] = {}
+    for dirpath, dirnames, filenames in os.walk(crates):
+        dirnames[:] = [d for d in dirnames if d != "target"]
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        parts = rel_dir.split("/")
+        if "tests" in parts or "benches" in parts:
+            continue
+        if len(parts) > 1 and parts[1] in UNWRAP.SKIP_CRATES:
+            continue
+        for name in filenames:
+            if not name.endswith(".rs") or name.endswith("tests.rs"):
+                continue
+            rel = f"{rel_dir}/{name}"
+            got = _file_count(os.path.join(dirpath, name))
+            if got:
+                counts[rel] = got
+    return counts
 
 
 def counts_at(root: str, rev: str) -> dict[str, int]:
