@@ -104,8 +104,12 @@ class _State:
         self.last_bound = "stmt"
         # `break 'label expr` keeps the expression `break` opened.
         self.break_value = False
-        # `const { ... }` is a value. `const NAME` is a declaration.
+        # `const { ... }` keeps the position from before `const`.
+        # A declaration name clears this before any brace.
         self.const_block = False
+        self.const_pos = "stmt"
+        # Bracket depth inside `#[...]`. The closing `]` is not a value.
+        self.attr_depth = 0
 
 
 def _ident(text: str, i: int) -> int:
@@ -142,6 +146,26 @@ def _scan(text: str, state: _State) -> int:
     length = len(text)
     while i < length:
         c = text[i]
+        if state.attr_depth:
+            if c == "[":
+                state.attr_depth += 1
+            elif c == "]":
+                state.attr_depth -= 1
+            i += 1
+            continue
+        if c == "#":
+            # `#[...]` and `#![...]`. Leave the expression position as it was.
+            k = i + 1
+            while k < length and text[k].isspace():
+                k += 1
+            if k < length and text[k] == "!":
+                k += 1
+                while k < length and text[k].isspace():
+                    k += 1
+            if k < length and text[k] == "[":
+                state.attr_depth = 1
+                i = k + 1
+                continue
         if c.isspace():
             i += 1
             continue
@@ -164,9 +188,12 @@ def _scan(text: str, state: _State) -> int:
             # `{ b }` after `&&` is still the condition. The body is the
             # `{` that is not itself an operand.
             if state.const_block and not state.expr_pos:
-                # Inline `const { ... }` is a value. A declaration has a
-                # name before this brace, which clears `const_block`.
-                state.stack.append(("value", ""))
+                # `let v = const { true } && b` is a value. `const {} || true`
+                # in statement position is a closure after the block.
+                # A declaration has a name before this brace, which clears
+                # `const_block`.
+                kind = "value" if state.const_pos == "expr" else "stmt"
+                state.stack.append((kind, ""))
                 state.const_block = False
             elif pending == "else" and not state.expr_pos:
                 state.stack.append(("bound", state.else_pos))
@@ -280,6 +307,7 @@ def _scan(text: str, state: _State) -> int:
             elif word == "const":
                 # The next `{` is an inline const block. A following name
                 # clears this and leaves a declaration.
+                state.const_pos = "expr" if state.expr_pos else "stmt"
                 state.const_block = True
                 state.prev = "other"
                 state.expr_pos = False

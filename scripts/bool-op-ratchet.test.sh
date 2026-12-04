@@ -66,6 +66,12 @@ assert_fail "&& after a labeled loop in a let is a boolean operator" \
   python3 "$PY" --root "$FIX/label-loop" --baseline baseline.txt
 assert_ok "|| after a labeled loop statement is a closure" \
   python3 "$PY" --root "$FIX/label-stmt" --baseline baseline.txt
+assert_ok "|| after a statement const block is a closure" \
+  python3 "$PY" --root "$FIX/const-stmt" --baseline baseline.txt
+assert_ok "|| after an attribute is a closure" \
+  python3 "$PY" --root "$FIX/attr-or" --baseline baseline.txt
+assert_fail "&& after an index is a boolean operator" \
+  python3 "$PY" --root "$FIX/array-and" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"
