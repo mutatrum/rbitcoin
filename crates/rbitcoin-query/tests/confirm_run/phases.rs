@@ -139,3 +139,25 @@ fn bip34_header_in_write_neighborhood() {
     let empty: [Prepared; 0] = [];
     assert_eq!(bip34_header_in_write(&params, &empty), None);
 }
+
+/// Either side of the ancestor gate returns `None`. Deleting one `if` would
+/// look up a hash this write does not own.
+#[test]
+fn bip34_ancestor_for_write_none_on_either_side() {
+    let (dir, q) = tiny();
+    let none = ChainParams::regtest();
+    let above = prepared_at(2, [2; 32]);
+    assert_eq!(
+        bip34_ancestor_for_write(&q, &none, std::slice::from_ref(&above)),
+        None,
+        "no remembered hash: height above BIP34 is still None"
+    );
+    let main = ChainParams::mainnet();
+    let below = prepared_at(0, [3; 32]);
+    assert_eq!(
+        bip34_ancestor_for_write(&q, &main, std::slice::from_ref(&below)),
+        None,
+        "a write at or below BIP34 does not read the ancestor"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
