@@ -1712,6 +1712,8 @@ impl Query {
         let mut batch_stamp = 0u64;
         let mut resolved_stamp = 0u64;
         let mut block_shared: Option<(*const bitcoin::Block, Arc<WireShared>)> = None;
+        let has_repeats = !batch_repeats.is_empty();
+        let mut hdr_idx = 0usize;
         for row in work {
             let PlanRow {
                 tx_fk,
@@ -1719,6 +1721,18 @@ impl Query {
                 block,
                 tx_index,
             } = row;
+            while let Some(&(_, first, n)) = per_header_ranges.get(hdr_idx) {
+                if tx_fk.0 >= first.0.saturating_add(u64::from(n)) {
+                    hdr_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let cur_hdr_range = per_header_ranges.get(hdr_idx).and_then(|&(_, first, n)| {
+                let s = first.get()?;
+                let e = s.saturating_add(u64::from(n));
+                (tx_fk.0 >= s && tx_fk.0 < e).then_some((s, e))
+            });
             let tx_wire = block
                 .txdata
                 .get(tx_index as usize)
@@ -1736,17 +1750,19 @@ impl Query {
                     });
                     continue;
                 }
-                let create_fk = if let Some(cfk) = batch_copy_before(
-                    batch_map.get(&inp.prev_txid).copied(),
-                    batch_repeats.get(&inp.prev_txid).map(Vec::as_slice),
-                    tx_fk,
-                ) {
+                let bm = batch_map.get(&inp.prev_txid).copied();
+                let repeats = if has_repeats {
+                    batch_repeats.get(&inp.prev_txid).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                let create_fk = if let Some(cfk) = batch_copy_before(bm, repeats, tx_fk) {
                     batch_stamp = batch_stamp.saturating_add(1);
                     cfk
                 } else if let Some(&cfk) = resolved.get(&inp.prev_txid) {
                     resolved_stamp = resolved_stamp.saturating_add(1);
                     cfk
-                } else if let Some(&cfk) = batch_map.get(&inp.prev_txid) {
+                } else if let Some(cfk) = bm {
                     // Only a later copy here: not a coin yet; structural rejects it.
                     batch_stamp = batch_stamp.saturating_add(1);
                     cfk
@@ -1756,7 +1772,13 @@ impl Query {
                     ));
                 };
                 if let Some(pid) = create_fk.get() {
-                    if !ArchiveWritePlan::create_in_header_ranges(&per_header_ranges, tx_fk, pid) {
+                    let in_same_hdr = match cur_hdr_range {
+                        Some((s, e)) => pid >= s && pid < e,
+                        None => {
+                            ArchiveWritePlan::create_in_header_ranges(&per_header_ranges, tx_fk, pid)
+                        }
+                    };
+                    if !in_same_hdr {
                         external_parent_vouts
                             .entry(pid)
                             .or_default()

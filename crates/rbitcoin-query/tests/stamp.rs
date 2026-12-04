@@ -372,3 +372,42 @@ fn fill_missing_parent_ranges_fills_a_body_hole() {
     assert!(got.body.is_some(), "body hole must be filled from loc");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inflight_hit_with_complete_pin_loc_keeps_pin_loc_without_overwriting_from_skeleton() {
+    let (dir, q) = tmp_store();
+    let p = pin(42);
+    let pair = rbitcoin_store::create_loc::CreateLocPair {
+        txout: (100, 200),
+        spent: (300, 400),
+        n_out: 2,
+    };
+    p.set_loc(pair);
+    let mut inflight = InFlight::new();
+    inflight.note_pins([(Fk(42), &p)], Some(1));
+    let txid = p.tx().txid;
+    let mut ids = IdMap::default();
+    ids.insert(txid, (Fk(42), (10, 20)));
+    let mut spent = U64Map::default();
+    spent.insert(42, (30, 40));
+    let mut n_out = U64Map::default();
+    n_out.insert(42, 1);
+    let skel = BatchParentIds {
+        ids: Arc::new(ids),
+        spent: Arc::new(spent),
+        n_out: Arc::new(n_out),
+    };
+    let st = stamp_external_parents(
+        q.store(),
+        &[txid],
+        &inflight,
+        Some(&skel),
+        q.confirm_stats(),
+    )
+    .unwrap();
+    let ident = st.idents.get(&42).expect("ident");
+    assert_eq!(ident.body, Some(pair.txout));
+    assert_eq!(ident.spent, Some(pair.spent));
+    assert_eq!(ident.n_out, Some(pair.n_out));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -245,6 +245,11 @@ pub fn verify_input<'a>(
             if !job.bip16_active {
                 return verify_bare(job, input_index, tx, amount, script);
             }
+            if let Some(res) =
+                nested::try_p2sh_nested_segwit_direct(job, input_index, tx, pre, amount, script)
+            {
+                return res;
+            }
             let stack = nested::p2sh_script_sig_stack(job, input_index, tx, amount)?;
             if let Some(res) = nested::try_p2sh_nested_segwit(
                 job,

@@ -214,30 +214,31 @@ pub fn verify_script_path(
     spent_script: &[u8],
 ) -> Result<(), ConsensusError> {
     let input = &tx.input[input_index.get()];
-    let mut items: Vec<Vec<u8>> = (0..input.witness.len())
-        .filter_map(|i| input.witness.nth(i).map(|b| b.to_vec()))
-        .collect();
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(input.witness.len());
+    slices.extend(input.witness.iter());
 
     // Strip annex from the initial stack (still included in CHECKSIG sighash).
-    let annex = bip341_annex(&input.witness);
-    if annex.is_some() {
-        items.pop();
-    }
-    let (Some(control_bytes), Some(script_bytes)) = (items.pop(), items.pop()) else {
+    let annex = if slices.len() >= 2 && slices.last().is_some_and(|b| !b.is_empty() && b[0] == rbitcoin_primitives::OP_RESERVED) {
+        slices.pop()
+    } else {
+        None
+    };
+    let (Some(control_bytes), Some(script_bytes)) = (slices.pop(), slices.pop()) else {
         return Err(ConsensusError::Script("p2tr script path short".into()));
     };
-    let mut stack = items;
 
-    let script = Script::from_bytes(&script_bytes);
+    let script = Script::from_bytes(script_bytes);
     // Leaf byte is raw consensus (`c[0] & 0xfe`). `LeafVersion::from_consensus`
     // rejects 0x50, which Core accepts as a future leaf.
-    let (leaf, tapleaf_hash) = verify_control_commitment(&control_bytes, output_key_bytes, script)?;
+    let (leaf, tapleaf_hash) = verify_control_commitment(control_bytes, output_key_bytes, script)?;
 
     // Unknown leaf versions are valid consensus spends. The script is not run.
     // DISCOURAGE_UPGRADABLE_TAPROOT_VERSION is standardness. Confirm never sets it.
     if leaf != TAPSCRIPT_LEAF {
         return Ok(());
     }
+
+    let mut stack: Vec<Vec<u8>> = slices.into_iter().map(|b| b.to_vec()).collect();
 
     let exec = crypto::TapscriptExecData::new(
         job,

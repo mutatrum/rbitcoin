@@ -140,22 +140,26 @@ pub fn stamp_inflight_hits<'a>(
             stamp.resolved.insert(*t, fk);
             if let Some(id) = fk.get() {
                 let e = stamp.bind(id, *t);
+                let mut have_loc = false;
                 if let Some(pin) = in_flight.get_out(id) {
                     e.pin = Some(std::sync::Arc::clone(pin));
                     if let Some(pair) = pin.loc() {
                         e.body = Some(pair.txout);
                         e.spent = Some(pair.spent);
                         e.n_out = Some(pair.n_out);
+                        have_loc = true;
                     }
                 }
-                if let Some(skel) = skeleton {
-                    if let Some((sk_fk, range, spent, n_out)) = skel.get(t) {
-                        if sk_fk == fk {
-                            e.body = Some(range);
-                            if let Some(sr) = spent {
-                                e.spent = Some(sr);
+                if !have_loc {
+                    if let Some(skel) = skeleton {
+                        if let Some((sk_fk, range, spent, n_out)) = skel.get(t) {
+                            if sk_fk == fk {
+                                e.body = Some(range);
+                                if let Some(sr) = spent {
+                                    e.spent = Some(sr);
+                                }
+                                e.n_out = n_out;
                             }
-                            e.n_out = n_out;
                         }
                     }
                 }
@@ -170,7 +174,7 @@ pub fn stamp_inflight_hits<'a>(
 #[doc(hidden)]
 pub fn external_parent_stamp(need_len: usize) -> ExternalParentStamp {
     ExternalParentStamp {
-        resolved: TxidFkMap::with_capacity_and_hasher(need_len / 2, Default::default()),
+        resolved: TxidFkMap::with_capacity_and_hasher(need_len, Default::default()),
         idents: U64Map::with_capacity_and_hasher(need_len, Default::default()),
         ..ExternalParentStamp::default()
     }
@@ -199,7 +203,7 @@ pub fn stamp_external_parents(
     let mut stamp = external_parent_stamp(need.len());
 
     let t_inflight = Instant::now();
-    let mut still_need: Vec<&[u8; 32]> = Vec::new();
+    let mut still_need: Vec<&[u8; 32]> = Vec::with_capacity(need.len());
     stamp_inflight_hits(&mut stamp, need, in_flight, skeleton, &mut still_need);
     stamp.inflight_ns = t_inflight.elapsed().as_nanos() as u64;
 
