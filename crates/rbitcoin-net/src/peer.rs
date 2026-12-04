@@ -2762,7 +2762,6 @@ pub async fn peer_session_with(
             let decode_queued = !decode_q.is_empty();
             let front_waiting = decode_queued && !hold_front;
             #[cfg(debug_assertions)]
-            #[allow(clippy::collapsible_if)]
             if hold_front {
                 if decode_queued {
                     if let Some(s) = session.as_ref() {
@@ -3803,7 +3802,6 @@ pub fn queue_due_tx_invs(
     if session.conn_type == crate::peers::PeerConnType::BlockRelay {
         return;
     }
-    #[allow(clippy::collapsible_if)]
     if !session.relay {
         if mp.unbroadcast_count() == 0 {
             return;
@@ -3838,7 +3836,6 @@ pub fn queue_due_tx_invs(
     for (i, (seq, txid, w)) in released.into_iter().enumerate() {
         // The cursor stays on a live row whose 30 s age has not elapsed.
         // A dead row was already skipped by `take_released_invs`.
-        #[allow(clippy::collapsible_if)]
         if inbound_age_gate {
             if !mp.tx_inv_due(&w) {
                 waiting = total - i;
@@ -4204,7 +4201,6 @@ async fn apply_queued_decodes(
             }
         }
         note_block_request_window(follow, n_req, requested_since);
-        #[allow(clippy::collapsible_if)]
         if misbehavior_disconnects(follow.ban_score, session) {
             if first_err.is_none() {
                 rbitcoin_log::warn!("{}", misbehavior_disconnect_log(peer_s, follow.ban_score));
@@ -6714,7 +6710,6 @@ fn classify_staged(
             0
         };
         let mut staged_evicts = Vec::new();
-        #[allow(clippy::collapsible_if)]
         if connecting {
             if pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
                 // Claimed proof of work includes the chain pow limit. Evictions
@@ -8379,7 +8374,6 @@ pub async fn on_tx(
                     // A hub that is not `into_arc` has no detached handle.
                     // Flush here so the other inbound still sees the INV.
                     // An `into_arc` hub already flushed inside the admit task.
-                    #[allow(clippy::collapsible_if)]
                     if !mp.relay_enabled() {
                         if hub.shared_arc().is_none() {
                             if let Some(s) = session {

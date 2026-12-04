@@ -960,7 +960,6 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
-        #[allow(clippy::if_same_then_else)]
         if normalized {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
@@ -1506,7 +1505,6 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
-        #[allow(clippy::collapsible_if)]
         if !saw_magic {
             if am.is_empty() {
                 // Empty or comment-only without magic — treat as empty book.

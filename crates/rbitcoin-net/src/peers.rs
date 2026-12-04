@@ -2059,11 +2059,9 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
-    #[allow(clippy::collapsible_if)]
     if !map.contains_key(&key) {
         if map.len() >= cap {
             map.retain(|_, t| *t > now);
-            #[allow(clippy::collapsible_if)]
             if map.len() >= cap {
                 if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
                     map.remove(&oldest);
@@ -3544,7 +3542,6 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
-        #[allow(clippy::collapsible_if)]
         if *n_in == 0 {
             if !*has_out {
                 g.remove(&hash);
