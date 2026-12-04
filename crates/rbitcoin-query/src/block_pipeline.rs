@@ -650,6 +650,10 @@ pub struct StructuralScratch {
     /// Offsets `meta_prefetch` was read for. Each block's disk offsets must match its slice.
     pub meta_offs: Vec<u64>,
     pub meta_at: Option<usize>,
+    /// BIP30 TipOnly `create_fk` hits prefetched once per write batch.
+    /// `bip30_at` is the next unused index; `None` falls back to per-block lookup.
+    pub bip30_prefetch: Vec<([u8; 32], Option<rbitcoin_primitives::Fk>)>,
+    pub bip30_at: Option<usize>,
 }
 
 impl Default for StructuralScratch {
@@ -671,6 +675,8 @@ impl Default for StructuralScratch {
             meta_prefetch: Vec::new(),
             meta_offs: Vec::new(),
             meta_at: None,
+            bip30_prefetch: Vec::new(),
+            bip30_at: None,
         }
     }
 }
@@ -686,6 +692,8 @@ impl StructuralScratch {
         self.meta_prefetch.clear();
         self.meta_offs.clear();
         self.meta_at = None;
+        self.bip30_prefetch.clear();
+        self.bip30_at = None;
     }
 
     #[doc(hidden)]
@@ -1316,12 +1324,28 @@ pub fn reject_bip30_unspent_overwrite(
             });
         rbitcoin_consensus::block::reject_bip30_unspent_prior(ctx.height.0, prior_height, unspent)?;
     }
-    let hits = query
-        .store()
-        .get_fk_by_txid_batch(create_txids)
-        .map_err(ConfirmError::from)?;
-    for (txid, row) in hits {
-        let Some((old_fk, _)) = row else {
+    let owned_hits;
+    let hits: &[([u8; 32], Option<rbitcoin_primitives::Fk>)] = match scratch.bip30_at {
+        Some(at) => {
+            let end = at.saturating_add(create_txids.len());
+            if end > scratch.bip30_prefetch.len() {
+                return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
+                    "invariant: structural bip30 prefetch short",
+                )));
+            }
+            scratch.bip30_at = Some(end);
+            &scratch.bip30_prefetch[at..end]
+        }
+        None => {
+            owned_hits = query
+                .store()
+                .get_fk_only_by_txid_batch(create_txids)
+                .map_err(ConfirmError::from)?;
+            &owned_hits
+        }
+    };
+    for &(txid, row) in hits {
+        let Some(old_fk) = row else {
             continue;
         };
         // Connected instance at *this* height is ourselves (re-validate /

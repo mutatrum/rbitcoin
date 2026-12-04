@@ -413,6 +413,34 @@ pub fn structural_run(
         reuse.scratch.meta_prefetch = slots;
     }
     reuse.scratch.meta_at = Some(0);
+    // Batch BIP30 TipOnly create_fk lookup once across all checked blocks in this
+    // write batch instead of running a head probe per block.
+    let mut bip30_txids: Vec<[u8; 32]> = Vec::new();
+    for p in prepared {
+        let ctx = ValidationContext::at(params, p.height, milestone);
+        if ctx.params.bip30_exception_height(ctx.height.0)
+            && ctx
+                .params
+                .is_bip30_repeat(ctx.height.0, bitcoin::BlockHash::from_byte_array(p.hash))
+        {
+            continue;
+        }
+        if crate::block_pipeline::bip34_ancestry_skips_bip30(&ctx, bip34_ancestor) {
+            continue;
+        }
+        bip30_txids.extend_from_slice(&p.txids);
+    }
+    if !bip30_txids.is_empty() {
+        let t_bip30 = Instant::now();
+        reuse.scratch.bip30_prefetch = query
+            .store()
+            .get_fk_only_by_txid_batch(&bip30_txids)
+            .map_err(ConfirmError::from)?;
+        tot.spent_ns = tot
+            .spent_ns
+            .saturating_add(t_bip30.elapsed().as_nanos() as u64);
+    }
+    reuse.scratch.bip30_at = Some(0);
     for (i, p) in prepared.iter().enumerate() {
         rbitcoin_consensus::note_block_height(p.height.0);
         let ctx = ValidationContext::at(params, p.height, milestone);
@@ -442,6 +470,11 @@ pub fn structural_run(
     if reuse.scratch.meta_at != Some(reuse.scratch.meta_offs.len()) {
         return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
             "invariant: structural meta prefetch short",
+        )));
+    }
+    if reuse.scratch.bip30_at != Some(reuse.scratch.bip30_prefetch.len()) {
+        return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
+            "invariant: structural bip30 prefetch short",
         )));
     }
     // Window counters (may race with sampler).

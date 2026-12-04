@@ -1846,6 +1846,47 @@ fn tiponly_unconnected_identity_miss_on_fence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TipOnly resolves filter unconnected candidates against the RAM height fence
+/// before issuing `txid.body` preads, while still classifying the first miss
+/// as `LeftoverMissOn::Fence`.
+#[test]
+fn tiponly_unconnected_candidates_skip_txid_body_reads() {
+    use rbitcoin_store::tx_table::OutputRecord;
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let mut txids = Vec::new();
+    let mut rows = Vec::new();
+    for i in 1u8..=32 {
+        let mut txid = [0u8; 32];
+        txid[0] = i;
+        txid[1] = 0x5A;
+        txids.push(txid);
+        rows.push((
+            TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 0,
+                output_count: 1,
+            },
+            vec![],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        ));
+    }
+    s.put_tx_full_batch_indexed(&rows, true).unwrap();
+    let hits = s.get_fk_by_txid_batch(&txids).unwrap();
+    assert!(hits.iter().all(|(_, row)| row.is_none()));
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        0,
+        "unconnected open-tail candidates must not trigger txid.body preads in TipOnly mode"
+    );
+    let (on, cands) = rbitcoin_store::head_resolve_stats::take_leftover_miss().expect("classified");
+    assert_eq!(on, LeftoverMissOn::Fence);
+    assert!(cands >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Same-page foreigner: leftover TipOnly miss is `body`, and the shipped
 /// miss path records a hop dump (A's fk, no body match, empty stop).
 #[test]
