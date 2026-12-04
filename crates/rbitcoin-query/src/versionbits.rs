@@ -299,20 +299,17 @@ impl Query {
     }
 
     /// `from`'s ancestor at `height`. Reads `prev_fk` until the walk meets the
-    /// active chain, then the height index.
-    ///
-    /// A reorg empties confirmed slots from the tip down and fills them from
-    /// the fork up, so `cur` still holding its slot after the ancestor is read
-    /// means that ancestor was `cur`'s. Otherwise the walk goes on by
-    /// `prev_fk`.
+    /// active chain, then jumps by height. The jump reads `cur`'s slot and
+    /// the target's from one sample of `confirmed`, so the target is on
+    /// `cur`'s chain whatever reorgs run between the walk's steps.
     fn ancestor(&self, from: &ChainHeader, height: u32) -> Result<ChainHeader, QueryError> {
         let mut cur = from.clone();
         while cur.height > height {
-            if self.holds_slot(&cur)? {
-                if let Some((_, rec)) = self.header_at_height(Height(height))? {
-                    if self.holds_slot(&cur)? {
-                        return Ok(ChainHeader { height, rec });
-                    }
+            if let [Some(at), Some(rec)] =
+                self.headers_at_heights([Height(cur.height), Height(height)])?
+            {
+                if at.hash == cur.rec.hash {
+                    return Ok(ChainHeader { height, rec });
                 }
             }
             cur = ChainHeader {
@@ -321,12 +318,6 @@ impl Query {
             };
         }
         Ok(cur)
-    }
-
-    fn holds_slot(&self, at: &ChainHeader) -> Result<bool, QueryError> {
-        Ok(self
-            .header_at_height(Height(at.height))?
-            .is_some_and(|(_, rec)| rec.hash == at.rec.hash))
     }
 
     /// Core `GetMedianTimePast` of `end`, read through `prev_fk` like
