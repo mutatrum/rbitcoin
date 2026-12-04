@@ -375,7 +375,7 @@ impl Query {
     /// Seal any paced-deferred Direct-IBD tip while the caller holds `tip_commit`.
     fn seal_deferred_tip_in_commit(&self) -> Result<(), QueryError> {
         self.join_inflight_tip_flush()?;
-        if !self.tip_flush_deferred.swap(false, Ordering::AcqRel) {
+        if !self.tip_flush_deferred.load(Ordering::Acquire) {
             return Ok(());
         }
         self.require_pruned_keep_spills()?;
@@ -388,6 +388,7 @@ impl Query {
         }
         match self.store.flush_class_c_tip() {
             Ok(Some(h)) => {
+                self.tip_flush_deferred.store(false, Ordering::Release);
                 self.sealed_tip.landed(h);
                 *self
                     .last_ibd_tip_flush
@@ -395,7 +396,10 @@ impl Query {
                     .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                self.tip_flush_deferred.store(false, Ordering::Release);
+                Ok(())
+            }
             Err(e) => {
                 *state = TipFlush::Failed;
                 Err(e)
@@ -466,15 +470,16 @@ impl Query {
     /// Seqsigwit prune keeps its window below that sealed tip.
     #[doc(hidden)]
     pub fn flush_tip(&self, before: Option<Height>) -> Result<Option<Height>, QueryError> {
+        let is_tip = self.index_mode()?.is_tip();
+        if !is_tip && self.should_defer_ibd_tip_flush() {
+            self.tip_flush_deferred.store(true, Ordering::Release);
+            return Ok(self.sealed_tip.for_prune(before, None));
+        }
         self.require_pruned_keep_spills()?;
-        if self.index_mode()?.is_tip() {
+        if is_tip {
             self.tip_flush_deferred.store(false, Ordering::Release);
             let landed = self.store.flush_class_c_tip()?;
             return Ok(self.sealed_tip.for_prune(before, landed));
-        }
-        if self.should_defer_ibd_tip_flush() {
-            self.tip_flush_deferred.store(true, Ordering::Release);
-            return Ok(self.sealed_tip.for_prune(before, None));
         }
         self.tip_flush_deferred.store(false, Ordering::Release);
         *self

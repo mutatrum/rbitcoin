@@ -985,15 +985,22 @@ fn pread_batch_parallel_uring_chunks_and_large_wave_parity() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
-fn try_with_bulk_session_preserves_uring_mode() {
-    let was_enabled = io_uring_enabled();
-    let res = try_with_bulk_session(|_| 7u32);
-    if was_enabled {
-        assert_eq!(res, Some(7));
-        assert!(
-            io_uring_enabled(),
-            "try_with_bulk_session must not disable uring"
-        );
+fn try_with_bulk_session_preserves_uring_mode_on_helper_setup_error() {
+    if !io_uring_enabled() {
+        return;
     }
+    let got = std::thread::spawn(|| {
+        rbitcoin_store::uring_session::arm_fail_tl_open_once();
+        try_with_bulk_session(|_| 7u32)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(got, None, "injected setup failure must return None");
+    assert!(
+        io_uring_enabled(),
+        "helper ring setup failure must leave global io_uring_enabled() on"
+    );
+    assert_eq!(try_with_bulk_session(|_| 7u32), Some(7));
 }

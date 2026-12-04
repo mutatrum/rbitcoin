@@ -1000,14 +1000,15 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
     });
 }
 
-/// Flushing all four dirty Class C tables syncs them in one overlapped wave
-/// before clearing `guard/class_c`, rather than syncing each file serially.
+/// Flushing all four dirty Class C tables overlaps `strong_tx` and both
+/// `header_txs` columns in one wave, then syncs `confirmed[]` strictly after
+/// that wave completes so `confirmed[]` can never land on disk before `strong_tx`.
 #[cfg(debug_assertions)]
 #[test]
-fn flush_class_c_tip_uses_one_overlapped_sync_barrier() {
+fn flush_class_c_tip_syncs_strong_and_ranges_before_confirmed() {
     use rbitcoin_primitives::Height;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, Store, TxRecord};
-    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-one-wave").unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-two-wave").unwrap();
     let s = Store::create_tiny(&dir.path).unwrap();
     let write = rbitcoin_store::ClassCWrite::for_test();
     let hdr = HeaderRecord {
@@ -1038,11 +1039,15 @@ fn flush_class_c_tip_uses_one_overlapped_sync_barrier() {
     s.strong_tx.set_strong(&write, fks[0], hfk).unwrap();
     s.confirmed.set(&write, Height(0), hfk).unwrap();
 
+    let strong_path = dir.path.join("strong_tx.body");
+    let first_path = dir.path.join("header_txs_first.body");
+    let count_path = dir.path.join("header_txs_count.body");
+    let confirmed_path = dir.path.join("confirmed.body");
     let class_c_paths = vec![
-        dir.path.join("strong_tx.body"),
-        dir.path.join("header_txs_first.body"),
-        dir.path.join("header_txs_count.body"),
-        dir.path.join("confirmed.body"),
+        strong_path.clone(),
+        first_path.clone(),
+        count_path.clone(),
+        confirmed_path.clone(),
     ];
     rbitcoin_store::file::arm_sync_barrier_trace(&class_c_paths);
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
@@ -1052,14 +1057,74 @@ fn flush_class_c_tip_uses_one_overlapped_sync_barrier() {
         .collect();
     assert_eq!(
         barriers.len(),
-        1,
-        "expected 1 overlapped Class C sync barrier, got {}: {barriers:?}",
+        2,
+        "expected 2 ordered Class C sync barriers (leading 3 then confirmed), got {}: {barriers:?}",
         barriers.len()
     );
     assert_eq!(
         barriers[0].synced.len(),
-        4,
-        "expected all 4 Class C files in one barrier: {:?}",
+        3,
+        "expected strong_tx + header_txs columns overlapped in first barrier: {:?}",
         barriers[0].synced
+    );
+    assert!(
+        !barriers[0].synced.contains(&confirmed_path),
+        "confirmed.body must not sync alongside strong_tx: {:?}",
+        barriers[0].synced
+    );
+    assert_eq!(
+        barriers[1].synced,
+        vec![confirmed_path.clone()],
+        "confirmed.body must sync last, strictly after strong_tx and header_txs"
+    );
+
+    // If strong_tx sync fails on a subsequent connect, confirmed.body must not
+    // be written or synced.
+    let hdr2_hash = rbitcoin_store::block_header_hash(
+        hdr.version,
+        &hdr.hash,
+        &hdr.merkle_root,
+        hdr.timestamp + 1,
+        hdr.bits,
+        hdr.nonce,
+    );
+    let hdr2 = HeaderRecord {
+        prev_fk: hfk,
+        timestamp: hdr.timestamp + 1,
+        hash: hdr2_hash,
+        ..hdr
+    };
+    let hfk2 = s.put_header(&hdr2).unwrap();
+    let tx2 = TxRecord {
+        txid: [0x55; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    };
+    let fks2 = s
+        .put_tx_full_batch_indexed(
+            &[(
+                tx2,
+                vec![InputRecord::coinbase(u32::MAX, vec![0x02], vec![])],
+                vec![OutputRecord::unspent(50, vec![0x51])],
+            )],
+            true,
+        )
+        .unwrap();
+    s.header_txs.put_range(&write, hfk2, fks2[0], 1).unwrap();
+    s.strong_tx.set_strong(&write, fks2[0], hfk2).unwrap();
+    s.confirmed.set(&write, Height(1), hfk2).unwrap();
+
+    let confirmed_len_before = s.confirmed.arr.file.logical_len();
+    rbitcoin_store::io_handle::arm_fail_flush(s.strong_tx.table.file.io_handle(), 1);
+    assert!(
+        s.flush_class_c_tip().is_err(),
+        "strong_tx sync failure must fail flush_class_c_tip"
+    );
+    assert_eq!(
+        s.confirmed.arr.file.logical_len(),
+        confirmed_len_before,
+        "confirmed.body must not advance on disk when strong_tx sync fails"
     );
 }

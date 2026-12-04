@@ -1190,19 +1190,36 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             }
         }
     }
+    // Keep `confirmed[]` strictly after `strong_tx` and `header_txs` on
+    // connect: overlap all non-tip Class C tables in one write+sync wave,
+    // then persist and sync `confirmed[]` only after that wave is durable.
+    let split = if dirty.len() > 1
+        && dirty
+            .last()
+            .is_some_and(|(t, _, _)| t.file.kind == rbitcoin_primitives::TableKind::Confirmed)
+    {
+        dirty.len() - 1
+    } else {
+        dirty.len()
+    };
     let mut spans = Vec::with_capacity(dirty.len());
-    for (t, _, imaged) in &dirty {
-        spans.push((*t, t.persist_dirty(imaged)?));
-        #[cfg(debug_assertions)]
-        if take_fail_after_first(t.file.path()) {
-            return Err(StoreError::io(
-                t.file.path(),
-                std::io::Error::other("injected header_txs first-column failure"),
-            ));
+    for group in [&dirty[..split], &dirty[split..]] {
+        if group.is_empty() {
+            continue;
         }
+        for (t, _, imaged) in group {
+            spans.push((*t, t.persist_dirty(imaged)?));
+            #[cfg(debug_assertions)]
+            if take_fail_after_first(t.file.path()) {
+                return Err(StoreError::io(
+                    t.file.path(),
+                    std::io::Error::other("injected header_txs first-column failure"),
+                ));
+            }
+        }
+        let group_files: Vec<&TableFile> = group.iter().map(|(t, _, _)| &t.file).collect();
+        TableFile::sync_length_wave(&group_files)?;
     }
-    let dirty_files: Vec<&TableFile> = dirty.iter().map(|(t, _, _)| &t.file).collect();
-    TableFile::sync_length_wave(&dirty_files)?;
     #[cfg(debug_assertions)]
     for (t, _, _) in &dirty {
         if take_fail_after_payload(t.file.path()) {
