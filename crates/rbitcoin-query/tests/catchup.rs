@@ -831,3 +831,48 @@ fn direct_without_shindex_leaves_the_index_flag_off() {
     assert!(!q.sh_index_enabled());
     assert!(!q.sh_run_enabled());
 }
+
+/// Direct IBD paces rapid Class C tip seals inside the interval while keeping
+/// `disconnect_tip`, `join_tip_flush`, and clean close durable at the RAM tip.
+#[test]
+fn ibd_tip_flush_paces_rapid_batches_and_seals_on_join_and_disconnect() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-tip-pace");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let (h2, ta2) = coinbase_block(2, fk1, Some(h1.hash));
+    let fk2 = q.connect_block(Height(2), &h2, &[ta2]).unwrap();
+    let (h3, ta3) = coinbase_block(3, fk2, Some(h2.hash));
+    let _fk3 = q.connect_block(Height(3), &h3, &[ta3]).unwrap();
+
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    assert_eq!(
+        q.sealed_tip.get(),
+        Some(Height(0)),
+        "rapid IBD batches inside the seal interval must not spawn a barrier each"
+    );
+
+    // Disconnect while deferred must seal unsealed rows before shrinking tip.
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert_eq!(q.sealed_tip.get(), Some(Height(2)));
+
+    // Reconnect 3 and 4, then verify join_tip_flush seals through height 4.
+    let (h3b, ta3b) = coinbase_block(3, fk2, Some(h2.hash));
+    let fk3b = q.connect_block(Height(3), &h3b, &[ta3b]).unwrap();
+    let (h4, ta4) = coinbase_block(4, fk3b, Some(h3b.hash));
+    let _fk4 = q.connect_block(Height(4), &h4, &[ta4]).unwrap();
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(Height(4)));
+
+    let path = q.store.path().to_path_buf();
+    drop(q);
+    let reopened = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    assert_eq!(reopened.tip_height(), Some(Height(4)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

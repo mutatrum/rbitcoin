@@ -2769,6 +2769,15 @@ impl Store {
         crate::spend_durable::SpendDurable::new(annotated, durable).store(self.path())
     }
 
+    /// True when every Class C array table is backed by the RAM tier (no fd-only
+    /// spills). Used by IBD tip-flush pacing: only RAM-tier Class C writes stay
+    /// off disk until `flush_class_c_tip`.
+    pub fn class_c_all_in_ram(&self) -> bool {
+        !self.confirmed.arr.is_fd_only()
+            && !self.header_txs.first.is_fd_only()
+            && !self.header_txs.count.is_fd_only()
+    }
+
     /// Full Class C **connect** barrier: Class A `sync_data`, the pre-tip
     /// tables, then `confirmed[]` last, then the soft
     /// [`crate::integrity::TIP_SEAL_NAME`].

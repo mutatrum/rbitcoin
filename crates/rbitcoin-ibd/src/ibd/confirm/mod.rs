@@ -2468,6 +2468,11 @@ pub fn spawn_confirm_engine(
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
                             }
+                            if hub_wb.query.tip_flush_deferred() {
+                                if let Err(e) = hub_wb.query.join_tip_flush() {
+                                    warn!("ibd: idle tip flush: {e}");
+                                }
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2735,6 +2740,11 @@ pub fn spawn_confirm_engine(
                             RejectParent::from_lookup(&hub_wb, hash),
                         );
                     }
+                }
+            }
+            if hub_wb.query.tip_flush_deferred() {
+                if let Err(e) = hub_wb.query.join_tip_flush() {
+                    warn!("ibd: exit tip flush: {e}");
                 }
             }
             info!("ibd: confirm write exit");

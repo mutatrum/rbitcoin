@@ -999,3 +999,67 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
         }
     });
 }
+
+/// Flushing all four dirty Class C tables syncs them in one overlapped wave
+/// before clearing `guard/class_c`, rather than syncing each file serially.
+#[cfg(debug_assertions)]
+#[test]
+fn flush_class_c_tip_uses_one_overlapped_sync_barrier() {
+    use rbitcoin_primitives::Height;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, Store, TxRecord};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-one-wave").unwrap();
+    let s = Store::create_tiny(&dir.path).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let hdr = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [0x11; 32],
+        hash: [0x22; 32],
+        size: 0,
+        weight: 0,
+    };
+    let hfk = s.put_header(&hdr).unwrap();
+    let tx = TxRecord {
+        txid: [0x33; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    };
+    let inp = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
+    let out = vec![OutputRecord::unspent(50, vec![0x51])];
+    let fks = s
+        .put_tx_full_batch_indexed(&[(tx, inp, out)], true)
+        .unwrap();
+    s.header_txs.put_range(&write, hfk, fks[0], 1).unwrap();
+    s.strong_tx.set_strong(&write, fks[0], hfk).unwrap();
+    s.confirmed.set(&write, Height(0), hfk).unwrap();
+
+    let class_c_paths = vec![
+        dir.path.join("strong_tx.body"),
+        dir.path.join("header_txs_first.body"),
+        dir.path.join("header_txs_count.body"),
+        dir.path.join("confirmed.body"),
+    ];
+    rbitcoin_store::file::arm_sync_barrier_trace(&class_c_paths);
+    assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
+    let barriers: Vec<_> = rbitcoin_store::file::take_sync_barrier_trace()
+        .into_iter()
+        .filter(|b| b.synced.iter().any(|p| class_c_paths.contains(p)))
+        .collect();
+    assert_eq!(
+        barriers.len(),
+        1,
+        "expected 1 overlapped Class C sync barrier, got {}: {barriers:?}",
+        barriers.len()
+    );
+    assert_eq!(
+        barriers[0].synced.len(),
+        4,
+        "expected all 4 Class C files in one barrier: {:?}",
+        barriers[0].synced
+    );
+}

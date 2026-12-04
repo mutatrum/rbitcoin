@@ -10,7 +10,6 @@ use crate::hashhead::HeadScale;
 use crate::page_guard;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use rbitcoin_primitives::{Fk, Height, TableKind};
-use std::fs::File;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -1188,8 +1187,11 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
                 std::io::Error::other("injected header_txs first-column failure"),
             ));
         }
-        t.file.flush()?;
-        #[cfg(debug_assertions)]
+    }
+    let dirty_files: Vec<&TableFile> = dirty.iter().map(|(t, _, _)| &t.file).collect();
+    TableFile::sync_length_wave(&dirty_files)?;
+    #[cfg(debug_assertions)]
+    for (t, _, _) in &dirty {
         if take_fail_after_payload(t.file.path()) {
             return Err(StoreError::io(
                 t.file.path(),
@@ -1197,11 +1199,11 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             ));
         }
     }
-    let files: Vec<(&File, &Path)> = dirty
+    let paths: Vec<&Path> = dirty
         .iter()
-        .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
+        .map(|(t, _, _)| t.file.path() as &Path)
         .collect();
-    page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
+    page_guard::drop_page_guard_files_after_sync(&dir.join(page_guard::CLASS_C_MARK), &paths)?;
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }

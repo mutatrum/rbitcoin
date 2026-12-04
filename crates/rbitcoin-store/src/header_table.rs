@@ -2,8 +2,7 @@ use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::hashhead::{initial_slots_for, HashHead, HeadScale};
 use crate::page_guard;
-use bitcoin_hashes::{sha256, Hash, HashEngine};
-use rbitcoin_primitives::{bytes, le_i32, le_u32, le_u64, Fk, TableKind};
+use rbitcoin_primitives::{bytes, le_i32, le_u32, le_u64, sha256, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -126,12 +125,7 @@ pub fn block_header_hash(
     ser[68..72].copy_from_slice(&timestamp.to_le_bytes());
     ser[72..76].copy_from_slice(&bits.to_le_bytes());
     ser[76..80].copy_from_slice(&nonce.to_le_bytes());
-    let mut eng = sha256::HashEngine::default();
-    eng.input(&ser);
-    let mid = sha256::Hash::from_engine(eng);
-    let mut eng2 = sha256::HashEngine::default();
-    eng2.input(mid.as_byte_array());
-    sha256::Hash::from_engine(eng2).to_byte_array()
+    sha256::sha256d(&ser)
 }
 
 /// `header.head` plus overflow gens `header.head.g1`, `header.head.g2`, …

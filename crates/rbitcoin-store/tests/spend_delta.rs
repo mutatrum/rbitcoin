@@ -3754,3 +3754,47 @@ fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
     );
     reset_delta_record_io();
 }
+
+/// Appending many page records in one checkpoint coalesces contiguous spans
+/// into one segment write per segment, including across a segment roll, and
+/// every record reads back identically after reopen.
+#[test]
+fn checkpoint_coalesces_segment_record_writes_across_pages_and_roll() {
+    let (_guard, d) = CleanDir::new();
+    const PAGE_BYTES: u64 = 4096;
+    // 24 pages × 20 bytes/record = 480 bytes; cap at 256 so one checkpoint
+    // rolls mid-plan across two segments.
+    let policy = Policy {
+        segment_cap: 256,
+        ..Policy::DEFAULT
+    };
+    let mut body = MemBody::new((32 * PAGE_BYTES) as usize);
+    let mut expected = Vec::new();
+    {
+        let log = SpendPageLog::create_with(&d, policy).unwrap();
+        for p in 0..24u64 {
+            let abs = (p + 1) * PAGE_BYTES + 16;
+            let meta = spent_meta(0x5000 + p);
+            expected.push((abs, meta));
+        }
+        log.note_slots(&expected).unwrap();
+        let report = reporting_commit(&log, 10, |_| Ok(true), &mut body, Some(10)).unwrap();
+        assert_eq!(report.sealed_pages, 24);
+        assert!(
+            report.seg_writes <= 2,
+            "expected <= 2 coalesced segment writes across 2 segments, got {}",
+            report.seg_writes
+        );
+        for &(abs, meta) in &expected {
+            assert_eq!(log.slot(abs).unwrap(), Some(meta), "in-process abs={abs}");
+        }
+    }
+    let reopened = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
+    for &(abs, meta) in &expected {
+        assert_eq!(
+            reopened.slot(abs).unwrap(),
+            Some(meta),
+            "reopened abs={abs}"
+        );
+    }
+}

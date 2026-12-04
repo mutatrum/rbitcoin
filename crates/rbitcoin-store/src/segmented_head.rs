@@ -568,7 +568,6 @@ impl SegmentedTxHead {
                 self.roll_tail_background_locked(collect.clone())?;
             }
         }
-        self.persist_meta_locked()?;
         Ok(())
     }
 }
@@ -856,7 +855,7 @@ impl SegmentedTxHead {
         // A seal error still leaves the open tables on disk. Returning
         // first would skip the snapshot.
         let seal = self.wait_seal_locked();
-        self.snapshot_open_heads_locked()?;
+        let _ = self.snapshot_open_heads_locked()?;
         let meta = self.persist_meta_locked();
         seal.and(meta)
     }
@@ -894,8 +893,9 @@ impl SegmentedTxHead {
         Ok(Some(tail.first_fk))
     }
 
-    fn snapshot_open_heads_locked(&self) -> Result<(), StoreError> {
+    fn snapshot_open_heads_locked(&self) -> Result<bool, StoreError> {
         let segs = self.segments_snapshot();
+        let mut wrote = false;
         for s in segs.iter() {
             if s.sealed {
                 continue;
@@ -909,8 +909,9 @@ impl SegmentedTxHead {
             let count = s.count.load(Ordering::Relaxed);
             let path = segment_head_path(&self.dir, s.file_id);
             h.write_snapshot(&path, count)?;
+            wrote = true;
         }
-        Ok(())
+        Ok(wrote)
     }
 
     #[doc(hidden)]
@@ -1090,7 +1091,6 @@ impl SegmentedTxHead {
         let first_fk = last.first_fk;
         let next_fk = first_fk.saturating_add(count);
         self.open_new_locked(next_fk)?;
-        self.persist_meta_locked()?;
         self.spawn_seal(file_id, first_fk, count, collect);
         Ok(())
     }
@@ -1288,8 +1288,16 @@ impl Drop for SegmentedTxHead {
     fn drop(&mut self) {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.wait_seal_locked();
-        if let Err(e) = self.snapshot_open_heads_locked() {
-            rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+        match self.snapshot_open_heads_locked() {
+            Ok(true) => {
+                if let Err(e) = self.persist_meta_locked() {
+                    rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+            }
         }
     }
 }

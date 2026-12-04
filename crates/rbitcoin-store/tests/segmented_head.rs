@@ -826,3 +826,65 @@ fn segmented_head_slot_and_meta_cells() {
     assert!(matches!(read_meta_buf(&short), Err(StoreError::Corrupt(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Non-rolling `insert_many` keeps the open tail in RAM without rewriting
+/// `tx.head/meta` on every batch; clean drop/flush persists the matching
+/// snapshot and meta, while a crash before flush keeps the last clean snapshot
+/// intact so reopen only backfills the delta.
+#[test]
+fn non_rolling_insert_defers_meta_persist_and_recovers_on_reopen() {
+    let dir = tmp();
+    let crash_dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    {
+        let h = SegmentedTxHead::create(&dir, layout).unwrap();
+        let mut first: Vec<_> = (1..=5u64).map(|i| (mixed(i), Fk(i))).collect();
+        h.insert_many(&mut first).unwrap();
+        h.flush().unwrap();
+        let (_, descs) = read_meta(&dir).unwrap();
+        assert_eq!(descs[0].count, 5);
+
+        let mut more: Vec<_> = (6..=10u64).map(|i| (mixed(i), Fk(i))).collect();
+        h.insert_many(&mut more).unwrap();
+        assert_eq!(h.last_inserted_fk(), 10);
+        for i in 1..=10u64 {
+            assert!(h.probe_candidates(&mixed(i)).unwrap().contains(&Fk(i)));
+        }
+        // Non-rolling insert must not rewrite meta on disk.
+        let (_, descs_after) = read_meta(&dir).unwrap();
+        assert_eq!(
+            descs_after[0].count, 5,
+            "non-rolling insert_many should not fsync tx.head/meta"
+        );
+
+        // Snapshot directory state before Drop to simulate a kill -9 crash.
+        let crash_head = crash_dir.join("tx.head");
+        std::fs::create_dir_all(&crash_head).unwrap();
+        for entry in std::fs::read_dir(dir.join("tx.head")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), crash_head.join(entry.file_name())).unwrap();
+        }
+    }
+    // Clean drop persisted both the snapshot and meta for rows 1..=10.
+    let h_clean = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(h_clean.open_tail_rebuild_from().unwrap(), None);
+    assert_eq!(h_clean.last_inserted_fk(), 10);
+    for i in 1..=10u64 {
+        assert!(h_clean
+            .probe_candidates(&mixed(i))
+            .unwrap()
+            .contains(&Fk(i)));
+    }
+    // Crash copy kept the clean snapshot at count=5 untouched (no full tail wipe).
+    let h_crash = SegmentedTxHead::open(&crash_dir).unwrap();
+    assert_eq!(h_crash.open_tail_rebuild_from().unwrap(), None);
+    assert_eq!(h_crash.last_inserted_fk(), 5);
+    for i in 1..=5u64 {
+        assert!(h_crash
+            .probe_candidates(&mixed(i))
+            .unwrap()
+            .contains(&Fk(i)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&crash_dir);
+}
