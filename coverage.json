@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "92.67%",
+  "message": "92.90%",
   "color": "brightgreen",
-  "pct": 92.67,
-  "lh": 139074,
-  "lf": 150069,
+  "pct": 92.9,
+  "lh": 139412,
+  "lf": 150074,
   "gate": 92,
   "scope": "production",
-  "sha": "af1cedeb28a5",
-  "date": "2026-12-03",
+  "sha": "7fbd3cf3c9ed",
+  "date": "2026-12-04",
   "crates": [
     {
       "name": "rbitcoin-cli",
@@ -19,33 +19,33 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 6866,
+      "lh": 6864,
       "lf": 7018,
-      "pct": 97.83
+      "pct": 97.81
     },
     {
       "name": "rbitcoin-electrum",
-      "lh": 3926,
+      "lh": 3927,
       "lf": 4214,
-      "pct": 93.17
+      "pct": 93.19
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 5251,
+      "lh": 5253,
       "lf": 5726,
-      "pct": 91.7
+      "pct": 91.74
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15298,
+      "lh": 15299,
       "lf": 16287,
       "pct": 93.93
     },
     {
       "name": "rbitcoin-log",
-      "lh": 528,
+      "lh": 526,
       "lf": 542,
-      "pct": 97.42
+      "pct": 97.05
     },
     {
       "name": "rbitcoin-mempool",
@@ -55,39 +55,39 @@
     },
     {
       "name": "rbitcoin-net",
-      "lh": 30270,
+      "lh": 30302,
       "lf": 32142,
-      "pct": 94.18
+      "pct": 94.28
     },
     {
       "name": "rbitcoin-node",
-      "lh": 5526,
+      "lh": 5579,
       "lf": 6485,
-      "pct": 85.21
+      "pct": 86.03
     },
     {
       "name": "rbitcoin-primitives",
-      "lh": 567,
+      "lh": 569,
       "lf": 581,
-      "pct": 97.59
+      "pct": 97.93
     },
     {
       "name": "rbitcoin-query",
-      "lh": 19742,
+      "lh": 19828,
       "lf": 21416,
-      "pct": 92.18
+      "pct": 92.58
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 9112,
+      "lh": 9129,
       "lf": 9730,
-      "pct": 93.65
+      "pct": 93.82
     },
     {
       "name": "rbitcoin-store",
-      "lh": 34307,
-      "lf": 37855,
-      "pct": 90.63
+      "lh": 34455,
+      "lf": 37860,
+      "pct": 91.01
     },
     {
       "name": "rbitcoin-sv2",
