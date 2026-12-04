@@ -145,14 +145,18 @@ fn bip34_header_in_write_neighborhood() {
 #[test]
 fn bip34_ancestor_for_write_none_on_either_side() {
     let (dir, q) = tiny();
+    let main = ChainParams::mainnet();
+    q.remember_bip34_ancestor(
+        main.btc.bip34_height,
+        Some(bitcoin::BlockHash::from_byte_array([0x34; 32])),
+    );
     let none = ChainParams::regtest();
     let above = prepared_at(2, [2; 32]);
     assert_eq!(
         bip34_ancestor_for_write(&q, &none, std::slice::from_ref(&above)),
         None,
-        "no remembered hash: height above BIP34 is still None"
+        "regtest has no BIP34 hash, so the remembered ancestor is not read"
     );
-    let main = ChainParams::mainnet();
     let below = prepared_at(0, [3; 32]);
     assert_eq!(
         bip34_ancestor_for_write(&q, &main, std::slice::from_ref(&below)),

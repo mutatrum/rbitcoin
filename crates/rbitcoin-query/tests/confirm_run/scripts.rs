@@ -1,6 +1,6 @@
 use rbitcoin_consensus::script_pool::{
     fg_has_unclaimed, start_for_each_owned_chunk, start_for_each_owned_held, DELAY_CLAIM,
-    DELAY_CLAIM_CV, DELAY_CLAIM_ENTERED, DELAY_CLAIM_GO,
+    DELAY_CLAIM_CV, DELAY_CLAIM_ENTERED, DELAY_CLAIM_GO, DELAY_CLAIM_MU,
 };
 use rbitcoin_consensus::{
     genesis_block, ChainParams, ConsensusError, ScriptCheckJob, ScriptVerifyFlags,
@@ -97,9 +97,12 @@ fn with_unclaimed_foreground(body: impl FnOnce()) {
         }
         body();
     }));
-    DELAY_CLAIM_GO.store(true, Ordering::SeqCst);
-    DELAY_CLAIM.store(false, Ordering::SeqCst);
-    DELAY_CLAIM_CV.notify_all();
+    {
+        let _g = DELAY_CLAIM_MU.lock().unwrap_or_else(|p| p.into_inner());
+        DELAY_CLAIM_GO.store(true, Ordering::SeqCst);
+        DELAY_CLAIM.store(false, Ordering::SeqCst);
+        DELAY_CLAIM_CV.notify_all();
+    }
     drop(wave);
     if let Err(payload) = result {
         resume_unwind(payload);
