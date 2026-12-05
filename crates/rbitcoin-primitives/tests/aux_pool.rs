@@ -3,6 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use rbitcoin_primitives::aux_pool;
 
+static POOL_BUSY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct ResetScriptBusy;
+impl Drop for ResetScriptBusy {
+    fn drop(&mut self) {
+        aux_pool::set_script_pool_busy(false);
+    }
+}
+
 #[test]
 fn for_each_index_runs_every_index_once() {
     aux_pool::for_each_index(0, |_| panic!("zero tasks must not run"));
@@ -89,6 +98,10 @@ fn concurrent_callers_complete_without_interference() {
 
 #[test]
 fn effective_worker_count_scales_down_while_script_pool_is_busy() {
+    let _serial = POOL_BUSY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetScriptBusy;
     aux_pool::set_script_pool_busy(false);
     let idle = aux_pool::effective_worker_count();
     assert_eq!(idle, aux_pool::worker_count());
@@ -105,9 +118,73 @@ fn effective_worker_count_scales_down_while_script_pool_is_busy() {
 }
 
 #[test]
+fn for_each_index_enforces_busy_cap_on_concurrent_helpers() {
+    let _serial = POOL_BUSY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetScriptBusy;
+    let workers = aux_pool::worker_count();
+    if workers <= 2 {
+        return;
+    }
+
+    let caller_tid = std::thread::current().id();
+    aux_pool::set_script_pool_busy(true);
+    let active_helpers = AtomicUsize::new(0);
+    let peak_helpers = AtomicUsize::new(0);
+    let seen_helpers = Mutex::new(std::collections::HashSet::new());
+    aux_pool::for_each_index(workers + 6, |_| {
+        let tid = std::thread::current().id();
+        if tid == caller_tid {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            return;
+        }
+        seen_helpers.lock().unwrap().insert(tid);
+        let cur = active_helpers.fetch_add(1, Ordering::AcqRel) + 1;
+        peak_helpers.fetch_max(cur, Ordering::AcqRel);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        active_helpers.fetch_sub(1, Ordering::AcqRel);
+    });
+    let peak = peak_helpers.load(Ordering::Acquire);
+    assert!(
+        peak <= 2,
+        "at most 2 helpers may execute concurrently while script pool is busy (saw {peak})"
+    );
+    assert!(
+        seen_helpers.lock().unwrap().len() <= 2,
+        "busy batch must wake and admit at most 2 helpers"
+    );
+
+    // Clearing busy must restore full helper pool concurrency.
+    aux_pool::set_script_pool_busy(false);
+    let idle_seen = Mutex::new(std::collections::HashSet::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    aux_pool::for_each_index(workers + 1, |_| {
+        let tid = std::thread::current().id();
+        if tid != caller_tid {
+            idle_seen.lock().unwrap().insert(tid);
+        }
+        while idle_seen.lock().unwrap().len() < workers && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    assert_eq!(
+        idle_seen.lock().unwrap().len(),
+        workers,
+        "all {workers} helpers must become available again once script pool is idle"
+    );
+}
+
+#[test]
 fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Barrier;
+
+    let _serial = POOL_BUSY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetScriptBusy;
+    aux_pool::set_script_pool_busy(false);
 
     if aux_pool::worker_count() < 2 {
         return;
@@ -142,13 +219,19 @@ fn panic_on_helper_waits_for_borrowing_peer_and_survives_drop_panic() {
         "caller unwound before borrowing helper finished"
     );
 
-    // 2. Simultaneous panics with a payload whose Drop ALSO panics must not
-    // kill a worker thread or abort during caller unwinding.
+    // 2. Simultaneous panics with a payload whose Drop panics with another
+    // panicking-on-drop payload must not kill a worker thread or abort.
+    struct SecondaryBomb;
+    impl Drop for SecondaryBomb {
+        fn drop(&mut self) {
+            panic!("secondary panic payload dropped outside catch_unwind");
+        }
+    }
     struct BombOnDrop(bool);
     impl Drop for BombOnDrop {
         fn drop(&mut self) {
             if self.0 {
-                panic!("drop of duplicate panic payload also panics");
+                std::panic::panic_any(SecondaryBomb);
             }
         }
     }

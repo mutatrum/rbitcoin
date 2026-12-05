@@ -1294,9 +1294,17 @@ mod pair_tests {
         if idle <= 2 {
             return;
         }
+        let occupy = OccupyGate::occupy_all();
         let wave = test_wave(STEAL_CHUNK * 4);
         let unpublish = UnpublishWave(&wave);
         publish_wave(&wave);
+        assert_eq!(
+            rbitcoin_primitives::aux_pool::effective_worker_count(),
+            2,
+            "published incomplete large wave must cap aux_pool to 2 helpers"
+        );
+        occupy.release();
+        drop(occupy);
         wave.wait_done();
         // Wave is complete, still published (`unpublish` has not dropped yet).
         // `wait_done()` can return as soon as `is_complete()` turns true before

@@ -20,11 +20,28 @@ thread_local! {
     static IN_AUX_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+#[inline]
+fn helper_limit(n_workers: usize) -> usize {
+    if SCRIPT_POOL_BUSY.load(Ordering::Acquire) {
+        n_workers.min(2)
+    } else {
+        n_workers
+    }
+}
+
 /// Signal whether the script verification pool currently has heavy foreground
 /// waves running, so `aux_pool` callers avoid oversubscribing the CPU scheduler.
 #[inline]
 pub fn set_script_pool_busy(busy: bool) {
-    SCRIPT_POOL_BUSY.store(busy, Ordering::Relaxed);
+    let was_busy = SCRIPT_POOL_BUSY.swap(busy, Ordering::AcqRel);
+    if was_busy && !busy {
+        if let Some(p) = POOL.get() {
+            let state = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.queue.is_empty() {
+                p.cv.notify_all();
+            }
+        }
+    }
 }
 
 /// Helper worker count adjusted for active script verification waves: uses the
@@ -32,12 +49,7 @@ pub fn set_script_pool_busy(busy: bool) {
 /// `rbtc-scripts-*` saturates all cores.
 #[inline]
 pub fn effective_worker_count() -> usize {
-    let n = worker_count();
-    if SCRIPT_POOL_BUSY.load(Ordering::Relaxed) {
-        n.min(2)
-    } else {
-        n
-    }
+    helper_limit(worker_count())
 }
 
 struct Batch {
@@ -52,9 +64,14 @@ struct Batch {
     func_call: fn(*const (), usize),
 }
 
+struct PoolState {
+    queue: VecDeque<Arc<Batch>>,
+    active_helpers: usize,
+}
+
 struct Pool {
     n_workers: usize,
-    mu: Mutex<VecDeque<Arc<Batch>>>,
+    mu: Mutex<PoolState>,
     cv: Condvar,
 }
 
@@ -83,7 +100,10 @@ fn pool() -> &'static Pool {
         }
         Pool {
             n_workers: spawned,
-            mu: Mutex::new(VecDeque::new()),
+            mu: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                active_helpers: 0,
+            }),
             cv: Condvar::new(),
         }
     })
@@ -95,27 +115,49 @@ pub fn worker_count() -> usize {
     pool().n_workers
 }
 
+struct PoolHelperGuard<'a>(&'a Pool);
+
+impl Drop for PoolHelperGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.mu.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_helpers = state.active_helpers.saturating_sub(1);
+        if !state.queue.is_empty() && state.active_helpers < helper_limit(self.0.n_workers) {
+            self.0.cv.notify_one();
+        }
+    }
+}
+
+fn drop_panic_payload(payload: Box<dyn Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(secondary);
+    }
+}
+
 fn worker_loop() {
     IN_AUX_WORKER.with(|flag| flag.set(true));
     let p = pool();
     loop {
-        let batch = {
-            let mut q = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let (batch, _pool_guard) = {
+            let mut state = p.mu.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                while let Some(front) = q.front() {
+                while let Some(front) = state.queue.front() {
                     if front.cancelled.load(Ordering::Acquire)
                         || front.next.load(Ordering::Acquire) >= front.total
                     {
-                        q.pop_front();
+                        state.queue.pop_front();
                     } else {
                         break;
                     }
                 }
-                if let Some(front) = q.front() {
-                    front.active.fetch_add(1, Ordering::AcqRel);
-                    break Arc::clone(front);
+                if state.active_helpers < helper_limit(p.n_workers) {
+                    if let Some(front) = state.queue.front() {
+                        let batch = Arc::clone(front);
+                        batch.active.fetch_add(1, Ordering::AcqRel);
+                        state.active_helpers += 1;
+                        break (batch, PoolHelperGuard(p));
+                    }
                 }
-                q = p.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                state = p.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
         run_worker_batch(&batch);
@@ -158,7 +200,7 @@ fn run_worker_batch(batch: &Batch) {
                 }
             };
             if let Some(extra) = extra {
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(extra)));
+                drop_panic_payload(extra);
             }
             return;
         }
@@ -174,8 +216,8 @@ impl Drop for BatchGuard<'_> {
     fn drop(&mut self) {
         self.batch.cancelled.store(true, Ordering::Release);
         {
-            let mut q = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
-            q.retain(|b| !Arc::ptr_eq(b, &self.batch));
+            let mut state = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.queue.retain(|b| !Arc::ptr_eq(b, &self.batch));
         }
         let mut g = self.batch.done_mu.lock().unwrap_or_else(|e| e.into_inner());
         while self.batch.active.load(Ordering::Acquire) > 0 {
@@ -194,7 +236,7 @@ impl Drop for BatchGuard<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             if let Some(stored) = stored {
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(stored)));
+                drop_panic_payload(stored);
             }
         }
     }
@@ -212,7 +254,7 @@ where
         return;
     }
     let p = pool();
-    if n_tasks == 1 || p.n_workers == 0 || IN_AUX_WORKER.with(Cell::get) {
+    if n_tasks == 1 || helper_limit(p.n_workers) == 0 || IN_AUX_WORKER.with(Cell::get) {
         for i in 0..n_tasks {
             f(i);
         }
@@ -244,11 +286,12 @@ where
         batch: Arc::clone(&batch),
     };
 
-    {
-        let mut q = p.mu.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Arc::clone(&batch));
-    }
-    let wake = n_tasks.saturating_sub(1).min(p.n_workers);
+    let wake = {
+        let mut state = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.push_back(Arc::clone(&batch));
+        let headroom = helper_limit(p.n_workers).saturating_sub(state.active_helpers);
+        n_tasks.saturating_sub(1).min(headroom)
+    };
     for _ in 0..wake {
         p.cv.notify_one();
     }
