@@ -1397,29 +1397,17 @@ impl Query {
             let mut g = self.keep_pending.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
         };
-        for (i, h) in pending.iter().copied().enumerate() {
-            let path = match self.seqsigwit_spill_file(h) {
-                Ok(path) => path,
-                Err(e) => {
-                    self.keep_pending
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .extend_from_slice(&pending[i..]);
-                    return Err(e);
-                }
-            };
+        let guard = CheckedKeepSpills {
+            query: self,
+            heights: pending,
+        };
+        for &h in &guard.heights {
+            let path = self.seqsigwit_spill_file(h)?;
             if !path.is_file() {
-                self.keep_pending
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .extend_from_slice(&pending[i..]);
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
         }
-        Ok(CheckedKeepSpills {
-            query: self,
-            heights: pending,
-        })
+        Ok(guard)
     }
 
     /// Every keep height is written from the stem, including one that already
@@ -4930,16 +4918,22 @@ impl Query {
         }
         let _commit = self.lock_tip_commit()?;
         let spills = self.require_pruned_keep_spills()?;
-        // Optional secondary index flushes first: a scripthash-only failure
-        // must not latch `TipFlush::Failed` and block chain commits.
-        self.store.scripthash.flush()?;
-        let chain_flush = (|| {
+        // Sync primary tables first (preserving Store::flush order), then flush
+        // the optional scripthash index outside the chain failure latch, then
+        // land the Class C tip seal last.
+        let primary_flush = (|| {
             self.store.headers.flush()?;
             self.store.txs.flush()?;
-            self.store.spenders.flush()?;
-            self.store.flush_class_c_tip()
+            self.store.spenders.flush()
         })();
-        let landed = match chain_flush {
+        if let Err(e) = primary_flush {
+            if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                self.latch_tip_flush_failed();
+            }
+            return Err(e);
+        }
+        self.store.scripthash.flush()?;
+        let landed = match self.store.flush_class_c_tip() {
             Ok(landed) => landed,
             Err(e) => {
                 if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {

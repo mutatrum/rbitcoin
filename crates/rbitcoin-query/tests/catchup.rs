@@ -1188,7 +1188,7 @@ fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
     let fk0 = q2.connect_block(Height(0), &h0, &[ta0]).unwrap();
     q2.join_tip_flush().unwrap();
     let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
-    let _fk1 = q2.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let fk1_2 = q2.connect_block(Height(1), &h1, &[ta1]).unwrap();
     let write2 = rbitcoin_store::ClassCWrite::for_test();
     q2.store.confirmed.set(&write2, Height(1), Fk(999)).unwrap();
 
@@ -1199,6 +1199,18 @@ fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
     assert!(
         format!("{inflight_err}").contains("unpublished"),
         "{inflight_err}"
+    );
+    assert_eq!(q2.sealed_tip.get(), Some(Height(0)));
+
+    // Restore the valid header FK and confirm the in-flight unpublished failure
+    // stayed latched in TipFlush::Failed.
+    q2.store.confirmed.set(&write2, Height(1), fk1_2).unwrap();
+    let inflight_latched = q2
+        .join_tip_flush()
+        .expect_err("unpublished in-flight seal must latch TipFlush::Failed");
+    assert!(
+        format!("{inflight_latched}").contains("earlier IBD tip flush failed"),
+        "{inflight_latched}"
     );
     assert_eq!(q2.sealed_tip.get(), Some(Height(0)));
     q2.detach_confirm_write();

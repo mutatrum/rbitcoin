@@ -1257,6 +1257,7 @@ fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
 
     let spill_last = q.store().path().join(format!("seqsigwit.keep/{last_h}.ssw"));
     assert!(spill_last.is_file());
+    let spill_last_bytes = std::fs::read(&spill_last).unwrap();
     std::fs::remove_file(&spill_last).unwrap();
 
     let err = q
@@ -1267,9 +1268,21 @@ fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
         q.tip_flush_deferred(),
         "failed deferred seal must keep tip_flush_deferred armed"
     );
+
+    // Restoring `last_h` but removing an earlier pending height (`keep + 2`) must
+    // still fail: an earlier check failure must restore ALL pending heights.
+    std::fs::write(&spill_last, &spill_last_bytes).unwrap();
+    let earlier_h = keep + 2;
+    let spill_earlier = q
+        .store()
+        .path()
+        .join(format!("seqsigwit.keep/{earlier_h}.ssw"));
+    assert!(spill_earlier.is_file());
+    std::fs::remove_file(&spill_earlier).unwrap();
+
     let ferr = q
         .flush()
-        .expect_err("Query::flush must refuse to seal while pruned keep spill is missing");
+        .expect_err("Query::flush must refuse to seal while an earlier pending keep spill is missing");
     assert!(format!("{ferr}").contains("seqsigwit window miss"), "{ferr}");
     assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
     assert!(
