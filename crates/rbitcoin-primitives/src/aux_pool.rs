@@ -127,10 +127,14 @@ impl Drop for PoolHelperGuard<'_> {
     }
 }
 
-fn drop_panic_payload(payload: Box<dyn Any + Send>) {
-    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-        std::mem::forget(secondary);
+fn drop_panic_payload(mut payload: Box<dyn Any + Send>) {
+    for _ in 0..4 {
+        match catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            Ok(()) => return,
+            Err(secondary) => payload = secondary,
+        }
     }
+    let _ = std::mem::ManuallyDrop::new(payload);
 }
 
 fn worker_loop() {
