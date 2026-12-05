@@ -3497,17 +3497,29 @@ fn tiponly_empty_batch_cancelled_filter_and_fenced_pread_error() {
     )
     .unwrap();
 
-    // 1. Cancelled callback must fire even when fence filtering empties open candidates.
+    // 1. Cancelled callback must fire after fence filtering empties open candidates
+    // (return false on the entry check so execution reaches the post-filter check).
     let fence = s.height_fence_snapshot();
+    let calls = std::cell::Cell::new(0usize);
+    let cancel_after_entry = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n >= 2
+    };
     let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
         &s.txs,
         &[txid],
         Some(&fence),
         true,
-        &|| true,
+        &cancel_after_entry,
     )
     .expect_err("cancelled TipOnly lookup with filtered open candidates must return Cancelled");
     assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+    assert_eq!(
+        calls.get(),
+        2,
+        "cancellation must fire at the post-filter empty-wave check"
+    );
 
     // 2. Diagnostic `has_fenced_match` must propagate I/O error on `txid.body` pread.
     let side_h = s.txs.txid_sidefile().file.io_handle();
