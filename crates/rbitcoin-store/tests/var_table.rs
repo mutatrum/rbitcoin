@@ -434,7 +434,9 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
     let t_par = VarTable::create(&dir_par, "tx", TableKind::TxOut).unwrap();
     let t_ser = VarTable::create(&dir_ser, "tx", TableKind::TxOut).unwrap();
 
-    let n = 600usize;
+    // Exceed the 512 KiB parallel-copy threshold (300 * 2048 B ≈ 614 KiB) so
+    // disjoint destination-slice copying is exercised alongside chunked encode.
+    let n = 1500usize;
     let encode = |i: usize, buf: &mut Vec<u8>| match i % 5 {
         0 => {}
         1 => buf.extend_from_slice(&[(i & 0xff) as u8; 3]),
@@ -447,6 +449,11 @@ fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
         .prepare_batch_encode_chunks(n, n * 24, 3, encode)
         .unwrap()
         .expect("non-empty par");
+    assert!(
+        prep_par.body_blob.len() >= 512 * 1024,
+        "fixture must exceed 512 KiB parallel-copy threshold (got {})",
+        prep_par.body_blob.len()
+    );
     let prep_default = t_par
         .prepare_batch_encode(n, n * 24, encode)
         .unwrap()

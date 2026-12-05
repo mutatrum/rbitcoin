@@ -4013,3 +4013,87 @@ fn idle_tip_flush_failure_halts_confirm_writer_and_latches_error() {
     assert!(halt.contains("IBD tip flush failed"), "{halt}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// If a non-deferred background tip flush fails while the confirm writer goes
+/// idle (so `tip_flush_deferred()` is false), the 200 ms idle tick must still
+/// reap the finished flush, exit confirm-write, and emit `TipFlushFailed`.
+#[cfg(debug_assertions)]
+#[test]
+fn idle_non_deferred_background_tip_flush_failure_halts_confirm_writer() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::spawn_confirm_engine;
+    use rbitcoin_ibd::ibd::status::LoopStats;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("idle-bg-tip-flush-fail");
+    let hub = Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    // Entering Direct mode after genesis clears `last_ibd_tip_flush` so block 1
+    // launches a non-deferred background tip flush (`tip_flush_deferred == false`).
+    hub.query.enter_direct_index_mode().unwrap();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+
+    let feed = Arc::new(ConfirmFeed::new());
+    let (ev_tx, ev_rx) = channel();
+    let (engine, _queues) = spawn_confirm_engine(
+        Arc::clone(&hub),
+        Arc::clone(&feed),
+        ev_tx,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(LoopStats::default()),
+    );
+
+    // Arm a one-shot flush failure on confirmed[] before block 1 spawns a
+    // non-deferred background tip flush, leaving `tip_flush_deferred()` false.
+    let confirmed_h = hub.query.store.confirmed.arr.file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_flush(confirmed_h, 1);
+    hub.query
+        .block_queue_enqueue(
+            1,
+            b1.block_hash().to_byte_array(),
+            1,
+            &bitcoin::consensus::serialize(&b1),
+        )
+        .unwrap();
+    feed.note(1, b1.block_hash());
+    assert_eq!(next_accepted(&ev_rx).0, b1.block_hash());
+    assert!(
+        !hub.query.tip_flush_deferred(),
+        "block 1 spawned a background flush without deferral"
+    );
+
+    // Confirm-write must observe the failed background flush on its idle tick and exit.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while hub.query.confirm_write_attached() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rbitcoin_store::io_handle::arm_fail_flush(confirmed_h, 0);
+    let exited_on_fault = !hub.query.confirm_write_attached();
+
+    feed.request_stop();
+    feed.notify();
+    let _ = engine.join();
+
+    assert!(
+        exited_on_fault,
+        "confirm-write must observe a non-deferred background tip flush failure while idle"
+    );
+    let mut st =
+        rbitcoin_ibd::ibd::state::IbdWorkState::new(vec![], hub.tip_hash(), hub.tip_height());
+    let mut last_progress = Instant::now();
+    let _ = rbitcoin_ibd::ibd::events::take_confirm_events(
+        &mut st,
+        &hub,
+        &ev_rx,
+        &AtomicU32::new(0),
+        &AtomicU32::new(0),
+        &mut last_progress,
+        Some(feed.as_ref()),
+    );
+    let halt = st.halt.expect("TipFlushFailed must arm st.halt");
+    assert!(halt.contains("IBD tip flush failed"), "{halt}");
+    let _ = std::fs::remove_dir_all(dir);
+}

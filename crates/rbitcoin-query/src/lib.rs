@@ -1376,17 +1376,22 @@ impl Query {
     }
 
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
-    /// is the commit, so each height in the pending keep list has to exist
-    /// before that flush runs. A missing file puts the unchecked tail back.
+    /// is the commit, so each height in the pending keep list has to exist on
+    /// disk before that flush runs. Returns an RAII guard that restores the
+    /// checked heights back into `keep_pending` if dropped before the tip seal
+    /// lands.
     ///
     /// This takes the list on the confirm thread before that thread accepts
     /// another unpin. Unpin deletes a file only at or below the prune height.
     /// A confirm seals the new tip, which is above that height, so the drop
     /// does not remove a file this list still names. Prune unlinks after
     /// this flush returns.
-    pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
+    pub(crate) fn require_pruned_keep_spills(&self) -> Result<CheckedKeepSpills<'_>, QueryError> {
         if !self.prune_seqsigwit() {
-            return Ok(());
+            return Ok(CheckedKeepSpills {
+                query: self,
+                heights: Vec::new(),
+            });
         }
         let pending = {
             let mut g = self.keep_pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1411,7 +1416,10 @@ impl Query {
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
         }
-        Ok(())
+        Ok(CheckedKeepSpills {
+            query: self,
+            heights: pending,
+        })
     }
 
     /// Every keep height is written from the stem, including one that already
@@ -3386,16 +3394,21 @@ impl Query {
     /// the other steps still run, and the first error is returned.
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
         let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
-        let sealable = self
+        let mut spills = self
             .join_inflight_tip_flush()
             .and_then(|()| self.require_pruned_keep_spills());
-        if let Err(e) = &sealable {
+        let sealable_ok = spills.is_ok();
+        if let Err(e) = &spills {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
         let pins = self.persist_dirty_seqsigwit_pins();
-        let flushed = self.store.flush_for_shutdown(sealable.is_ok());
+        let flushed = self.store.flush_for_shutdown(sealable_ok);
+        let mut deferred_unsealed = Ok(());
         match flushed.tip_seal {
             rbitcoin_store::store::ShutdownTipSeal::Landed(landed) => {
+                if let Ok(checked) = spills.as_mut() {
+                    checked.commit_in_place();
+                }
                 self.tip_flush_deferred
                     .store(false, AtomicOrdering::Release);
                 if let Some(tip) = landed {
@@ -3409,14 +3422,50 @@ impl Query {
                 }
             }
             rbitcoin_store::store::ShutdownTipSeal::Skipped => {
-                if sealable.is_ok() && self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                if sealable_ok && self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
                     self.latch_tip_flush_failed();
+                    deferred_unsealed = Err(StoreError::Corrupt(
+                        "shutdown flush left deferred tip unsealed",
+                    ));
                 }
             }
         }
-        sealable?;
+        spills.map(|_| ())?;
         pins?;
-        flushed.result
+        flushed.result?;
+        deferred_unsealed
+    }
+}
+
+/// Checked `keep_pending` heights held across a tip-seal attempt.
+///
+/// Dropping without [`Self::commit`] (or [`Self::commit_in_place`]) restores
+/// the heights to [`Query::keep_pending`] so a later retry re-verifies every
+/// unsealed keep spill file.
+pub(crate) struct CheckedKeepSpills<'a> {
+    query: &'a Query,
+    heights: Vec<u32>,
+}
+
+impl CheckedKeepSpills<'_> {
+    pub(crate) fn commit(mut self) {
+        self.heights.clear();
+    }
+
+    pub(crate) fn commit_in_place(&mut self) {
+        self.heights.clear();
+    }
+}
+
+impl Drop for CheckedKeepSpills<'_> {
+    fn drop(&mut self) {
+        if !self.heights.is_empty() {
+            self.query
+                .keep_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&self.heights);
+        }
     }
 }
 
@@ -4880,7 +4929,7 @@ impl Query {
             return Err(StoreError::NotDirectory(self.store.path().to_path_buf()));
         }
         let _commit = self.lock_tip_commit()?;
-        self.require_pruned_keep_spills()?;
+        let spills = self.require_pruned_keep_spills()?;
         // Optional secondary index flushes first: a scripthash-only failure
         // must not latch `TipFlush::Failed` and block chain commits.
         self.store.scripthash.flush()?;
@@ -4900,10 +4949,14 @@ impl Query {
             }
         };
         if landed.is_none() && self.tip_height().is_some() {
+            if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                self.latch_tip_flush_failed();
+            }
             return Err(StoreError::Corrupt(
                 "tip seal unpublished: tip header unreadable",
             ));
         }
+        spills.commit();
         self.tip_flush_deferred
             .store(false, AtomicOrdering::Release);
         if let Some(tip) = landed {

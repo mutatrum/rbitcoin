@@ -2472,7 +2472,7 @@ pub fn spawn_confirm_engine(
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
                             }
-                            if hub_wb.query.tip_flush_deferred() {
+                            if hub_wb.query.tip_flush_needs_idle_join() {
                                 if let Err(e) = hub_wb.query.join_tip_flush() {
                                     warn!("ibd: idle tip flush: {e}");
                                     tip_flush_failed = true;

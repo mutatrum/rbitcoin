@@ -810,18 +810,26 @@ fn hint_writeback_through_advances_monotonically_by_stride() {
             .ok()
             .filter(|&p| p > 0 && p.is_power_of_two())
             .unwrap_or(4096);
+        let grown = stride * 2 + 2 * page;
+        tf.set_logical_len(grown).unwrap();
+        assert_eq!(tf.logical_len(), grown);
         assert_eq!(tf.hint_writeback_through(stride - 1), None);
         let r1 = tf.hint_writeback_through(stride + page + 1);
         assert_eq!(r1, Some((0, stride + page)));
         // Second call within stride does not re-hint already-hinted pages.
         assert_eq!(tf.hint_writeback_through(stride + 2 * page), None);
-        let r2 = tf.hint_writeback_through(stride * 2 + 2 * page);
+        let r2 = tf.hint_writeback_through(grown);
         assert_eq!(r2, Some((stride + page, stride + page)));
 
-        // Shrinking logical length must clamp the writeback cursor back down
-        // so new writes appended after the shrink receive writeback hints.
-        tf.set_logical_len(rbitcoin_store::file::FILE_HEADER_LEN as u64)
-            .unwrap();
+        // Shrinking a grown logical length must clamp the writeback cursor back
+        // down so new writes appended after the shrink receive writeback hints.
+        let shrunk = rbitcoin_store::file::FILE_HEADER_LEN as u64;
+        tf.set_logical_len(shrunk).unwrap();
+        assert!(
+            tf.logical_len() < grown,
+            "logical length must actually shrink before checking cursor reset"
+        );
+        tf.set_logical_len(stride + page).unwrap();
         let r3 = tf.hint_writeback_through(stride + page);
         assert_eq!(
             r3,

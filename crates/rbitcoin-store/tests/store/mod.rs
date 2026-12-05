@@ -3521,6 +3521,24 @@ fn put_pins_encoded_validates_flat_input_edges_before_writing_class_a() {
         base: 60,
         wit_extra: 0,
     }];
+    // Snapshot all Class A files before the rejected call so even unpublished
+    // payload writes to txout.body / seqsigwit.body / input.* are caught.
+    let snapshot_files = |root: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_file() {
+                out.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+        out
+    };
+    let before_files = snapshot_files(&dir);
+
     // counts.len() == 1 matches pins.len(), but edges.len() == 0 != counts[0] == 2.
     let bad_edges = rbitcoin_store::FlatInputEdges {
         counts: vec![2],
@@ -3537,7 +3555,12 @@ fn put_pins_encoded_validates_flat_input_edges_before_writing_class_a() {
     assert_eq!(
         s.txs.body.count(),
         0,
-        "malformed FlatInputEdges must not write Class A bodies before validation"
+        "malformed FlatInputEdges must not advance published body count"
+    );
+    assert_eq!(
+        snapshot_files(&dir),
+        before_files,
+        "malformed FlatInputEdges must not write any Class A payload bytes before validation"
     );
     // Subsequent valid Class A append must succeed (Class A must NOT be latched failed).
     let good_edges = rbitcoin_store::FlatInputEdges {

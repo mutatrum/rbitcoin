@@ -377,7 +377,7 @@ impl Query {
         if !self.tip_flush_deferred.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.require_pruned_keep_spills()?;
+        let spills = self.require_pruned_keep_spills()?;
         let mut state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(&*state, TipFlush::Failed) {
             return Err(StoreError::io(
@@ -385,8 +385,15 @@ impl Query {
                 std::io::Error::other("an earlier IBD tip flush failed; restart the node"),
             ));
         }
-        match self.store.flush_class_c_tip() {
+        let t = std::time::Instant::now();
+        let res = self.store.flush_class_c_tip();
+        crate::note_confirm(
+            &self.confirm_stats().write_deferred_tip_flush_ns,
+            t.elapsed().as_nanos() as u64,
+        );
+        match res {
             Ok(Some(h)) => {
+                spills.commit();
                 self.tip_flush_deferred.store(false, Ordering::Release);
                 self.sealed_tip.landed(h);
                 *self
@@ -396,12 +403,16 @@ impl Query {
                 Ok(())
             }
             Ok(None) if self.tip_height().is_none() => {
+                spills.commit();
                 self.tip_flush_deferred.store(false, Ordering::Release);
                 Ok(())
             }
-            Ok(None) => Err(StoreError::Corrupt(
-                "deferred tip seal unpublished: tip header unreadable",
-            )),
+            Ok(None) => {
+                *state = TipFlush::Failed;
+                Err(StoreError::Corrupt(
+                    "deferred tip seal unpublished: tip header unreadable",
+                ))
+            }
             Err(e) => {
                 *state = TipFlush::Failed;
                 Err(e)
@@ -412,6 +423,21 @@ impl Query {
     /// True when Direct-IBD pacing deferred a Class C tip seal.
     pub fn tip_flush_deferred(&self) -> bool {
         self.tip_flush_deferred.load(Ordering::Acquire)
+    }
+
+    /// True when an idle confirm writer should call [`Self::join_tip_flush`]:
+    /// either a deferred seal is pending, an earlier flush failed, or a
+    /// background flush has finished and is ready to reap without blocking.
+    pub fn tip_flush_needs_idle_join(&self) -> bool {
+        if self.tip_flush_deferred.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            TipFlush::Idle => false,
+            TipFlush::Failed => true,
+            TipFlush::Running(flush) => !flush.still_running(),
+        }
     }
 
     /// Clear the Direct-IBD seal pacing timer so the next barrier runs at once.
@@ -483,7 +509,7 @@ impl Query {
             self.tip_flush_deferred.store(true, Ordering::Release);
             return Ok(self.sealed_tip.for_prune(before, None));
         }
-        self.require_pruned_keep_spills()?;
+        let spills = self.require_pruned_keep_spills()?;
         if is_tip {
             let landed = self.store.flush_class_c_tip()?;
             if landed.is_none() && self.tip_height().is_some() {
@@ -491,6 +517,7 @@ impl Query {
                     "tip seal unpublished: tip header unreadable",
                 ));
             }
+            spills.commit();
             self.tip_flush_deferred.store(false, Ordering::Release);
             return Ok(self.sealed_tip.for_prune(before, landed));
         }
@@ -500,6 +527,7 @@ impl Query {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         self.spawn_tip_flush()?;
+        spills.commit();
         Ok(self.sealed_tip.for_prune(before, None))
     }
 

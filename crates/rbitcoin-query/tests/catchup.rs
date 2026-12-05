@@ -1146,7 +1146,7 @@ fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
     q.join_tip_flush().unwrap();
 
     let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
-    let _fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
     assert!(q.tip_flush_deferred(), "block 1 seal must be deferred");
 
     // Point tip at a nonexistent header FK so `publish_tip_seal` returns Ok(false).
@@ -1163,18 +1163,84 @@ fn deferred_tip_flush_unpublished_for_live_tip_fails_and_keeps_deferred() {
     );
     assert_eq!(q.sealed_tip.get(), Some(Height(0)));
 
+    // Restore the valid header FK: the prior unpublished failure must stay latched
+    // so a subsequent join_tip_flush (e.g. on IBD exit) still reports failure.
+    q.store.confirmed.set(&write, Height(1), fk1).unwrap();
+    let latched_err = q
+        .join_tip_flush()
+        .expect_err("unpublished deferred seal must latch TipFlush::Failed");
+    assert!(
+        format!("{latched_err}").contains("earlier IBD tip flush failed"),
+        "{latched_err}"
+    );
+    assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+    q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(&dir);
+
     // Same guarantee on the background in-flight tip-flush join path:
     // `spawn_tip_flush` + `join_tip_flush` must report Err (and latch Failed)
     // instead of treating `Ok(None)` for a live tip as an empty-chain success.
-    q.spawn_tip_flush().unwrap();
-    let inflight_err = q
+    let (dir2, q2) = rbitcoin_query::testutil::tiny_query_labeled("inflight-unpublished");
+    let (cw_tx2, _cw_rx2) = std::sync::mpsc::sync_channel(1);
+    q2.attach_confirm_write(cw_tx2);
+    q2.enter_direct_index_mode_sh(false).unwrap();
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q2.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q2.join_tip_flush().unwrap();
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let _fk1 = q2.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    let write2 = rbitcoin_store::ClassCWrite::for_test();
+    q2.store.confirmed.set(&write2, Height(1), Fk(999)).unwrap();
+
+    q2.spawn_tip_flush().unwrap();
+    let inflight_err = q2
         .join_tip_flush()
         .expect_err("unpublished in-flight seal for a live tip must return Err");
     assert!(
         format!("{inflight_err}").contains("unpublished"),
         "{inflight_err}"
     );
+    assert_eq!(q2.sealed_tip.get(), Some(Height(0)));
+    q2.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// If `Store::flush_for_shutdown` skips sealing a deferred live tip because the
+/// tip header is unreadable (so `flushed.result` is `Ok(())` and `tip_seal` is
+/// `Skipped`), `Query::flush_for_shutdown` must return `Err` and latch
+/// `TipFlush::Failed` rather than reporting a clean shutdown.
+#[test]
+fn flush_for_shutdown_returns_err_when_deferred_tip_seal_is_skipped() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("shutdown-deferred-skipped");
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+
+    let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    q.join_tip_flush().unwrap();
+
+    let (h1, ta1) = coinbase_block(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[ta1]).unwrap();
+    assert!(q.tip_flush_deferred(), "block 1 seal must be deferred");
+
+    // Point tip at a nonexistent header FK so `flush_for_shutdown` gets
+    // `ShutdownTipSeal::Skipped` with `flushed.result == Ok(())`.
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store.confirmed.set(&write, Height(1), Fk(999)).unwrap();
+
+    let err = q
+        .flush_for_shutdown()
+        .expect_err("flush_for_shutdown must fail when a deferred tip remains unsealed");
+    assert!(format!("{err}").contains("unsealed"), "{err}");
     assert_eq!(q.sealed_tip.get(), Some(Height(0)));
+
+    // Restoring the header must not clear the latched TipFlush::Failed state.
+    q.store.confirmed.set(&write, Height(1), fk1).unwrap();
+    assert!(
+        q.join_tip_flush().is_err(),
+        "skipped deferred shutdown seal must latch TipFlush::Failed"
+    );
     q.detach_confirm_write();
     let _ = std::fs::remove_dir_all(&dir);
 }
