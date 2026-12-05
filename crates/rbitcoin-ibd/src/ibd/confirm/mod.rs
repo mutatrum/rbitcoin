@@ -2542,7 +2542,12 @@ pub fn spawn_confirm_engine(
                             warn!("ibd: confirm write note tip: {e}");
                         }
                         drop(template_hold);
+                        let t_reap = Instant::now();
                         drop_reaper.drop_async(batch);
+                        rbitcoin_query::note_confirm(
+                            &stats.write_drop_reap_ns,
+                            t_reap.elapsed().as_nanos() as u64,
+                        );
                         let t_deq = Instant::now();
                         for (index, (height, raw)) in heights_hashes.iter().enumerate() {
                             let hash = BlockHash::from_byte_array(*raw);

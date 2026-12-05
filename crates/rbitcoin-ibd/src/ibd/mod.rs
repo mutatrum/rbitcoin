@@ -899,6 +899,8 @@ pub async fn ibd_cancellable(
             tokio::task::yield_now().await;
         }
 
+        let mut assign_refill_pending = false;
+        let mut header_refill_pending = false;
         let pending_redial = {
             let mut st_guard = HeldShared::lock(&shared);
             let now_cadence = Instant::now();
@@ -991,6 +993,8 @@ pub async fn ibd_cancellable(
                 }
                 sample_peer_rates(&mut st_guard.slots, peer_io::ibd_mono_ms());
                 cadence.mark_assign(now_cadence);
+            } else {
+                assign_refill_pending = peer_idle_thin_bq;
             }
 
             {
@@ -1100,6 +1104,8 @@ pub async fn ibd_cancellable(
                     header_walk::HeaderPoll::Wait => {}
                 }
                 cadence.mark_headers(now_cadence);
+            } else {
+                header_refill_pending = walk_idle_refill;
             }
 
             // Hard reset only when ordered is empty — a full queue still waiting on getdata is not stalled.
@@ -1463,7 +1469,13 @@ pub async fn ibd_cancellable(
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }
         }
-        let tick = tokio::time::sleep(Duration::from_millis(50));
+        let tick_delay = cadence.next_tick_delay(
+            Instant::now(),
+            Duration::from_millis(50),
+            assign_refill_pending,
+            header_refill_pending,
+        );
+        let tick = tokio::time::sleep(tick_delay);
         tokio::pin!(tick);
         tokio::select! {
             biased;

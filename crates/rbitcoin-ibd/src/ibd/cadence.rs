@@ -124,4 +124,29 @@ impl IbdLoopCadence {
     pub fn mark_headers(&mut self, now: Instant) {
         self.last_headers = Some(now);
     }
+
+    /// Sleep duration for the next idle main-loop tick: `base` unless an active
+    /// assign or header refill cooldown expires sooner.
+    pub fn next_tick_delay(
+        &self,
+        now: Instant,
+        base: Duration,
+        assign_refill_pending: bool,
+        header_refill_pending: bool,
+    ) -> Duration {
+        let mut delay = base;
+        if assign_refill_pending {
+            let rem = self.last_assign.map_or(Duration::ZERO, |t| {
+                ASSIGN_REFILL_COOLDOWN.saturating_sub(now.saturating_duration_since(t))
+            });
+            delay = delay.min(rem);
+        }
+        if header_refill_pending {
+            let rem = self.last_headers.map_or(Duration::ZERO, |t| {
+                HEADERS_REFILL_COOLDOWN.saturating_sub(now.saturating_duration_since(t))
+            });
+            delay = delay.min(rem);
+        }
+        delay
+    }
 }

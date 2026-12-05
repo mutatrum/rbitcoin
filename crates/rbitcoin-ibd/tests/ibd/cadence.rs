@@ -111,3 +111,38 @@ fn assign_and_headers_refill_use_short_cooldown_when_starved() {
         "steady-state headers still respect 500 ms HEADERS_PERIOD"
     );
 }
+
+#[test]
+fn next_tick_delay_wakes_at_earliest_pending_refill_deadline() {
+    let mut c = IbdLoopCadence::new();
+    let base = Duration::from_millis(50);
+    let t0 = Instant::now();
+    c.mark_assign(t0);
+    c.mark_headers(t0);
+
+    // Neither refill active: keep the normal 50 ms idle tick.
+    assert_eq!(
+        c.next_tick_delay(t0 + Duration::from_millis(1), base, false, false),
+        base
+    );
+    // Assign refill pending 1 ms after mark_assign: wake at 4 ms remaining.
+    assert_eq!(
+        c.next_tick_delay(t0 + Duration::from_millis(1), base, true, false),
+        Duration::from_millis(4)
+    );
+    // Header refill pending 1 ms after mark_headers: wake at 19 ms remaining.
+    assert_eq!(
+        c.next_tick_delay(t0 + Duration::from_millis(1), base, false, true),
+        Duration::from_millis(19)
+    );
+    // Both pending: wake at the earlier (assign) deadline.
+    assert_eq!(
+        c.next_tick_delay(t0 + Duration::from_millis(1), base, true, true),
+        Duration::from_millis(4)
+    );
+    // Past cooldown: wake immediately (Duration::ZERO).
+    assert_eq!(
+        c.next_tick_delay(t0 + ASSIGN_REFILL_COOLDOWN, base, true, false),
+        Duration::ZERO
+    );
+}
