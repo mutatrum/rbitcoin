@@ -3567,3 +3567,71 @@ fn tiponly_empty_batch_cancelled_filter_and_fenced_pread_error() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// If the final sealed segment returns candidates that the height fence excludes
+/// and an earlier key in the batch had no candidates (skipping `has_fenced_match`),
+/// TipOnly must still observe cancellation before returning.
+#[test]
+fn tiponly_sealed_empty_wave_checks_cancellation() {
+    let dir = tmp();
+    let layout = rbitcoin_store::address_head::HeadLayout::new(8).unwrap();
+    let s = Store::create_layout_with_head(StoreLayout::tiny(&dir), layout).unwrap();
+    let sealed_txid = [0x6Cu8; 32];
+    let missing_txid = [0x6Du8; 32];
+    let mut items = Vec::with_capacity(220);
+    items.push((
+        TxRecord {
+            txid: sealed_txid,
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 1,
+        },
+        vec![],
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    ));
+    for i in 1u32..220 {
+        let mut dummy = [0u8; 32];
+        dummy[0..4].copy_from_slice(&i.to_le_bytes());
+        dummy[15] = 0xCC;
+        items.push((
+            TxRecord {
+                txid: dummy,
+                version: 1,
+                locktime: i,
+                input_count: 0,
+                output_count: 1,
+            },
+            vec![],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        ));
+    }
+    s.put_tx_full_batch_indexed(&items, true).unwrap();
+    s.txs.flush_head().unwrap();
+    assert!(
+        s.txs.head.sealed_segment_count() >= 1,
+        "must have at least one sealed segment"
+    );
+
+    let fence = s.height_fence_snapshot();
+    // Call 1 = entry, Call 2 = open empty wave, Calls 3..=2+n_segs = sealed loop
+    // entries; next call fires only at the post-fence empty sealed wave check.
+    let cancel_at = 2 + s.txs.head.segment_count() + 1;
+    let calls = std::cell::Cell::new(0usize);
+    let cancel_after_sealed_filter = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n >= cancel_at
+    };
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[missing_txid, sealed_txid],
+        Some(&fence),
+        true,
+        &cancel_after_sealed_filter,
+    )
+    .expect_err("cancellation after fence-filtered sealed wave must return Cancelled");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+    assert_eq!(calls.get(), cancel_at);
+    let _ = std::fs::remove_dir_all(&dir);
+}

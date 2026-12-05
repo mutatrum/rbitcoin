@@ -475,6 +475,9 @@ pub fn resolve_identity_core(
             cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &cands));
             retain_fence_cands(&mut cands, fence_filter);
             if cands.is_empty() {
+                if cancelled() {
+                    return Err(StoreError::Cancelled("txid batch"));
+                }
                 continue;
             }
             id_idx_wave(
