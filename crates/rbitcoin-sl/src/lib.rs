@@ -24,7 +24,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use stratum_local::{MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN};
+use stratum_local::{
+    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
+    TESTNET5_MAGIC,
+};
 use template::{TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_MODE_SIGOP_SHIELD};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -198,8 +201,7 @@ pub fn network_magic_u32(params: &ChainParams) -> u32 {
         return u32::from_le_bytes(rbitcoin_consensus::signet_magic(challenge));
     }
     if params.testnet5 {
-        // BIP 95 Testnet 5 magic bytes: 1C 16 3F 29 -> LE u32.
-        return u32::from_le_bytes([0x1c, 0x16, 0x3f, 0x29]);
+        return TESTNET5_MAGIC;
     }
     u32::from_le_bytes(params.network.magic().to_bytes())
 }
@@ -220,6 +222,20 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "sl: max_sessions must be >= 1",
+        ));
+    }
+    if cfg.server_identity.len() > MAX_SERVER_IDENTITY_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"
+            ),
+        ));
+    }
+    if cfg.server_agent.len() > MAX_SERVER_AGENT_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
         ));
     }
     if cfg.max_coinbase_weight < MIN_COINBASE_RESERVE_WU

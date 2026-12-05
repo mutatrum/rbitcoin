@@ -30,7 +30,7 @@ pub fn cmp_u256_le(a: &[u8; 32], b: &[u8; 32]) -> Ordering {
 
 /// Return `true` if `hash_le <= target_le` as 256-bit little-endian integers.
 pub fn hash_meets_target(hash_le: &[u8; 32], target_le: &[u8; 32]) -> bool {
-    cmp_u256_le(hash_le, target_le) != Ordering::Greater
+    stratum_local::check_target(hash_le, target_le)
 }
 
 /// Return the larger (easier) of two 256-bit little-endian targets.
