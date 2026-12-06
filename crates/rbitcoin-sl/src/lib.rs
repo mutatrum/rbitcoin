@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stratum_local::{
     MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
     TESTNET5_MAGIC,
@@ -383,6 +383,8 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
     })
 }
 
+const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
 fn spawn_tcp_accept(
     listener: tokio::net::TcpListener,
     ctx: Arc<SessionContext>,
@@ -391,11 +393,18 @@ fn spawn_tcp_accept(
     sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_err_log: Option<Instant> = None;
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    rbitcoin_log::warn!("sl: tcp accept error: {err}");
+                    let now = Instant::now();
+                    if last_err_log
+                        .is_none_or(|t| now.saturating_duration_since(t) >= ACCEPT_ERR_LOG_INTERVAL)
+                    {
+                        rbitcoin_log::warn!("sl: tcp accept error: {err}");
+                        last_err_log = Some(now);
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -429,11 +438,18 @@ fn spawn_unix_accept(
     sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_err_log: Option<Instant> = None;
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    rbitcoin_log::warn!("sl: unix accept error: {err}");
+                    let now = Instant::now();
+                    if last_err_log
+                        .is_none_or(|t| now.saturating_duration_since(t) >= ACCEPT_ERR_LOG_INTERVAL)
+                    {
+                        rbitcoin_log::warn!("sl: unix accept error: {err}");
+                        last_err_log = Some(now);
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }

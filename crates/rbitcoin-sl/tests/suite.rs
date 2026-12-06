@@ -8,6 +8,7 @@ use rbitcoin_primitives::Height;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
 use rbitcoin_sl::extranonce::ExtranonceAllocator;
+use rbitcoin_sl::session::DuplicateShareFilter;
 use rbitcoin_sl::transport::{decode_message, encode_message, read_frame, write_frame};
 use rbitcoin_sl::vardiff::{hash_meets_target, target_from_difficulty, Vardiff};
 use rbitcoin_sl::{run_sl, SlConfig};
@@ -153,6 +154,41 @@ fn extranonce_allocator_prefix_free_and_quarantine() {
     alloc.release(a.slot_id);
     let c = alloc.allocate().unwrap();
     assert_ne!(c.slot_id, a.slot_id);
+
+    // Zero-share disconnect bypasses quarantine and immediately returns the slot to free_list.
+    alloc.release_with_quarantine(b.slot_id, false);
+    let d = alloc.allocate().unwrap();
+    assert_eq!(d.slot_id, b.slot_id);
+}
+
+#[test]
+fn duplicate_share_filter_two_generation_no_replay_window() {
+    let mut filter = DuplicateShareFilter::new(2);
+    let h1 = [1u8; 32];
+    let h2 = [2u8; 32];
+    let h3 = [3u8; 32];
+    let h4 = [4u8; 32];
+    let h5 = [5u8; 32];
+
+    filter.insert(h1);
+    filter.insert(h2);
+    // Inserting h3 rotates {h1, h2} into `previous`; h1 and h2 remain detected.
+    filter.insert(h3);
+    assert!(filter.contains(&h1));
+    assert!(filter.contains(&h2));
+    assert!(filter.contains(&h3));
+
+    // Inserting h4 fills `current` = {h3, h4}, still keeping {h1, h2} in `previous`.
+    filter.insert(h4);
+    assert!(filter.contains(&h1));
+    assert!(filter.contains(&h4));
+
+    // Inserting h5 rotates {h3, h4} into `previous` and drops {h1, h2}.
+    filter.insert(h5);
+    assert!(!filter.contains(&h1));
+    assert!(filter.contains(&h3));
+    assert!(filter.contains(&h4));
+    assert!(filter.contains(&h5));
 }
 
 #[test]

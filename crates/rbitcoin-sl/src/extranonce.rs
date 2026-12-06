@@ -92,10 +92,16 @@ impl ExtranonceAllocator {
 
     /// Release a slot back to the quarantine queue.
     pub fn release(&self, slot_id: u32) {
+        self.release_with_quarantine(slot_id, true);
+    }
+
+    /// Release a slot, optionally bypassing quarantine (for zero-share sessions
+    /// so rapid connect/disconnect cycles cannot park Tier 0 slots).
+    pub fn release_with_quarantine(&self, slot_id: u32, quarantine: bool) {
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.active.remove(&slot_id) {
-            if self.quarantine_duration.is_zero() {
+            if !quarantine || self.quarantine_duration.is_zero() {
                 st.free_list.push_back(slot_id);
             } else {
                 st.quarantine.push_back((slot_id, now));

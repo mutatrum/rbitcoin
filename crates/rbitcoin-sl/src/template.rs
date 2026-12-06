@@ -46,6 +46,10 @@ const NEED_REBUILD_COOLDOWN: Duration = Duration::from_millis(250);
 /// Broadcast channel capacity for newly built `SlJob`s.
 const JOB_BROADCAST_CAP: usize = 32;
 
+/// Hard cap on retained jobs per `TemplateManager` to bound memory under rapid
+/// mempool or `coinbaseWeightNeed` churn.
+const MAX_RETAINED_JOBS: usize = 64;
+
 /// Immutable snapshot of one broadcast Stratum Local `MiningJob`.
 pub struct SlJob {
     pub job_id: u32,
@@ -343,7 +347,12 @@ impl TemplateManager {
             store.last_fees_sat = job.fees_sat;
             store.last_reserved_wu = reserved_wu;
             store.jobs.insert(job.job_id, Arc::clone(&job));
-            prune_expired_jobs(&mut store.jobs, self.settings.stale_job_retention);
+            let current_prev = store.current_prev_hash;
+            prune_expired_jobs(
+                &mut store.jobs,
+                current_prev,
+                self.settings.stale_job_retention,
+            );
         }
 
         let _ = self.latest_tx.send(Some(Arc::clone(&job)));
@@ -363,7 +372,11 @@ impl TemplateManager {
     }
 }
 
-fn prune_expired_jobs(jobs: &mut HashMap<u32, Arc<SlJob>>, retention: Duration) {
+fn prune_expired_jobs(
+    jobs: &mut HashMap<u32, Arc<SlJob>>,
+    current_prev_hash: Option<[u8; 32]>,
+    retention: Duration,
+) {
     let now = Instant::now();
     // Always keep at least the newest job even if retention is tiny.
     if jobs.len() <= 1 {
@@ -373,6 +386,24 @@ fn prune_expired_jobs(jobs: &mut HashMap<u32, Arc<SlJob>>, retention: Duration) 
     jobs.retain(|&id, job| {
         Some(id) == newest_id || now.saturating_duration_since(job.created_at) < retention
     });
+
+    // Enforce hard upper bound, evicting oldest prior-tip jobs first.
+    while jobs.len() > MAX_RETAINED_JOBS {
+        let victim = jobs
+            .iter()
+            .filter(|(&id, _)| Some(id) != newest_id)
+            .min_by_key(|(&id, job)| {
+                let on_tip = current_prev_hash == Some(job.prev_hash);
+                (on_tip, job.created_at, id)
+            })
+            .map(|(&id, _)| id);
+        match victim {
+            Some(id) => {
+                jobs.remove(&id);
+            }
+            None => break,
+        }
+    }
 }
 
 struct BuildParams<'a> {

@@ -18,7 +18,7 @@ use rbitcoin_consensus::time_too_new;
 use rbitcoin_net::{BlockingRegion, ChainHub};
 use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use stratum_local::{
@@ -33,8 +33,40 @@ use tokio::sync::broadcast;
 /// Consensus ceiling on block sigops cost (BIP 141).
 const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
 
-/// Maximum retained accepted share hashes per session for duplicate detection.
-const MAX_DUPLICATE_SET: usize = 4_096;
+/// Maximum retained accepted share hashes per generation in [`DuplicateShareFilter`].
+const MAX_DUPLICATE_GEN: usize = 4_096;
+
+/// Two-generation duplicate share filter keyed strictly on 32-byte header hash.
+///
+/// Rotating `current` into `previous` at capacity prevents full-clear replay
+/// windows, and keying only on header hash (which already commits to
+/// `prev_blockhash`) avoids resetting on tip changes.
+pub struct DuplicateShareFilter {
+    current: HashSet<[u8; 32]>,
+    previous: HashSet<[u8; 32]>,
+    gen_cap: usize,
+}
+
+impl DuplicateShareFilter {
+    pub fn new(gen_cap: usize) -> Self {
+        Self {
+            current: HashSet::new(),
+            previous: HashSet::new(),
+            gen_cap: gen_cap.max(1),
+        }
+    }
+
+    pub fn contains(&self, hash: &[u8; 32]) -> bool {
+        self.current.contains(hash) || self.previous.contains(hash)
+    }
+
+    pub fn insert(&mut self, hash: [u8; 32]) {
+        if self.current.len() >= self.gen_cap {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(hash);
+    }
+}
 
 /// Maximum cached `(job_id, vouts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
@@ -115,10 +147,13 @@ where
         return Ok(());
     };
 
-    // Ensure the extranonce slot is released to quarantine on any exit path.
+    // Ensure the extranonce slot is released on any exit path; bypass quarantine
+    // if the session never submitted a share.
+    let submitted_share = Arc::new(AtomicBool::new(false));
     let _lease_guard = LeaseGuard {
         allocator: Arc::clone(&ctx.extranonce),
         slot_id: lease.slot_id,
+        submitted_share: Arc::clone(&submitted_share),
     };
 
     rbitcoin_log::debug!(
@@ -158,12 +193,10 @@ where
     };
 
     let mut last_sent_job_id: Option<u32> = None;
-    let mut last_prev_hash: Option<[u8; 32]> = None;
 
     if let Some(job) = initial_job {
         send_target_and_job(stream, &mut vardiff, &job, ctx.write_timeout).await?;
         last_sent_job_id = Some(job.job_id);
-        last_prev_hash = Some(job.prev_hash);
     } else {
         // No tip yet: still emit initial SetTarget using pow_limit.
         let (target_id, target_le) = vardiff.issue_target(&ctx.pow_limit_le);
@@ -174,8 +207,7 @@ where
         session_id,
         lease,
         vardiff,
-        seen_hashes: HashSet::new(),
-        seen_prev_hash: last_prev_hash,
+        duplicates: DuplicateShareFilter::new(MAX_DUPLICATE_GEN),
         validated_shapes: HashSet::new(),
     };
 
@@ -188,6 +220,7 @@ where
                 }
                 match decode_message(&rx_buf)? {
                     StratumMessage::SubmitShare(share) => {
+                        submitted_share.store(true, Ordering::Relaxed);
                         handle_submit_share(stream, &share, &mut session_state, ctx).await?;
                     }
                     StratumMessage::RegisterRequest(_) => {
@@ -218,10 +251,6 @@ where
                 if last_sent_job_id == Some(job.job_id) {
                     continue;
                 }
-                if last_prev_hash != Some(job.prev_hash) {
-                    session_state.seen_hashes.clear();
-                    session_state.seen_prev_hash = Some(job.prev_hash);
-                }
                 if let Some((tid, target_le)) = session_state
                     .vardiff
                     .on_new_network_target(&job.network_target_le)
@@ -230,7 +259,6 @@ where
                 }
                 write_frame(stream, &job.wire_frame, ctx.write_timeout).await?;
                 last_sent_job_id = Some(job.job_id);
-                last_prev_hash = Some(job.prev_hash);
             }
         }
     }
@@ -239,11 +267,15 @@ where
 struct LeaseGuard {
     allocator: Arc<ExtranonceAllocator>,
     slot_id: u32,
+    submitted_share: Arc<AtomicBool>,
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        self.allocator.release(self.slot_id);
+        self.allocator.release_with_quarantine(
+            self.slot_id,
+            self.submitted_share.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -251,8 +283,7 @@ struct ShareSessionState {
     session_id: u64,
     lease: ExtranonceLease,
     vardiff: Vardiff,
-    seen_hashes: HashSet<[u8; 32]>,
-    seen_prev_hash: Option<[u8; 32]>,
+    duplicates: DuplicateShareFilter,
     validated_shapes: HashSet<(u32, [u8; 32])>,
 }
 
@@ -412,15 +443,8 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         st.validated_shapes.insert(shape_key);
     }
 
-    // Record accepted share hash for duplicate detection.
-    if st.seen_prev_hash != Some(job.prev_hash) {
-        st.seen_hashes.clear();
-        st.seen_prev_hash = Some(job.prev_hash);
-    }
-    if st.seen_hashes.len() >= MAX_DUPLICATE_SET {
-        st.seen_hashes.clear();
-    }
-    st.seen_hashes.insert(validated.header_hash_le);
+    // Record accepted share hash in two-generation duplicate filter.
+    st.duplicates.insert(validated.header_hash_le);
 
     // Update dynamic coinbase weight reservation.
     ctx.templates
@@ -579,7 +603,7 @@ fn validate_share_sync(
     }
 
     // Layer 5: Duplicate share detection.
-    if st.seen_prev_hash == Some(job.prev_hash) && st.seen_hashes.contains(&header_hash_le) {
+    if st.duplicates.contains(&header_hash_le) {
         return Err((ShareStatus::Rejected, "duplicate-share"));
     }
 
