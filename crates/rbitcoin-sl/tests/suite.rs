@@ -8,15 +8,16 @@ use rbitcoin_primitives::Height;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
 use rbitcoin_sl::session::DuplicateShareFilter;
-use rbitcoin_sl::transport::{decode_message, encode_message, read_frame, write_frame};
 use rbitcoin_sl::{run_sl, SlConfig};
 use std::sync::Arc;
 use std::time::Duration;
 use stratum_local::server::extranonce::ExtranonceAllocator;
 use stratum_local::{
-    build_block_header, build_txout, check_target, coinbase_weight_need, stream_legacy_coinbase,
-    target_from_difficulty, CoinbaseParts, RegisterRequest, RegisterStatus, ShareStatus,
-    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_TXOUT_LEN, REGTEST_MAGIC,
+    build_block_header, build_txout, check_target, coinbase_weight_need, decode_frame_io,
+    encode_frame_vec, read_frame, stream_legacy_coinbase, target_from_difficulty,
+    write_frame_timeout, CoinbaseParts, RegisterRequest, RegisterStatus, ShareStatus,
+    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_FRAME_SIZE, MAX_TXOUT_LEN,
+    REGTEST_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -102,19 +103,19 @@ fn solve_job_share(
 async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> (Vec<u8>, u8, [u8; 32], Vec<u8>) {
-    let reg = encode_message(&StratumMessage::RegisterRequest(RegisterRequest {
+    let reg = encode_frame_vec(&StratumMessage::RegisterRequest(RegisterRequest {
         user_identity: "test-miner",
         user_agent: "rbitcoin-sl-test/0.1",
         nominal_hash_rate: 1_000_000,
     }))
     .unwrap();
-    write_frame(stream, &reg, Duration::from_secs(5))
+    write_frame_timeout(stream, &reg, Duration::from_secs(5))
         .await
         .unwrap();
 
     let mut rx = Vec::new();
-    assert!(read_frame(stream, &mut rx).await.unwrap());
-    let prefix = match decode_message(&rx).unwrap() {
+    assert!(read_frame(stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    let prefix = match decode_frame_io(&rx).unwrap() {
         StratumMessage::RegisterResponse(resp) => {
             assert_eq!(resp.status, RegisterStatus::Accepted);
             assert_eq!(resp.network_magic, REGTEST_MAGIC);
@@ -124,15 +125,15 @@ async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         other => panic!("expected RegisterResponse, got {other:?}"),
     };
 
-    assert!(read_frame(stream, &mut rx).await.unwrap());
-    let (target_id, target_le) = match decode_message(&rx).unwrap() {
+    assert!(read_frame(stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    let (target_id, target_le) = match decode_frame_io(&rx).unwrap() {
         StratumMessage::SetTarget(st) => (st.target_id, *st.target),
         other => panic!("expected SetTarget, got {other:?}"),
     };
 
     let mut job_frame = Vec::new();
-    assert!(read_frame(stream, &mut job_frame).await.unwrap());
-    match decode_message(&job_frame).unwrap() {
+    assert!(read_frame(stream, &mut job_frame, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&job_frame).unwrap() {
         StratumMessage::MiningJob(_) => {}
         other => panic!("expected MiningJob, got {other:?}"),
     }
@@ -229,7 +230,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let (prefix, target_id, target_le, job_frame) = run_handshake(&mut stream).await;
 
-    let job = match decode_message(&job_frame).unwrap() {
+    let job = match decode_frame_io(&job_frame).unwrap() {
         StratumMessage::MiningJob(j) => j,
         _ => unreachable!(),
     };
@@ -247,7 +248,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     extranonce.extend_from_slice(&[0x01, 0x02]);
 
     // 1. Wrong extranonce prefix must be rejected.
-    let bad_prefix = encode_message(&StratumMessage::SubmitShare(SubmitShare {
+    let bad_prefix = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 1,
         job_id: job.job_id,
         nonce: 0,
@@ -261,12 +262,12 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         target_id,
     }))
     .unwrap();
-    write_frame(&mut stream, &bad_prefix, Duration::from_secs(5))
+    write_frame_timeout(&mut stream, &bad_prefix, Duration::from_secs(5))
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx).await.unwrap());
-    match decode_message(&rx).unwrap() {
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 1);
             assert_eq!(r.status, ShareStatus::Rejected);
@@ -279,7 +280,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     let mut over_buf = [0u8; MAX_TXOUT_LEN];
     let over_len =
         build_txout(job.unallocated_sats + 1, spk.as_bytes(), &mut over_buf).unwrap();
-    let over_msg = encode_message(&StratumMessage::SubmitShare(SubmitShare {
+    let over_msg = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 2,
         job_id: job.job_id,
         nonce: 0,
@@ -293,11 +294,11 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         target_id,
     }))
     .unwrap();
-    write_frame(&mut stream, &over_msg, Duration::from_secs(5))
+    write_frame_timeout(&mut stream, &over_msg, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx).await.unwrap());
-    match decode_message(&rx).unwrap() {
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 2);
             assert_eq!(r.status, ShareStatus::Rejected);
@@ -308,7 +309,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
 
     // 3. Solve a valid share/block and submit it.
     let (nonce, need_wu) = solve_job_share(&job, &extranonce, b"miner", 1, miner_vouts, &target_le);
-    let submit = encode_message(&StratumMessage::SubmitShare(SubmitShare {
+    let submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 3,
         job_id: job.job_id,
         nonce,
@@ -322,11 +323,11 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         target_id,
     }))
     .unwrap();
-    write_frame(&mut stream, &submit, Duration::from_secs(5))
+    write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx).await.unwrap());
-    match decode_message(&rx).unwrap() {
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 3);
             assert_eq!(r.status, ShareStatus::Accepted);
@@ -352,7 +353,7 @@ async fn unix_ipc_server_managed_mode_mines_block() {
 
     let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
     let (prefix, target_id, target_le, job_frame) = run_handshake(&mut stream).await;
-    let job = match decode_message(&job_frame).unwrap() {
+    let job = match decode_frame_io(&job_frame).unwrap() {
         StratumMessage::MiningJob(j) => j,
         _ => unreachable!(),
     };
@@ -360,7 +361,7 @@ async fn unix_ipc_server_managed_mode_mines_block() {
     assert_eq!(job.template_vout_count, 2);
 
     let (nonce, need_wu) = solve_job_share(&job, &prefix, b"", 0, &[], &target_le);
-    let submit = encode_message(&StratumMessage::SubmitShare(SubmitShare {
+    let submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 10,
         job_id: job.job_id,
         nonce,
@@ -374,13 +375,13 @@ async fn unix_ipc_server_managed_mode_mines_block() {
         target_id,
     }))
     .unwrap();
-    write_frame(&mut stream, &submit, Duration::from_secs(5))
+    write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
         .await
         .unwrap();
 
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx).await.unwrap());
-    match decode_message(&rx).unwrap() {
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 10);
             assert_eq!(r.status, ShareStatus::Accepted);

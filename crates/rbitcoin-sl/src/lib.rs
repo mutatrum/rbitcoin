@@ -8,7 +8,6 @@
 
 pub mod session;
 pub mod template;
-pub mod transport;
 
 use bitcoin::ScriptBuf;
 use rbitcoin_consensus::params::ChainParams;

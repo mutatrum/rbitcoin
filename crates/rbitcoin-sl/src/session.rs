@@ -2,7 +2,6 @@
 //! and block solution submission to [`ChainHub`].
 
 use crate::template::{JobLookup, SlJob, TemplateManager, WITNESS_RESERVED_VALUE};
-use crate::transport::{decode_message, encode_message, read_frame, write_frame};
 use crate::SlStats;
 use bitcoin::block;
 use bitcoin::hashes::{sha256, Hash, HashEngine};
@@ -22,10 +21,11 @@ use std::time::Duration;
 use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
 use stratum_local::server::validation::{validate_share_protocol, ShareValidationError};
 use stratum_local::{
-    read_compact_size, MiningJob, RegisterRequest, RegisterResponse, RegisterStatus, SetTarget,
-    ShareResponse, ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig,
-    MAX_COINBASE_WEIGHT_NEED, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_USER_AGENT_LEN,
-    MAX_USER_IDENTITY_LEN, WITNESS_SCALE_FACTOR,
+    decode_frame_io, encode_frame_vec, iter_txouts, read_frame, write_frame_timeout, MiningJob,
+    RegisterRequest, RegisterResponse, RegisterStatus, SetTarget, ShareResponse, ShareStatus,
+    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_COINBASE_WEIGHT_NEED, MAX_FRAME_SIZE,
+    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN,
+    WITNESS_SCALE_FACTOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast;
@@ -97,14 +97,14 @@ where
     let mut rx_buf = Vec::with_capacity(2048);
 
     // 1. Handshake: expect RegisterRequest within setup_timeout.
-    let reg = tokio::time::timeout(ctx.setup_timeout, read_frame(stream, &mut rx_buf))
+    let reg = tokio::time::timeout(ctx.setup_timeout, read_frame(stream, &mut rx_buf, MAX_FRAME_SIZE))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??;
     if !reg {
         return Ok(());
     }
 
-    let (user_identity, user_agent, nominal_hash_rate) = match decode_message(&rx_buf)? {
+    let (user_identity, user_agent, nominal_hash_rate) = match decode_frame_io(&rx_buf)? {
         StratumMessage::RegisterRequest(req) => parse_register(&req),
         _ => {
             return Err(io::Error::new(
@@ -115,7 +115,7 @@ where
     };
 
     let Some(lease) = ctx.extranonce.allocate() else {
-        let reject = encode_message(&StratumMessage::RegisterResponse(RegisterResponse {
+        let reject = encode_frame_vec(&StratumMessage::RegisterResponse(RegisterResponse {
             status: RegisterStatus::Rejected,
             session_extranonce: &[],
             server_identity: &ctx.server_identity,
@@ -123,7 +123,7 @@ where
             network_magic: ctx.network_magic,
             reject_reason: "extranonce-pool-exhausted",
         }))?;
-        let _ = write_frame(stream, &reject, ctx.write_timeout).await;
+        let _ = write_frame_timeout(stream, &reject, ctx.write_timeout).await;
         return Ok(());
     };
 
@@ -142,7 +142,7 @@ where
         lease.prefix
     );
 
-    let resp = encode_message(&StratumMessage::RegisterResponse(RegisterResponse {
+    let resp = encode_frame_vec(&StratumMessage::RegisterResponse(RegisterResponse {
         status: RegisterStatus::Accepted,
         session_extranonce: &lease.prefix,
         server_identity: &ctx.server_identity,
@@ -150,7 +150,7 @@ where
         network_magic: ctx.network_magic,
         reject_reason: "",
     }))?;
-    write_frame(stream, &resp, ctx.write_timeout).await?;
+    write_frame_timeout(stream, &resp, ctx.write_timeout).await?;
 
     let mut vardiff = Vardiff::new(
         VardiffConfig {
@@ -197,11 +197,11 @@ where
     // 2. Main event loop: handle incoming shares and outgoing job broadcasts.
     loop {
         tokio::select! {
-            read_res = read_frame(stream, &mut rx_buf) => {
+            read_res = read_frame(stream, &mut rx_buf, MAX_FRAME_SIZE) => {
                 if !read_res? {
                     return Ok(());
                 }
-                match decode_message(&rx_buf)? {
+                match decode_frame_io(&rx_buf)? {
                     StratumMessage::SubmitShare(share) => {
                         submitted_share.store(true, Ordering::Relaxed);
                         handle_submit_share(stream, &share, &mut session_state, ctx).await?;
@@ -240,7 +240,7 @@ where
                 {
                     send_set_target(stream, tid, &target_le, ctx.write_timeout).await?;
                 }
-                write_frame(stream, &job.wire_frame, ctx.write_timeout).await?;
+                write_frame_timeout(stream, &job.wire_frame, ctx.write_timeout).await?;
                 last_sent_job_id = Some(job.job_id);
             }
         }
@@ -293,11 +293,11 @@ async fn send_set_target<W: AsyncWrite + Unpin>(
     target_le: &[u8; 32],
     timeout: Duration,
 ) -> io::Result<()> {
-    let frame = encode_message(&StratumMessage::SetTarget(SetTarget {
+    let frame = encode_frame_vec(&StratumMessage::SetTarget(SetTarget {
         target: target_le,
         target_id,
     }))?;
-    write_frame(writer, &frame, timeout).await
+    write_frame_timeout(writer, &frame, timeout).await
 }
 
 async fn send_target_and_job<W: AsyncWrite + Unpin>(
@@ -307,12 +307,12 @@ async fn send_target_and_job<W: AsyncWrite + Unpin>(
     timeout: Duration,
 ) -> io::Result<()> {
     let (target_id, target_le) = vardiff.issue_target(&job.network_target_le);
-    let mut combined = encode_message(&StratumMessage::SetTarget(SetTarget {
+    let mut combined = encode_frame_vec(&StratumMessage::SetTarget(SetTarget {
         target: &target_le,
         target_id,
     }))?;
     combined.extend_from_slice(&job.wire_frame);
-    write_frame(writer, &combined, timeout).await
+    write_frame_timeout(writer, &combined, timeout).await
 }
 
 async fn send_share_response<W: AsyncWrite + Unpin>(
@@ -324,14 +324,14 @@ async fn send_share_response<W: AsyncWrite + Unpin>(
     reason: &str,
     timeout: Duration,
 ) -> io::Result<()> {
-    let frame = encode_message(&StratumMessage::ShareResponse(ShareResponse {
+    let frame = encode_frame_vec(&StratumMessage::ShareResponse(ShareResponse {
         share_id,
         job_id,
         status,
         block_found,
         reason,
     }))?;
-    write_frame(writer, &frame, timeout).await
+    write_frame_timeout(writer, &frame, timeout).await
 }
 
 async fn handle_submit_share<W: AsyncWrite + Unpin>(
@@ -489,7 +489,10 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     )
     .await?;
 
-    if let Some((tid, target_le)) = st.vardiff.record_share(&job.network_target_le) {
+    if let Some((tid, target_le)) = st
+        .vardiff
+        .record_share_with_hash(&validated.header_hash_le, &job.network_target_le)
+    {
         send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
     }
     Ok(())
@@ -614,28 +617,13 @@ fn validate_share_sync(
 }
 
 fn parse_miner_vouts(raw: &[u8], expected_count: u16) -> Option<Vec<TxOut>> {
-    if expected_count == 0 {
-        return raw.is_empty().then(Vec::new);
-    }
-    let mut out = Vec::with_capacity(usize::from(expected_count));
-    let mut offset = 0usize;
-    for _ in 0..expected_count {
-        let val_end = offset.checked_add(8)?;
-        let val_bytes: [u8; 8] = raw.get(offset..val_end)?.try_into().ok()?;
-        let value = Amount::from_sat(u64::from_le_bytes(val_bytes));
-        offset = val_end;
-
-        let script_len = usize::try_from(read_compact_size(raw, &mut offset)?).ok()?;
-        let script_end = offset.checked_add(script_len)?;
-        let script_bytes = raw.get(offset..script_end)?;
-        offset = script_end;
-
-        out.push(TxOut {
-            value,
-            script_pubkey: ScriptBuf::from_bytes(script_bytes.to_vec()),
-        });
-    }
-    (offset == raw.len()).then_some(out)
+    iter_txouts(raw, expected_count).map(|it| {
+        it.map(|(sats, script)| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: ScriptBuf::from_bytes(script.to_vec()),
+        })
+        .collect()
+    })
 }
 
 fn build_coinbase_tx(

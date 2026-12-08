@@ -1,7 +1,7 @@
 //! Block template assembly, dynamic `coinbaseWeightNeed` reservation, job
 //! retention, and broadcast-identical `MiningJob` framing for Stratum Local.
 
-use crate::transport::encode_message;
+use stratum_local::encode_frame_vec;
 use crate::SlStats;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
@@ -589,7 +589,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         graffiti_budget: p.graffiti_budget,
         script_sig_len: 0, // Open Mode
     });
-    let wire_frame = Arc::new(encode_message(&wire_msg)?);
+    let wire_frame = Arc::new(encode_frame_vec(&wire_msg)?);
 
     Ok(Some(SlJob {
         job_id: p.job_id,
