@@ -270,7 +270,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 1);
             assert_eq!(r.status, ShareStatus::Rejected);
-            assert_eq!(r.reason, "invalid-extranonce-prefix");
+            assert_eq!(r.reason, "bad-extranonce-prefix");
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }
@@ -301,7 +301,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 2);
             assert_eq!(r.status, ShareStatus::Rejected);
-            assert_eq!(r.reason, "payout-value-exceeded");
+            assert_eq!(r.reason, "reward-exceeded");
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }

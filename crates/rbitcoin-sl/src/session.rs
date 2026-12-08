@@ -4,10 +4,8 @@
 use crate::template::{JobLookup, SlJob, TemplateManager, WITNESS_RESERVED_VALUE};
 use crate::transport::{decode_message, encode_message, read_frame, write_frame};
 use crate::SlStats;
-use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
-use stratum_local::{check_target, Vardiff, VardiffConfig};
 use bitcoin::block;
-use bitcoin::hashes::{sha256, Hash};
+use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{
     absolute, Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction,
@@ -16,16 +14,18 @@ use bitcoin::{
 use rbitcoin_consensus::block::legacy_sigop_count;
 use rbitcoin_consensus::time_too_new;
 use rbitcoin_net::{BlockingRegion, ChainHub};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
+use stratum_local::server::validation::{validate_share_protocol, ShareValidationError};
 use stratum_local::{
-    compact_size_len, read_compact_size, vout_compact_size_delta, RegisterRequest,
-    RegisterResponse, RegisterStatus, SetTarget, ShareResponse, ShareStatus, StratumMessage,
-    SubmitShare, MAX_COINBASE_WEIGHT_NEED, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN,
-    MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN, MIN_SCRIPTSIG_LEN, WITNESS_SCALE_FACTOR,
+    read_compact_size, MiningJob, RegisterRequest, RegisterResponse, RegisterStatus, SetTarget,
+    ShareResponse, ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig,
+    MAX_COINBASE_WEIGHT_NEED, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_USER_AGENT_LEN,
+    MAX_USER_IDENTITY_LEN, WITNESS_SCALE_FACTOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast;
@@ -38,8 +38,18 @@ const MAX_DUPLICATE_GEN: usize = 4_096;
 
 pub use stratum_local::DuplicateShareFilter;
 
-/// Maximum cached `(job_id, vouts_hash)` consensus pre-validation entries per session.
+/// Maximum cached `(prev_hash, scripts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
+
+/// Cached verdict for a `(prev_hash, scripts_hash)` coinbase payout shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeVerdict {
+    Pending,
+    Valid,
+    Invalid,
+}
+
+type ShapeCache = Arc<Mutex<HashMap<([u8; 32], [u8; 32]), ShapeVerdict>>>;
 
 /// Shared server context passed into each client session.
 pub struct SessionContext {
@@ -181,7 +191,7 @@ where
         lease,
         vardiff,
         duplicates: DuplicateShareFilter::new(MAX_DUPLICATE_GEN),
-        validated_shapes: HashSet::new(),
+        validated_shapes: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // 2. Main event loop: handle incoming shares and outgoing job broadcasts.
@@ -257,7 +267,7 @@ struct ShareSessionState {
     lease: ExtranonceLease,
     vardiff: Vardiff,
     duplicates: DuplicateShareFilter,
-    validated_shapes: HashSet<(u32, [u8; 32])>,
+    validated_shapes: ShapeCache,
 }
 
 fn parse_register(req: &RegisterRequest<'_>) -> (String, String, u64) {
@@ -379,40 +389,62 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         }
     };
 
-    // Layer 6a: Cached consensus dry-run for new coinbase payout shapes.
-    let shape_key = (job.job_id, validated.vouts_hash);
-    if !st.validated_shapes.contains(&shape_key) {
+    // Layer 6a: Asynchronous cached consensus dry-run for new coinbase payout
+    // script shapes, keyed by `(prev_hash, scripts_hash)` so mempool fee updates
+    // do not re-trigger full-block validation or stall `ShareResponse`.
+    let shape_key = (job.prev_hash, validated.scripts_hash);
+    let shape_verdict = {
+        let mut shapes = st
+            .validated_shapes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match shapes.get(&shape_key).copied() {
+            Some(v) => Some(v),
+            None => {
+                if shapes.len() >= MAX_VALIDATED_SHAPES {
+                    shapes.clear();
+                }
+                shapes.insert(shape_key, ShapeVerdict::Pending);
+                None
+            }
+        }
+    };
+    if shape_verdict == Some(ShapeVerdict::Invalid) {
+        ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
+        return send_share_response(
+            writer,
+            share.share_id,
+            share.job_id,
+            ShareStatus::Rejected,
+            false,
+            "invalid-coinbase",
+            ctx.write_timeout,
+        )
+        .await;
+    }
+    if shape_verdict.is_none() {
         let proposal = build_block(&validated.header, &validated.coinbase, &job);
         let chain = Arc::clone(&ctx.chain);
-        let check = tokio::task::spawn_blocking(move || {
+        let shapes = Arc::clone(&st.validated_shapes);
+        let session_id = st.session_id;
+        let share_id = share.share_id;
+        tokio::task::spawn_blocking(move || {
             let _g = BlockingRegion::enter();
-            chain.check_block_proposal(&proposal)
-        })
-        .await
-        .map_err(io::Error::other)?;
-        if let Err(err) = check {
-            rbitcoin_log::debug!(
-                Sl,
-                "session {} share {} failed check_block_proposal: {err}",
-                st.session_id,
-                share.share_id
-            );
-            ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
-            return send_share_response(
-                writer,
-                share.share_id,
-                share.job_id,
-                ShareStatus::Rejected,
-                false,
-                "invalid-coinbase",
-                ctx.write_timeout,
-            )
-            .await;
-        }
-        if st.validated_shapes.len() >= MAX_VALIDATED_SHAPES {
-            st.validated_shapes.clear();
-        }
-        st.validated_shapes.insert(shape_key);
+            let verdict = match chain.check_block_proposal(&proposal) {
+                Ok(_) => ShapeVerdict::Valid,
+                Err(err) => {
+                    rbitcoin_log::debug!(
+                        Sl,
+                        "session {session_id} share {share_id} failed check_block_proposal: {err}"
+                    );
+                    ShapeVerdict::Invalid
+                }
+            };
+            let mut map = shapes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(shape_key, verdict);
+        });
     }
 
     // Record accepted share hash in two-generation duplicate filter.
@@ -467,7 +499,7 @@ struct ValidatedShare {
     header: block::Header,
     header_hash_le: [u8; 32],
     coinbase: Transaction,
-    vouts_hash: [u8; 32],
+    scripts_hash: [u8; 32],
     meets_network: bool,
 }
 
@@ -477,115 +509,107 @@ fn validate_share_sync(
     st: &mut ShareSessionState,
     ctx: &SessionContext,
 ) -> Result<ValidatedShare, (ShareStatus, &'static str)> {
-    // Layer 2: Header fields, extranonce prefix, graffiti, weight need.
+    // Node-specific bounds: timestamp, weight need, and extranonce cap.
     if share.ntime < job.ntime {
         return Err((ShareStatus::Rejected, "time-too-old"));
     }
     if time_too_new(share.ntime, ctx.chain.clock.now_secs()) {
         return Err((ShareStatus::Rejected, "time-too-new"));
     }
-    if (share.version ^ job.version) & !job.version_rolling_mask != 0 {
-        return Err((ShareStatus::Rejected, "invalid-version"));
-    }
     if share.coinbase_weight_need == 0 || share.coinbase_weight_need > MAX_COINBASE_WEIGHT_NEED {
         return Err((ShareStatus::Rejected, "invalid-coinbase-weight-need"));
     }
-    if share.miner_extranonce.len() > MAX_MINER_EXTRANONCE_LEN
-        || !share.miner_extranonce.starts_with(&st.lease.prefix)
-    {
-        return Err((ShareStatus::Rejected, "invalid-extranonce-prefix"));
-    }
-    if share.miner_graffiti.len() > usize::from(job.graffiti_budget) {
-        return Err((ShareStatus::Rejected, "graffiti-too-long"));
+    if share.miner_extranonce.len() > MAX_MINER_EXTRANONCE_LEN {
+        return Err((
+            ShareStatus::Rejected,
+            ShareValidationError::BadExtranoncePrefix.reason_code(),
+        ));
     }
 
-    let base_ss_len =
-        job.script_sig_head.len() + job.template_graffiti.len() + job.script_sig_tail.len();
-    let total_ss_len = base_ss_len + share.miner_extranonce.len() + share.miner_graffiti.len();
-    if !(MIN_SCRIPTSIG_LEN..=MAX_SCRIPTSIG_LEN).contains(&total_ss_len) {
-        return Err((ShareStatus::Rejected, "invalid-scriptsig-len"));
+    // Protocol layers 2-4: prefix, version mask, graffiti, scriptSig bounds,
+    // minerVouts reward/weight budgets, coinbase txid, Merkle root, PoW target.
+    let mining_job = MiningJob {
+        job_id: job.job_id,
+        version_rolling_mask: job.version_rolling_mask,
+        coinbase_version: job.coinbase_version,
+        coinbase_sequence: job.coinbase_sequence,
+        coinbase_lock_time: job.coinbase_locktime,
+        script_sig_head: &job.script_sig_head,
+        template_graffiti: &job.template_graffiti,
+        script_sig_tail: &job.script_sig_tail,
+        template_vout_count: job.template_vout_count,
+        template_vouts: &job.template_vouts,
+        merkle_path: job.merkle_path.as_flattened(),
+        version: job.version,
+        prev_hash: &job.prev_hash,
+        ntime: job.ntime,
+        nbits: job.nbits,
+        height: job.height,
+        tx_count: u16::try_from(job.txs.len()).unwrap_or(u16::MAX),
+        total_sats: job.total_sats,
+        unallocated_sats: job.unallocated_sats,
+        coinbase_weight_budget: job.coinbase_weight_budget,
+        script_sig_len: 0,
+        graffiti_budget: job.graffiti_budget,
+    };
+    let session_target = st
+        .vardiff
+        .resolve_target(share.target_id, &job.network_target_le);
+    let proto = validate_share_protocol(
+        &mining_job,
+        share,
+        &st.lease.prefix,
+        session_target.as_ref(),
+        &job.network_target_le,
+    )
+    .map_err(|e| {
+        let status = match e {
+            ShareValidationError::StaleTarget => ShareStatus::Stale,
+            _ => ShareStatus::Rejected,
+        };
+        (status, e.reason_code())
+    })?;
+
+    // Layer 5: Duplicate share detection.
+    if st.duplicates.contains(&proto.header_hash) {
+        return Err((ShareStatus::Rejected, "duplicate-share"));
     }
 
-    // Layer 3: Parse minerVouts, check value budget and weight budget.
+    // Reconstruct bitcoin::Transaction for sigop consensus check and block assembly.
     let miner_outputs = parse_miner_vouts(share.miner_vouts, share.miner_vout_count)
-        .ok_or((ShareStatus::Rejected, "invalid-miner-vouts"))?;
-
-    let mut miner_value_sum = 0u64;
+        .ok_or((ShareStatus::Rejected, "malformed-miner-vouts"))?;
+    let mut scripts_engine = sha256::Hash::engine();
     for txout in &miner_outputs {
         if txout.script_pubkey.is_empty() {
-            return Err((ShareStatus::Rejected, "invalid-miner-vouts"));
+            return Err((ShareStatus::Rejected, "malformed-miner-vouts"));
         }
-        miner_value_sum = miner_value_sum
-            .checked_add(txout.value.to_sat())
-            .ok_or((ShareStatus::Rejected, "payout-value-exceeded"))?;
+        scripts_engine.input(txout.script_pubkey.as_bytes());
+        scripts_engine.input(&[0xff]);
     }
-    if miner_value_sum > job.unallocated_sats {
-        return Err((ShareStatus::Rejected, "payout-value-exceeded"));
-    }
+    let scripts_hash = sha256::Hash::from_engine(scripts_engine).to_byte_array();
 
-    let ss_cs_delta =
-        compact_size_len(total_ss_len as u64) - compact_size_len(base_ss_len as u64);
-    let vout_cs_delta = vout_compact_size_delta(job.template_vout_count, share.miner_vout_count);
-    let added_legacy_bytes = share.miner_extranonce.len()
-        + share.miner_graffiti.len()
-        + ss_cs_delta
-        + vout_cs_delta
-        + share.miner_vouts.len();
-    let added_wu = added_legacy_bytes.saturating_mul(WITNESS_SCALE_FACTOR);
-    if added_wu > job.coinbase_weight_budget as usize {
-        return Err((ShareStatus::Rejected, "coinbase-weight-exceeded"));
-    }
-
-    // Layer 4: Reconstruct coinbase, Merkle root, header, and check PoW.
     let coinbase = build_coinbase_tx(share, job, miner_outputs)
         .ok_or((ShareStatus::Rejected, "invalid-coinbase"))?;
-
     let cb_sigops_cost = legacy_sigop_count(&coinbase).saturating_mul(WITNESS_SCALE_FACTOR as u64);
     if job.non_coinbase_sigops.saturating_add(cb_sigops_cost) > MAX_BLOCK_SIGOPS_COST {
         return Err((ShareStatus::Rejected, "sigops-limit-exceeded"));
     }
 
-    let merkle_root = rbitcoin_store::merkle_root_from_branch(
-        coinbase.compute_txid().to_byte_array(),
-        &job.merkle_path,
-        0,
-    );
     let header = block::Header {
         version: block::Version::from_consensus(share.version as i32),
         prev_blockhash: BlockHash::from_byte_array(job.prev_hash),
-        merkle_root: TxMerkleNode::from_byte_array(merkle_root),
+        merkle_root: TxMerkleNode::from_byte_array(proto.merkle_root),
         time: share.ntime,
         bits: CompactTarget::from_consensus(job.nbits),
         nonce: share.nonce,
     };
-    let header_hash_le = header.block_hash().to_byte_array();
-    let meets_network = check_target(&header_hash_le, &job.network_target_le);
 
-    match st.vardiff.resolve_target(share.target_id, &job.network_target_le) {
-        Some(target_le) => {
-            if !meets_network && !check_target(&header_hash_le, &target_le) {
-                return Err((ShareStatus::Rejected, "low-difficulty"));
-            }
-        }
-        None => {
-            if !meets_network {
-                return Err((ShareStatus::Stale, "stale-target"));
-            }
-        }
-    }
-
-    // Layer 5: Duplicate share detection.
-    if st.duplicates.contains(&header_hash_le) {
-        return Err((ShareStatus::Rejected, "duplicate-share"));
-    }
-
-    let vouts_hash = sha256::Hash::hash(share.miner_vouts).to_byte_array();
     Ok(ValidatedShare {
         header,
-        header_hash_le,
+        header_hash_le: proto.header_hash,
         coinbase,
-        vouts_hash,
-        meets_network,
+        scripts_hash,
+        meets_network: proto.meets_network_target,
     })
 }
 
