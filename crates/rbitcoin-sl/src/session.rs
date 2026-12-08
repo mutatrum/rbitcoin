@@ -4,7 +4,7 @@
 use crate::extranonce::{ExtranonceAllocator, ExtranonceLease};
 use crate::template::{JobLookup, SlJob, TemplateManager, WITNESS_RESERVED_VALUE};
 use crate::transport::{decode_message, encode_message, read_frame, write_frame};
-use crate::vardiff::{hash_meets_target, Vardiff};
+use crate::vardiff::{hash_meets_target, Vardiff, VardiffConfig};
 use crate::SlStats;
 use bitcoin::block;
 use bitcoin::hashes::{sha256, Hash};
@@ -36,37 +36,7 @@ const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
 /// Maximum retained accepted share hashes per generation in [`DuplicateShareFilter`].
 const MAX_DUPLICATE_GEN: usize = 4_096;
 
-/// Two-generation duplicate share filter keyed strictly on 32-byte header hash.
-///
-/// Rotating `current` into `previous` at capacity prevents full-clear replay
-/// windows, and keying only on header hash (which already commits to
-/// `prev_blockhash`) avoids resetting on tip changes.
-pub struct DuplicateShareFilter {
-    current: HashSet<[u8; 32]>,
-    previous: HashSet<[u8; 32]>,
-    gen_cap: usize,
-}
-
-impl DuplicateShareFilter {
-    pub fn new(gen_cap: usize) -> Self {
-        Self {
-            current: HashSet::new(),
-            previous: HashSet::new(),
-            gen_cap: gen_cap.max(1),
-        }
-    }
-
-    pub fn contains(&self, hash: &[u8; 32]) -> bool {
-        self.current.contains(hash) || self.previous.contains(hash)
-    }
-
-    pub fn insert(&mut self, hash: [u8; 32]) {
-        if self.current.len() >= self.gen_cap {
-            self.previous = std::mem::take(&mut self.current);
-        }
-        self.current.insert(hash);
-    }
-}
+pub use stratum_local::DuplicateShareFilter;
 
 /// Maximum cached `(job_id, vouts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
@@ -158,7 +128,7 @@ where
 
     rbitcoin_log::debug!(
         Sl,
-        "session {session_id} ({peer_label}) registered id={user_identity:?} agent={user_agent:?} rate={nominal_hash_rate:.0} prefix={:02x?}",
+        "session {session_id} ({peer_label}) registered id={user_identity:?} agent={user_agent:?} rate={nominal_hash_rate} prefix={:02x?}",
         lease.prefix
     );
 
@@ -173,11 +143,14 @@ where
     write_frame(stream, &resp, ctx.write_timeout).await?;
 
     let mut vardiff = Vardiff::new(
-        ctx.min_difficulty,
-        ctx.start_difficulty,
+        VardiffConfig {
+            min_difficulty: ctx.min_difficulty,
+            start_difficulty: ctx.start_difficulty,
+            target_interval: ctx.target_share_interval,
+            pow_limit_le: ctx.pow_limit_le,
+            ..VardiffConfig::default()
+        },
         nominal_hash_rate,
-        ctx.target_share_interval,
-        ctx.pow_limit_le,
     );
 
     // Subscribe to jobs before reading latest_job so no broadcast is missed.
@@ -287,11 +260,10 @@ struct ShareSessionState {
     validated_shapes: HashSet<(u32, [u8; 32])>,
 }
 
-fn parse_register(req: &RegisterRequest<'_>) -> (String, String, f64) {
+fn parse_register(req: &RegisterRequest<'_>) -> (String, String, u64) {
     let id = truncate_utf8(req.user_identity, MAX_USER_IDENTITY_LEN);
     let agent = truncate_utf8(req.user_agent, MAX_USER_AGENT_LEN);
-    let rate = req.nominal_hash_rate as f64;
-    (id, agent, rate)
+    (id, agent, req.nominal_hash_rate)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -485,7 +457,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     )
     .await?;
 
-    if let Some((tid, target_le)) = st.vardiff.on_share_accepted(&job.network_target_le) {
+    if let Some((tid, target_le)) = st.vardiff.record_share(&job.network_target_le) {
         send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
     }
     Ok(())
@@ -502,7 +474,7 @@ struct ValidatedShare {
 fn validate_share_sync(
     share: &SubmitShare<'_>,
     job: &SlJob,
-    st: &ShareSessionState,
+    st: &mut ShareSessionState,
     ctx: &SessionContext,
 ) -> Result<ValidatedShare, (ShareStatus, &'static str)> {
     // Layer 2: Header fields, extranonce prefix, graffiti, weight need.
@@ -589,7 +561,7 @@ fn validate_share_sync(
     let header_hash_le = header.block_hash().to_byte_array();
     let meets_network = hash_meets_target(&header_hash_le, &job.network_target_le);
 
-    match st.vardiff.lookup_target(share.target_id) {
+    match st.vardiff.resolve_target(share.target_id, &job.network_target_le) {
         Some(target_le) => {
             if !meets_network && !hash_meets_target(&header_hash_le, &target_le) {
                 return Err((ShareStatus::Rejected, "low-difficulty"));

@@ -84,8 +84,8 @@ binary_sv2 = "=8.0.0"
 common_messages_sv2 = "=10.0.0"
 template_distribution_sv2 = "=8.0.0"
 # Stratum Local wire protocol & coinbase helpers (zero dependencies).
-# Local worktree path during development; switch to `stratum-local = { version = "0.3", default-features = false }` once 0.3.0 is published on crates.io.
-stratum-local = { path = "../stratum-local-rust/rust", default-features = false }
+# Local path during development; switch to `stratum-local = { version = "0.3", default-features = false }` once 0.3.0 is published on crates.io.
+stratum-local = { path = "../stratum-local-rs", default-features = false }
 
 # Fail the build on rustc warnings (unused imports, dead code, …).
 [workspace.lints.rust]

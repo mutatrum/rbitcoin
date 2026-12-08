@@ -10,7 +10,7 @@ use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
 use rbitcoin_sl::extranonce::ExtranonceAllocator;
 use rbitcoin_sl::session::DuplicateShareFilter;
 use rbitcoin_sl::transport::{decode_message, encode_message, read_frame, write_frame};
-use rbitcoin_sl::vardiff::{hash_meets_target, target_from_difficulty, Vardiff};
+use rbitcoin_sl::vardiff::{hash_meets_target, target_from_difficulty, Vardiff, VardiffConfig};
 use rbitcoin_sl::{run_sl, SlConfig};
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,14 +194,25 @@ fn duplicate_share_filter_two_generation_no_replay_window() {
 #[test]
 fn vardiff_clamps_to_regtest_network_target() {
     let pow_limit = ChainParams::regtest().pow_limit.to_le_bytes();
-    let mut vd = Vardiff::new(1.0, 1.0, 0.0, Duration::from_secs(10), pow_limit);
+    let mut vd = Vardiff::new(
+        VardiffConfig {
+            min_difficulty: 1.0,
+            start_difficulty: 1.0,
+            target_interval: Duration::from_secs(10),
+            pow_limit_le: pow_limit,
+            ..VardiffConfig::default()
+        },
+        0,
+    );
     let (tid, target_le) = vd.issue_target(&pow_limit);
     assert_eq!(tid, 1);
     // On regtest, network_target == pow_limit is easier than diff 1, so max() clamps to pow_limit.
     assert_eq!(target_le, pow_limit);
-    assert_eq!(vd.lookup_target(1), Some(pow_limit));
-    assert_eq!(vd.lookup_target(0), Some(pow_limit));
-    assert_eq!(vd.lookup_target(99), None);
+    assert_eq!(vd.resolve_target(0, &pow_limit), Some(pow_limit));
+    assert_eq!(vd.resolve_target(1, &pow_limit), Some(pow_limit));
+    // Resolving target_id 1 purges older target_id 0 per Section 5.
+    assert_eq!(vd.resolve_target(0, &pow_limit), None);
+    assert_eq!(vd.resolve_target(99, &pow_limit), None);
 
     // Diff 1 target should be strictly harder (smaller) than regtest pow_limit.
     let diff1 = target_from_difficulty(1.0, &pow_limit);
