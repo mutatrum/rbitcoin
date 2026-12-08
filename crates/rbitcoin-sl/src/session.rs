@@ -1,11 +1,11 @@
 //! Per-client Stratum Local session loop, 6-layer `SubmitShare` validation,
 //! and block solution submission to [`ChainHub`].
 
-use crate::extranonce::{ExtranonceAllocator, ExtranonceLease};
 use crate::template::{JobLookup, SlJob, TemplateManager, WITNESS_RESERVED_VALUE};
 use crate::transport::{decode_message, encode_message, read_frame, write_frame};
-use crate::vardiff::{hash_meets_target, Vardiff, VardiffConfig};
 use crate::SlStats;
+use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
+use stratum_local::{check_target, Vardiff, VardiffConfig};
 use bitcoin::block;
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::transaction::Version as TxVersion;
@@ -559,11 +559,11 @@ fn validate_share_sync(
         nonce: share.nonce,
     };
     let header_hash_le = header.block_hash().to_byte_array();
-    let meets_network = hash_meets_target(&header_hash_le, &job.network_target_le);
+    let meets_network = check_target(&header_hash_le, &job.network_target_le);
 
     match st.vardiff.resolve_target(share.target_id, &job.network_target_le) {
         Some(target_le) => {
-            if !meets_network && !hash_meets_target(&header_hash_le, &target_le) {
+            if !meets_network && !check_target(&header_hash_le, &target_le) {
                 return Err((ShareStatus::Rejected, "low-difficulty"));
             }
         }

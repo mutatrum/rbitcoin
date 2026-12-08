@@ -7,17 +7,16 @@ use rbitcoin_net::{ChainHub, MempoolHub};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
-use rbitcoin_sl::extranonce::ExtranonceAllocator;
 use rbitcoin_sl::session::DuplicateShareFilter;
 use rbitcoin_sl::transport::{decode_message, encode_message, read_frame, write_frame};
-use rbitcoin_sl::vardiff::{hash_meets_target, target_from_difficulty, Vardiff, VardiffConfig};
 use rbitcoin_sl::{run_sl, SlConfig};
 use std::sync::Arc;
 use std::time::Duration;
+use stratum_local::server::extranonce::ExtranonceAllocator;
 use stratum_local::{
-    build_block_header, build_txout, coinbase_weight_need, stream_legacy_coinbase, CoinbaseParts,
-    RegisterRequest, RegisterStatus, ShareStatus, StratumMessage, SubmitShare, MAX_TXOUT_LEN,
-    REGTEST_MAGIC,
+    build_block_header, build_txout, check_target, coinbase_weight_need, stream_legacy_coinbase,
+    target_from_difficulty, CoinbaseParts, RegisterRequest, RegisterStatus, ShareStatus,
+    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_TXOUT_LEN, REGTEST_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -93,7 +92,7 @@ fn solve_job_share(
             nonce,
         );
         let hash_le = sha256d::Hash::hash(&hdr).to_byte_array();
-        if hash_meets_target(&hash_le, target_le) {
+        if check_target(&hash_le, target_le) {
             return (nonce, need_wu);
         }
     }

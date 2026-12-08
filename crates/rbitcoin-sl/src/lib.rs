@@ -6,14 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-pub mod extranonce;
 pub mod session;
 pub mod template;
 pub mod transport;
-pub mod vardiff;
 
 use bitcoin::ScriptBuf;
-use extranonce::{ExtranonceAllocator, QUARANTINE_DURATION};
 use rbitcoin_consensus::params::ChainParams;
 use rbitcoin_net::{ChainHub, RequestMeter};
 use session::{run_session, SessionContext};
@@ -24,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use stratum_local::server::extranonce::{ExtranonceAllocator, QUARANTINE_DURATION};
 use stratum_local::{
     MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
     TESTNET5_MAGIC,
