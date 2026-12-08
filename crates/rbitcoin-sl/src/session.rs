@@ -194,7 +194,11 @@ where
         validated_shapes: Arc::new(Mutex::new(HashMap::new())),
     };
 
-    // 2. Main event loop: handle incoming shares and outgoing job broadcasts.
+    let mut drought_tick = tokio::time::interval(Duration::from_secs(15));
+    drought_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    drought_tick.tick().await; // consume immediate first tick
+
+    // 2. Main event loop: handle incoming shares, outgoing job broadcasts, and drought step-downs.
     loop {
         tokio::select! {
             read_res = read_frame(stream, &mut rx_buf, MAX_FRAME_SIZE) => {
@@ -242,6 +246,19 @@ where
                 }
                 write_frame_timeout(stream, &job.wire_frame, ctx.write_timeout).await?;
                 last_sent_job_id = Some(job.job_id);
+            }
+            _ = drought_tick.tick() => {
+                // Only step down active miners (declared nominal > 0 or previously submitted a share)
+                // so passive observers do not receive unsolicited SetTarget frames.
+                if nominal_hash_rate > 0 || submitted_share.load(Ordering::Relaxed) {
+                    let net_target = ctx
+                        .templates
+                        .latest_job()
+                        .map_or(ctx.pow_limit_le, |j| j.network_target_le);
+                    if let Some((tid, target_le)) = session_state.vardiff.check_drought(&net_target) {
+                        send_set_target(stream, tid, &target_le, ctx.write_timeout).await?;
+                    }
+                }
             }
         }
     }
