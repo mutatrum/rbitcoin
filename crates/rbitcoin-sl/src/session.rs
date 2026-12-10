@@ -40,10 +40,10 @@ const MAX_DUPLICATE_GEN: usize = 4_096;
 /// Bounded queue depth for complete inbound frames delivered by the session reader task.
 const INBOUND_FRAME_QUEUE: usize = 16;
 
-/// Maximum cached `(prev_hash, scripts_hash)` consensus pre-validation entries per session.
+/// Maximum cached `(prev_hash, version, scripts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
 
-/// Cached verdict for a `(prev_hash, scripts_hash)` coinbase payout shape.
+/// Cached verdict for a `(prev_hash, version, scripts_hash)` proposal shape.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShapeVerdict {
     Pending,
@@ -51,7 +51,7 @@ enum ShapeVerdict {
     Invalid,
 }
 
-type ShapeCache = Arc<Mutex<HashMap<([u8; 32], [u8; 32]), ShapeVerdict>>>;
+type ShapeCache = Arc<Mutex<HashMap<([u8; 32], u32, [u8; 32]), ShapeVerdict>>>;
 
 /// Shared server context passed into each client session.
 pub struct SessionContext {
@@ -444,9 +444,10 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     };
 
     // Layer 6a: Asynchronous cached consensus dry-run for new coinbase payout
-    // script shapes, keyed by `(prev_hash, scripts_hash)` so mempool fee updates
-    // do not re-trigger full-block validation or stall `ShareResponse`.
-    let shape_key = (job.prev_hash, validated.scripts_hash);
+    // script shapes, keyed by `(prev_hash, version, scripts_hash)` so mempool
+    // fee updates do not re-trigger full-block validation or stall
+    // `ShareResponse`, and header-version rejections never poison valid versions.
+    let shape_key = (job.prev_hash, share.version, validated.scripts_hash);
     let shape_verdict = {
         let mut shapes = st
             .validated_shapes

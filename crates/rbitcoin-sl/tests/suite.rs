@@ -546,5 +546,38 @@ async fn payout_shape_consensus_rejection_is_cached_and_enforced() {
         "subsequent share with cached invalid shape must be rejected with invalid-coinbase"
     );
 
+    // A corrected share with `job.version` and the same payout scripts must NOT be
+    // poisoned by the cached version=1 failure, and should mine a valid block.
+    let mut en_ok = prefix.clone();
+    en_ok.extend_from_slice(&[0x77]);
+    let (nonce_ok, need_wu_ok) = solve_job_share(&job, &en_ok, b"", 1, miner_vouts, &target_le);
+    let submit_ok = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 99,
+        job_id: job.job_id,
+        nonce: nonce_ok,
+        ntime: job.ntime,
+        version: job.version,
+        miner_extranonce: &en_ok,
+        miner_graffiti: b"",
+        miner_vout_count: 1,
+        miner_vouts,
+        coinbase_weight_need: need_wu_ok,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit_ok, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 99);
+            assert_eq!(r.status, ShareStatus::Accepted);
+            assert!(r.block_found, "corrected share with job.version must mine a block");
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+    assert_eq!(tc.chain.tip_height(), Some(3));
+
     handle.shutdown().await;
 }
