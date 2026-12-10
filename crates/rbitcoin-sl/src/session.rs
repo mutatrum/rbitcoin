@@ -486,19 +486,19 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
             let _g = BlockingRegion::enter();
             let verdict = match chain.check_block_proposal(&proposal) {
                 Ok(_) => Some(ShapeVerdict::Valid),
-                Err(err) if is_transient_proposal_err(&err) => {
-                    rbitcoin_log::debug!(
-                        Sl,
-                        "session {session_id} share {share_id} inconclusive check_block_proposal: {err}"
-                    );
-                    None
-                }
-                Err(err) => {
+                Err(err) if is_consensus_proposal_reject(&err) => {
                     rbitcoin_log::debug!(
                         Sl,
                         "session {session_id} share {share_id} failed check_block_proposal: {err}"
                     );
                     Some(ShapeVerdict::Invalid)
+                }
+                Err(err) => {
+                    rbitcoin_log::debug!(
+                        Sl,
+                        "session {session_id} share {share_id} inconclusive check_block_proposal: {err}"
+                    );
+                    None
                 }
             };
             let mut map = shapes
@@ -566,12 +566,18 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn is_transient_proposal_err(err: &str) -> bool {
-    err == "no tip"
-        || err == "tip header missing"
-        || err.starts_with("inconclusive-")
-        || err.contains("io error")
-        || err.contains("store")
+/// Return `true` only for deterministic consensus rejections from
+/// `ChainHub::check_block_proposal`, so transient store/tip/inconclusive errors
+/// never poison the cached payout-shape table.
+fn is_consensus_proposal_reject(err: &str) -> bool {
+    err.starts_with("bad-")
+        || err.starts_with("time-")
+        || err.starts_with("high-hash")
+        || err.starts_with("duplicate")
+        || err.starts_with("non-final")
+        || err.starts_with("bip34")
+        || err.starts_with("no outputs")
+        || err.starts_with("merkle ")
 }
 
 struct ValidatedShare {

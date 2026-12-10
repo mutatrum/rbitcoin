@@ -449,3 +449,102 @@ fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     mgr.report_coinbase_weight_need(1, 1_500);
     assert_eq!(mgr.current_reserved_wu(), 4_000); // clamped to MIN_COINBASE_RESERVE_WU
 }
+
+#[tokio::test]
+async fn payout_shape_consensus_rejection_is_cached_and_enforced() {
+    let tc = regtest_chain("sl-shape-reject", 2);
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg.listen = Some("127.0.0.1:0".parse().unwrap());
+    // Allow version = 1 through protocol validation so check_block_proposal rejects
+    // it with a deterministic consensus error ("bad-version(...)").
+    cfg.version_rolling_mask = 0xFFFF_FFFF;
+    let handle = run_sl(cfg).await.unwrap();
+    let addr = handle.local_addr.unwrap();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let (prefix, target_id, target_le, job_frame) = run_handshake(&mut stream).await;
+    let job = match decode_frame_io(&job_frame).unwrap() {
+        StratumMessage::MiningJob(j) => j,
+        _ => unreachable!(),
+    };
+
+    let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
+    let mut miner_vout_buf = [0u8; MAX_TXOUT_LEN];
+    let vout_len = build_txout(job.unallocated_sats, spk.as_bytes(), &mut miner_vout_buf).unwrap();
+    let miner_vouts = &miner_vout_buf[..vout_len];
+
+    // Solve with invalid header version = 1 (passes protocol checks, fails check_block_proposal).
+    let mut bad_job = job;
+    bad_job.version = 1;
+    let mut en1 = prefix.clone();
+    en1.extend_from_slice(&[0x01]);
+    let (nonce1, need_wu1) = solve_job_share(&bad_job, &en1, b"", 1, miner_vouts, &target_le);
+
+    let submit1 = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 1,
+        job_id: job.job_id,
+        nonce: nonce1,
+        ntime: job.ntime,
+        version: 1,
+        miner_extranonce: &en1,
+        miner_graffiti: b"",
+        miner_vout_count: 1,
+        miner_vouts,
+        coinbase_weight_need: need_wu1,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit1, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let mut rx = Vec::new();
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 1);
+            // First share with a new shape is answered while check_block_proposal runs async.
+            assert_eq!(r.status, ShareStatus::Accepted);
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
+    // Retry with the same payout shape until the background check stores ShapeVerdict::Invalid.
+    let mut rejected_as_invalid_coinbase = false;
+    for attempt in 2u8..=20 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let mut en = prefix.clone();
+        en.extend_from_slice(&[attempt]);
+        let (nonce, need_wu) = solve_job_share(&bad_job, &en, b"", 1, miner_vouts, &target_le);
+        let submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+            share_id: attempt,
+            job_id: job.job_id,
+            nonce,
+            ntime: job.ntime,
+            version: 1,
+            miner_extranonce: &en,
+            miner_graffiti: b"",
+            miner_vout_count: 1,
+            miner_vouts,
+            coinbase_weight_need: need_wu,
+            target_id,
+        }))
+        .unwrap();
+        write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+        if let StratumMessage::ShareResponse(r) = decode_frame_io(&rx).unwrap() {
+            if r.status == ShareStatus::Rejected && r.reason == "invalid-coinbase" {
+                rejected_as_invalid_coinbase = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        rejected_as_invalid_coinbase,
+        "subsequent share with cached invalid shape must be rejected with invalid-coinbase"
+    );
+
+    handle.shutdown().await;
+}
