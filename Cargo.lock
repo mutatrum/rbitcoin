@@ -1515,7 +1515,10 @@ dependencies = [
 [[package]]
 name = "stratum-local"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f24a500133e3ef3cb3273c0fd968204870b01e842880a9f6971225d85bd3577"
 dependencies = [
+ "digest",
  "sha2",
  "tokio",
 ]
