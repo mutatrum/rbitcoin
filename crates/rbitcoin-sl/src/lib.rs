@@ -29,9 +29,6 @@ use template::{TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-/// Default Direct Framed TCP port for `stratum-local://`.
-pub const DEFAULT_PORT: u16 = stratum_local::DEFAULT_PORT;
-
 /// Default maximum concurrent Stratum Local sessions.
 pub const DEFAULT_MAX_SESSIONS: usize = 64;
 
@@ -169,21 +166,23 @@ pub struct SlHandle {
 }
 
 impl SlHandle {
-    pub fn stats(&self) -> Arc<SlStats> {
-        Arc::clone(&self.stats)
-    }
-
     /// Stop accepting new connections, abort active sessions, and unlink any
     /// bound Unix domain socket file.
     pub async fn shutdown(self) {
-        self.template_task.abort();
         for task in self.accept_tasks {
             task.abort();
+            let _ = task.await;
         }
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for task in sessions.drain(..) {
+        let session_handles: Vec<JoinHandle<()>> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.drain(..).collect()
+        };
+        for task in session_handles {
             task.abort();
+            let _ = task.await;
         }
+        self.template_task.abort();
+        let _ = self.template_task.await;
         #[cfg(unix)]
         if let Some(path) = self.ipc_path {
             let _ = std::fs::remove_file(path);
@@ -193,7 +192,7 @@ impl SlHandle {
 
 /// Derive the 4-byte little-endian P2P network magic (`RegisterResponse.networkMagic`)
 /// from `ChainParams`.
-pub fn network_magic_u32(params: &ChainParams) -> u32 {
+fn network_magic_u32(params: &ChainParams) -> u32 {
     if let Some(challenge) = &params.signet_challenge {
         return u32::from_le_bytes(rbitcoin_consensus::signet_magic(challenge));
     }
@@ -322,11 +321,27 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
     let sem = Arc::new(Semaphore::new(config.max_sessions));
     let next_session_id = Arc::new(AtomicU64::new(1));
     let sessions: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut accept_tasks = Vec::new();
 
-    let local_addr = if let Some(addr) = config.listen {
+    // Bind and configure both listeners before spawning any accept tasks so a
+    // setup failure never leaves a detached listener running.
+    let tcp_listener = if let Some(addr) = config.listen {
         let listener = rbitcoin_net::listen::bind_tcp(addr)?;
         let bound = listener.local_addr()?;
+        Some((listener, bound))
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let unix_listener = if let Some(path) = config.ipc {
+        let listener = bind_unix_checked(&path, config.ipc_mode)?;
+        Some((listener, path))
+    } else {
+        None
+    };
+
+    let mut accept_tasks = Vec::new();
+    let local_addr = tcp_listener.map(|(listener, bound)| {
         let task = spawn_tcp_accept(
             listener,
             Arc::clone(&ctx),
@@ -335,25 +350,11 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
             Arc::clone(&sessions),
         );
         accept_tasks.push(task);
-        Some(bound)
-    } else {
-        None
-    };
+        bound
+    });
 
     #[cfg(unix)]
-    let ipc_path = if let Some(path) = config.ipc {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        // Remove stale socket file if present.
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        let listener = tokio::net::UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(config.ipc_mode))?;
+    let ipc_path = unix_listener.map(|(listener, path)| {
         let task = spawn_unix_accept(
             listener,
             Arc::clone(&ctx),
@@ -362,10 +363,8 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
             Arc::clone(&sessions),
         );
         accept_tasks.push(task);
-        Some(path)
-    } else {
-        None
-    };
+        path
+    });
 
     let template_task = templates.spawn_loop();
 
@@ -378,6 +377,49 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         accept_tasks,
         sessions,
     })
+}
+
+#[cfg(unix)]
+fn bind_unix_checked(path: &std::path::Path, mode: u32) -> io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("sl: ipc path {} exists and is not a socket", path.display()),
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("sl: ipc socket {} is already in use", path.display()),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let listener = tokio::net::UnixListener::bind(path)?;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(listener)
 }
 
 const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);

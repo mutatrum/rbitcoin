@@ -89,9 +89,9 @@ pub struct SlJob {
 pub enum JobLookup {
     /// Active job matching the current tip.
     Found(Arc<SlJob>),
-    /// Known job, or unknown job superseded by a newer chain tip.
-    StalePrevHash(Option<Arc<SlJob>>),
-    /// Unknown or expired job on the same tip.
+    /// Known job on an older tip.
+    StalePrevHash,
+    /// Unknown or expired job.
     StaleJob,
 }
 
@@ -182,25 +182,27 @@ impl TemplateManager {
         if store.current_prev_hash == Some(job.prev_hash) {
             JobLookup::Found(job)
         } else {
-            JobLookup::StalePrevHash(Some(job))
+            JobLookup::StalePrevHash
         }
     }
 
     /// Record a session's reported `SubmitShare.coinbaseWeightNeed`.
     ///
     /// Raises that increase the fleet reservation trigger an immediate template
-    /// rebuild; lowers are adopted passively on the next scheduled build.
+    /// rebuild; lowers recompute the fleet maximum and are adopted passively on
+    /// the next scheduled build.
     pub fn report_coinbase_weight_need(&self, session_id: u64, need_wu: u32) {
         let clamped = need_wu.min(self.settings.max_coinbase_weight);
         let raised = {
             let mut tracker = self.needs.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.per_session.insert(session_id, clamped);
+            let before = tracker.fleet_max;
+            let prev = tracker.per_session.insert(session_id, clamped);
             if clamped > tracker.fleet_max {
                 tracker.fleet_max = clamped;
-                true
-            } else {
-                false
+            } else if prev == Some(before) && clamped < before {
+                tracker.fleet_max = tracker.per_session.values().copied().max().unwrap_or(0);
             }
+            tracker.fleet_max > before
         };
         if raised {
             self.rebuild_notify.notify_one();

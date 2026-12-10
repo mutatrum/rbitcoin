@@ -21,14 +21,15 @@ use std::time::Duration;
 use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
 use stratum_local::server::validation::{validate_share_protocol, ShareValidationError};
 use stratum_local::{
-    decode_frame_io, encode_frame_vec, iter_txouts, read_frame, write_frame_timeout, MiningJob,
-    RegisterRequest, RegisterResponse, RegisterStatus, SetTarget, ShareResponse, ShareStatus,
-    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_COINBASE_WEIGHT_NEED, MAX_FRAME_SIZE,
-    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN,
-    WITNESS_SCALE_FACTOR,
+    decode_frame_io, encode_frame_vec, iter_txouts, read_frame, write_frame_timeout,
+    DuplicateShareFilter, MiningJob, RegisterRequest, RegisterResponse, RegisterStatus, SetTarget,
+    ShareResponse, ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig,
+    MAX_COINBASE_WEIGHT_NEED, MAX_FRAME_SIZE, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN,
+    MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN, WITNESS_SCALE_FACTOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 
 /// Consensus ceiling on block sigops cost (BIP 141).
 const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
@@ -36,7 +37,8 @@ const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
 /// Maximum retained accepted share hashes per generation in [`DuplicateShareFilter`].
 const MAX_DUPLICATE_GEN: usize = 4_096;
 
-pub use stratum_local::DuplicateShareFilter;
+/// Bounded queue depth for complete inbound frames delivered by the session reader task.
+const INBOUND_FRAME_QUEUE: usize = 16;
 
 /// Maximum cached `(prev_hash, scripts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
@@ -70,36 +72,39 @@ pub struct SessionContext {
 
 /// Serve one Stratum Local client session until disconnect or error.
 pub async fn run_session<S>(
-    mut stream: S,
+    stream: S,
     session_id: u64,
     peer_label: String,
     ctx: Arc<SessionContext>,
 ) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     ctx.stats.active_sessions.fetch_add(1, Ordering::Relaxed);
-    let result = run_session_inner(&mut stream, session_id, &peer_label, &ctx).await;
+    let result = run_session_inner(stream, session_id, &peer_label, &ctx).await;
     ctx.templates.clear_session_need(session_id);
     ctx.stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
     result
 }
 
 async fn run_session_inner<S>(
-    stream: &mut S,
+    mut stream: S,
     session_id: u64,
     peer_label: &str,
     ctx: &SessionContext,
 ) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut rx_buf = Vec::with_capacity(2048);
 
     // 1. Handshake: expect RegisterRequest within setup_timeout.
-    let reg = tokio::time::timeout(ctx.setup_timeout, read_frame(stream, &mut rx_buf, MAX_FRAME_SIZE))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??;
+    let reg = tokio::time::timeout(
+        ctx.setup_timeout,
+        read_frame(&mut stream, &mut rx_buf, MAX_FRAME_SIZE),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??;
     if !reg {
         return Ok(());
     }
@@ -123,7 +128,7 @@ where
             network_magic: ctx.network_magic,
             reject_reason: "extranonce-pool-exhausted",
         }))?;
-        let _ = write_frame_timeout(stream, &reject, ctx.write_timeout).await;
+        let _ = write_frame_timeout(&mut stream, &reject, ctx.write_timeout).await;
         return Ok(());
     };
 
@@ -150,7 +155,7 @@ where
         network_magic: ctx.network_magic,
         reject_reason: "",
     }))?;
-    write_frame_timeout(stream, &resp, ctx.write_timeout).await?;
+    write_frame_timeout(&mut stream, &resp, ctx.write_timeout).await?;
 
     let mut vardiff = Vardiff::new(
         VardiffConfig {
@@ -178,12 +183,12 @@ where
     let mut last_sent_job_id: Option<u32> = None;
 
     if let Some(job) = initial_job {
-        send_target_and_job(stream, &mut vardiff, &job, ctx.write_timeout).await?;
+        send_target_and_job(&mut stream, &mut vardiff, &job, ctx.write_timeout).await?;
         last_sent_job_id = Some(job.job_id);
     } else {
         // No tip yet: still emit initial SetTarget using pow_limit.
         let (target_id, target_le) = vardiff.issue_target(&ctx.pow_limit_le);
-        send_set_target(stream, target_id, &target_le, ctx.write_timeout).await?;
+        send_set_target(&mut stream, target_id, &target_le, ctx.write_timeout).await?;
     }
 
     let mut session_state = ShareSessionState {
@@ -194,6 +199,29 @@ where
         validated_shapes: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    // Split the stream and run `read_frame` in a dedicated task so `select!`
+    // branches (job broadcasts, drought ticks) can never cancel a partial frame read.
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<io::Result<Vec<u8>>>(INBOUND_FRAME_QUEUE);
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(2048);
+        loop {
+            match read_frame(&mut reader, &mut buf, MAX_FRAME_SIZE).await {
+                Ok(true) => {
+                    let frame = std::mem::take(&mut buf);
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(err) => {
+                    let _ = frame_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    }));
+
     let mut drought_tick = tokio::time::interval(Duration::from_secs(15));
     drought_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     drought_tick.tick().await; // consume immediate first tick
@@ -201,14 +229,15 @@ where
     // 2. Main event loop: handle incoming shares, outgoing job broadcasts, and drought step-downs.
     loop {
         tokio::select! {
-            read_res = read_frame(stream, &mut rx_buf, MAX_FRAME_SIZE) => {
-                if !read_res? {
+            frame_opt = frame_rx.recv() => {
+                let Some(frame_res) = frame_opt else {
                     return Ok(());
-                }
-                match decode_frame_io(&rx_buf)? {
+                };
+                let frame = frame_res?;
+                match decode_frame_io(&frame)? {
                     StratumMessage::SubmitShare(share) => {
                         submitted_share.store(true, Ordering::Relaxed);
-                        handle_submit_share(stream, &share, &mut session_state, ctx).await?;
+                        handle_submit_share(&mut writer, &share, &mut session_state, ctx).await?;
                     }
                     StratumMessage::RegisterRequest(_) => {
                         return Err(io::Error::new(
@@ -242,9 +271,9 @@ where
                     .vardiff
                     .on_new_network_target(&job.network_target_le)
                 {
-                    send_set_target(stream, tid, &target_le, ctx.write_timeout).await?;
+                    send_set_target(&mut writer, tid, &target_le, ctx.write_timeout).await?;
                 }
-                write_frame_timeout(stream, &job.wire_frame, ctx.write_timeout).await?;
+                write_frame_timeout(&mut writer, &job.wire_frame, ctx.write_timeout).await?;
                 last_sent_job_id = Some(job.job_id);
             }
             _ = drought_tick.tick() => {
@@ -256,11 +285,19 @@ where
                         .latest_job()
                         .map_or(ctx.pow_limit_le, |j| j.network_target_le);
                     if let Some((tid, target_le)) = session_state.vardiff.check_drought(&net_target) {
-                        send_set_target(stream, tid, &target_le, ctx.write_timeout).await?;
+                        send_set_target(&mut writer, tid, &target_le, ctx.write_timeout).await?;
                     }
                 }
             }
         }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -360,7 +397,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     // Layer 1: Job lookup.
     let job = match ctx.templates.lookup_job(share.job_id) {
         JobLookup::Found(job) => job,
-        JobLookup::StalePrevHash(_) => {
+        JobLookup::StalePrevHash => {
             ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
             return send_share_response(
                 writer,
@@ -448,19 +485,33 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         tokio::task::spawn_blocking(move || {
             let _g = BlockingRegion::enter();
             let verdict = match chain.check_block_proposal(&proposal) {
-                Ok(_) => ShapeVerdict::Valid,
+                Ok(_) => Some(ShapeVerdict::Valid),
+                Err(err) if is_transient_proposal_err(&err) => {
+                    rbitcoin_log::debug!(
+                        Sl,
+                        "session {session_id} share {share_id} inconclusive check_block_proposal: {err}"
+                    );
+                    None
+                }
                 Err(err) => {
                     rbitcoin_log::debug!(
                         Sl,
                         "session {session_id} share {share_id} failed check_block_proposal: {err}"
                     );
-                    ShapeVerdict::Invalid
+                    Some(ShapeVerdict::Invalid)
                 }
             };
             let mut map = shapes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(shape_key, verdict);
+            match verdict {
+                Some(v) => {
+                    map.insert(shape_key, v);
+                }
+                None => {
+                    map.remove(&shape_key);
+                }
+            }
         });
     }
 
@@ -513,6 +564,14 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
     }
     Ok(())
+}
+
+fn is_transient_proposal_err(err: &str) -> bool {
+    err == "no tip"
+        || err == "tip header missing"
+        || err.starts_with("inconclusive-")
+        || err.contains("io error")
+        || err.contains("store")
 }
 
 struct ValidatedShare {

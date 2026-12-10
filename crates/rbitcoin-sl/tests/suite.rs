@@ -7,17 +7,17 @@ use rbitcoin_net::{ChainHub, MempoolHub};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
-use rbitcoin_sl::session::DuplicateShareFilter;
-use rbitcoin_sl::{run_sl, SlConfig};
+use rbitcoin_sl::template::{TemplateManager, TemplateSettings};
+use rbitcoin_sl::{run_sl, SlConfig, SlStats};
 use std::sync::Arc;
 use std::time::Duration;
 use stratum_local::server::extranonce::ExtranonceAllocator;
 use stratum_local::{
     build_block_header, build_txout, check_target, coinbase_weight_need, decode_frame_io,
     encode_frame_vec, read_frame, stream_legacy_coinbase, target_from_difficulty,
-    write_frame_timeout, CoinbaseParts, RegisterRequest, RegisterStatus, ShareStatus,
-    StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_FRAME_SIZE, MAX_TXOUT_LEN,
-    REGTEST_MAGIC,
+    write_frame_timeout, CoinbaseParts, DuplicateShareFilter, RegisterRequest, RegisterStatus,
+    ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_FRAME_SIZE,
+    MAX_TXOUT_LEN, REGTEST_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -393,4 +393,59 @@ async fn unix_ipc_server_managed_mode_mines_block() {
 
     handle.shutdown().await;
     assert!(!sock_path.exists(), "unix socket should be unlinked on shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_ipc_refuses_regular_file_and_active_socket() {
+    let tc = regtest_chain("sl-unix-checked", 1);
+
+    // 1. Regular file must not be deleted.
+    let regular = tc._dir.path().join("do-not-delete.txt");
+    std::fs::write(&regular, b"important").unwrap();
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg.ipc = Some(regular.clone());
+    let err = run_sl(cfg).await.err().expect("regular file must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&regular).unwrap(), b"important");
+
+    // 2. Active socket must fail with AddrInUse and stay alive.
+    let active_sock = tc._dir.path().join("active.sock");
+    let mut cfg1 = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg1.ipc = Some(active_sock.clone());
+    let handle = run_sl(cfg1).await.unwrap();
+
+    let mut cfg2 = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg2.ipc = Some(active_sock.clone());
+    let err = run_sl(cfg2).await.err().expect("active socket must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    assert!(active_sock.exists());
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
+    let tc = regtest_chain("sl-need-lower", 1);
+    let mgr = TemplateManager::new(
+        TemplateSettings {
+            chain: Arc::clone(&tc.chain),
+            payout_script: None,
+            template_graffiti: b"/rbitcoin/".to_vec(),
+            graffiti_budget: 16,
+            version_rolling_mask: rbitcoin_sl::DEFAULT_VERSION_ROLLING_MASK,
+            fee_delta: 1_000,
+            template_interval: Duration::from_secs(5),
+            stale_job_retention: Duration::from_secs(120),
+            max_coinbase_weight: 80_000,
+        },
+        Arc::new(SlStats::default()),
+    );
+
+    mgr.report_coinbase_weight_need(1, 20_000);
+    assert_eq!(mgr.current_reserved_wu(), 20_332);
+
+    // Lowering the max-holding session recomputes fleet_max immediately.
+    mgr.report_coinbase_weight_need(1, 1_500);
+    assert_eq!(mgr.current_reserved_wu(), 4_000); // clamped to MIN_COINBASE_RESERVE_WU
 }
