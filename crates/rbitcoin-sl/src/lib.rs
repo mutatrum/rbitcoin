@@ -25,7 +25,9 @@ use stratum_local::{
     MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
     TESTNET5_MAGIC,
 };
-use template::{TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_MODE_SIGOP_SHIELD};
+use template::{
+    TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_MODE_SIGOP_SHIELD,
+};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -223,9 +225,7 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
     if cfg.server_identity.len() > MAX_SERVER_IDENTITY_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"
-            ),
+            format!("sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"),
         ));
     }
     if cfg.server_agent.len() > MAX_SERVER_AGENT_LEN {

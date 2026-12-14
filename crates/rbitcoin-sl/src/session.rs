@@ -95,12 +95,10 @@ where
     let mut frame_reader = TokioFrameReader::new(MAX_FRAME_SIZE);
 
     // 1. Handshake: expect RegisterRequest within setup_timeout.
-    let Some(reg_frame) = tokio::time::timeout(
-        ctx.setup_timeout,
-        frame_reader.read_frame(&mut stream),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??
+    let Some(reg_frame) =
+        tokio::time::timeout(ctx.setup_timeout, frame_reader.read_frame(&mut stream))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??
     else {
         return Ok(());
     };
@@ -275,10 +273,8 @@ struct LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        self.allocator.release_with_quarantine(
-            self.slot_id,
-            self.submitted_share.load(Ordering::Relaxed),
-        );
+        self.allocator
+            .release_with_quarantine(self.slot_id, self.submitted_share.load(Ordering::Relaxed));
     }
 }
 
