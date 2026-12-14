@@ -24,6 +24,7 @@ static ENABLE_LANE_TEST_GATE: extern "C" fn() = {
 mod asmap;
 mod ban;
 mod cache;
+mod catch_up_lease;
 mod chain;
 mod codec;
 mod compact;

@@ -59,7 +59,7 @@ fn txstat_stamp_uses_plan_base_total() {
 /// fill them from prevouts.
 #[test]
 fn commit_refuses_unstamped_wire_plan() {
-    let (dir, q) = temp_query("txstat-unstamped");
+    let (_dir, q) = temp_query("txstat-unstamped");
     let need = vec![(Fk(1), vec![coinbase_apply(1)])];
     let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
     assert!(plan.tx_fees.is_empty() && plan.tx_sizes.is_empty());
@@ -69,7 +69,6 @@ fn commit_refuses_unstamped_wire_plan() {
         "{err}"
     );
     assert_eq!(q.tx_body_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn size_plan(tag: u8, with_size: bool) -> rbitcoin_query::archive::ArchiveWritePlan {
@@ -178,7 +177,7 @@ fn plan_applies(
 fn commit_class_a_only_writes_packed_ins_from_wire() {
     use rbitcoin_store::HeaderRecord;
 
-    let (dir, q) = temp_query("class-a-packed-ins");
+    let (_dir, q) = temp_query("class-a-packed-ins");
     let header = HeaderRecord {
         prev_fk: Fk::NULL,
         version: 1,
@@ -197,14 +196,13 @@ fn commit_class_a_only_writes_packed_ins_from_wire() {
     let (_tx, ins, _outs) = q.store().get_tx_full(Fk(1)).unwrap();
     assert_eq!(ins.len(), 1, "plan fill must persist packed ins");
     assert_eq!(ins[0].script_sig, sig);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// batch_pin Arc denserels match encode+decode layout (PR-A/B pin handoff).
 #[test]
 fn plan_batch_pin_arc_denserels_match_layout() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("batch-pin-arc");
+    let (_dir, q) = temp_query("batch-pin-arc");
     let need = vec![(Fk(1), vec![coinbase_apply(1), coinbase_apply(2)])];
     let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
     assert_eq!(plan.batch_pin.len(), plan.planned_fks.len());
@@ -225,14 +223,13 @@ fn plan_batch_pin_arc_denserels_match_layout() {
         assert_eq!(pin.n_out(), dec_outs.len());
     }
     assert_eq!(ifo.len(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn archive_phase_stats_cover_plan_and_commit_wall() {
     // The query is this test's own, so no other test reads its window.
     {
-        let (dir, q) = temp_query("arch-phases");
+        let (_dir, q) = temp_query("arch-phases");
         let _ = q.confirm_stats().take_window();
         let need = vec![(Fk(1), vec![coinbase_apply(1), coinbase_apply(2)])];
         let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
@@ -256,13 +253,12 @@ fn archive_phase_stats_cover_plan_and_commit_wall() {
             wsum,
             s.arch_write_total_ns
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
 fn plan_from_reserves_fks_for_overlap_then_commit_in_order() {
-    let (dir, q) = temp_query("plan-from");
+    let (_dir, q) = temp_query("plan-from");
     // Seed one body so count starts at 1.
     let seed = vec![(Fk(1), vec![coinbase_apply(1)])];
     // The fk is the block's header fk: commit writes it as the `header_txs`
@@ -297,15 +293,13 @@ fn plan_from_reserves_fks_for_overlap_then_commit_in_order() {
     assert_eq!(q.tx_body_count(), 3);
     commit_stamped(&q, plan_b).unwrap();
     assert_eq!(q.tx_body_count(), 4);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Overlapping plan must resolve parents from a prior uncommitted plan batch.
 /// Without `in_flight`, this is the "parent create_fk unresolved" corruption.
 #[test]
 fn overlap_plan_resolves_parent_via_inflight_creates() {
-    let (dir, q) = temp_query("inflight-parent");
+    let (_dir, q) = temp_query("inflight-parent");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let empty = rbitcoin_query::InFlight::new();
     let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
@@ -379,7 +373,6 @@ fn overlap_plan_resolves_parent_via_inflight_creates() {
     commit_stamped(&q, plan_a).unwrap();
     commit_stamped(&q, plan_b).unwrap();
     assert_eq!(q.tx_body_count(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn child_spend(prev_txid: [u8; 32], marker: u8) -> TxApply {
@@ -407,7 +400,7 @@ fn child_spend(prev_txid: [u8; 32], marker: u8) -> TxApply {
 /// n−1: in-flight still has the parent at child bind (prune is after pin).
 #[test]
 fn inflight_binds_parent_after_commit_before_prune() {
-    let (dir, q) = temp_query("inflight-n-minus-1");
+    let (_dir, q) = temp_query("inflight-n-minus-1");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let empty = rbitcoin_query::InFlight::new();
     let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
@@ -429,12 +422,11 @@ fn inflight_binds_parent_after_commit_before_prune() {
     let plan_b = plan_applies(&q, &need_b, 2, &log, None)
         .expect("in-flight must stamp n−1 without leftover");
     assert_eq!(first_edge_create(&plan_b), parent_fk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn leftover_keeps_prev_pack_after_drain_done() {
-    let (dir, q) = temp_query("leftover-keep-prev");
+    let (_dir, q) = temp_query("leftover-keep-prev");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let empty = rbitcoin_query::InFlight::new();
     let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
@@ -469,12 +461,11 @@ fn leftover_keeps_prev_pack_after_drain_done() {
     let plan_b = plan_applies(&q, &need_b, 2, &empty, None)
         .expect("height-1 child must bind prev pack after drain HWM");
     assert_eq!(first_edge_create(&plan_b), parent_fk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn load_gcs_header_plans_from_store_tip() {
-    let (dir, q) = temp_query("tip-gc");
+    let (_dir, q) = temp_query("tip-gc");
     let rec = rbitcoin_store::HeaderRecord {
         prev_fk: Fk::NULL,
         version: 1,
@@ -515,13 +506,12 @@ fn load_gcs_header_plans_from_store_tip() {
         q.confirm_parent_cache().get_header_plan(1).is_none(),
         "load pack must GC header plans <= store tip"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Drain done, fence not yet: TipOnly would miss. In-flight still binds.
 #[test]
 fn inflight_binds_after_drain_before_fence() {
-    let (dir, q) = temp_query("inflight-drain-before-fence");
+    let (_dir, q) = temp_query("inflight-drain-before-fence");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let empty = rbitcoin_query::InFlight::new();
     let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
@@ -552,14 +542,13 @@ fn inflight_binds_after_drain_before_fence() {
     let plan_b = plan_applies(&q, &need_b, 2, &log, None)
         .expect("in-flight binds after drain, before fence");
     assert_eq!(first_edge_create(&plan_b), parent_fk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Leftover miss (unknown parent) names that parent in the confirm stats
 /// and WARNs its hop dump.
 #[test]
 fn leftover_miss_dumps_probe_diag() {
-    let (dir, q) = temp_query("leftover-miss-diag");
+    let (_dir, q) = temp_query("leftover-miss-diag");
     let empty = rbitcoin_query::InFlight::new();
     let ghost = [0xDDu8; 32];
     let need = vec![(Fk(1), vec![child_spend(ghost, 0xaa)])];
@@ -576,13 +565,12 @@ fn leftover_miss_dumps_probe_diag() {
                 && l.contains(&ghost_hex)),
         "leftover miss must WARN this parent's hop dump: {logs:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Fence before drain (67438): prune keeps the layer; bind uses in-flight.
 #[test]
 fn inflight_binds_after_fence_before_drain() {
-    let (dir, q) = temp_query("inflight-fence-before-drain");
+    let (_dir, q) = temp_query("inflight-fence-before-drain");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let empty = rbitcoin_query::InFlight::new();
     let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
@@ -616,13 +604,12 @@ fn inflight_binds_after_fence_before_drain() {
     let plan_b = plan_applies(&q, &need_b, 2, &log, None)
         .expect("in-flight binds after fence, before drain");
     assert_eq!(first_edge_create(&plan_b), parent_fk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Same-header spend is not a pin parent; later header in the pack is.
 #[test]
 fn plan_batch_same_header_vouts_skipped_cross_height_pinned() {
-    let (dir, q) = temp_query("plan-same-header-vouts");
+    let (_dir, q) = temp_query("plan-same-header-vouts");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     let child = child_spend(parent_txid, 0xcd);
@@ -649,14 +636,13 @@ fn plan_batch_same_header_vouts_skipped_cross_height_pinned() {
         Some(&[0u32][..]),
         "later header in the pack must pin the earlier create"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// S0 plan: stamp_external already binds the parent's body and spent range.
 #[test]
 fn plan_batch_binds_loc_when_parents_already_stamped() {
     {
-        let (dir, q) = temp_query("plan-one-fill-missing");
+        let (_dir, q) = temp_query("plan-one-fill-missing");
         use rbitcoin_primitives::Height;
         use rbitcoin_store::HeaderRecord;
         let parent = coinbase_apply(1);
@@ -687,7 +673,6 @@ fn plan_batch_binds_loc_when_parents_already_stamped() {
             plan.external_parents.get(&1).and_then(|p| p.spent),
             Some(spent)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -696,7 +681,7 @@ fn plan_batch_binds_loc_when_parents_already_stamped() {
 fn plan_batch_prestamp_create_fk_still_idx_fills() {
     use rbitcoin_primitives::Height;
     use rbitcoin_store::HeaderRecord;
-    let (dir, q) = temp_query("plan-prestamp-fk");
+    let (_dir, q) = temp_query("plan-prestamp-fk");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     let ph = HeaderRecord {
@@ -729,14 +714,13 @@ fn plan_batch_prestamp_create_fk_still_idx_fills() {
         plan.external_parents.get(&1).and_then(|p| p.spent),
         Some(spent)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// IBD skeleton miss + InFlight pin + loc on disk: plan does not loc-by-fk.
 /// Spent stays unset for write TLS / `CreatePin::set_loc` (mainnet 133433).
 #[test]
 fn plan_inflight_skeleton_miss_leaves_spent_unset_despite_disk_loc() {
-    let (dir, q) = temp_query("plan-inflight-skel-miss");
+    let (_dir, q) = temp_query("plan-inflight-skel-miss");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     let pin = rbitcoin_query::CreatePinInner::records(parent.tx.clone(), parent.outputs.clone());
@@ -768,14 +752,13 @@ fn plan_inflight_skeleton_miss_leaves_spent_unset_despite_disk_loc() {
             .is_some(),
         "inflight pin is kept"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Creates-only in_flight (txid→fk, no denserels outs) must still get
 /// body_range via idx so load denserels-by-range works (mainnet 961466 class).
 #[test]
 fn plan_inflight_creates_only_fills_parent_body_range() {
-    let (dir, q) = temp_query("plan-inflight-range");
+    let (_dir, q) = temp_query("plan-inflight-range");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     q.store
@@ -836,14 +819,13 @@ fn plan_inflight_creates_only_fills_parent_body_range() {
         Some(spent),
         "creates-only in_flight must stamp spent range (write ensure skip)"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// IBD skeleton miss + creates-only InFlight: load does not loc-by-fk even
 /// when loc is on disk. Lookup leftover (skeleton = None) still fills.
 #[test]
 fn plan_inflight_creates_only_ibd_skeleton_miss_does_not_loc_fill() {
-    let (dir, q) = temp_query("plan-inflight-creates-skel-miss");
+    let (_dir, q) = temp_query("plan-inflight-creates-skel-miss");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     q.store
@@ -868,7 +850,6 @@ fn plan_inflight_creates_only_ibd_skeleton_miss_does_not_loc_fill() {
         "IBD stamp must not loc-by-fk for creates-only"
     );
     assert_eq!(plan.external_parents.get(&1).and_then(|p| p.spent), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TipOnly leftover parent: body range from head, spent range on the stamp.
@@ -876,7 +857,7 @@ fn plan_inflight_creates_only_ibd_skeleton_miss_does_not_loc_fill() {
 fn fill_missing_parent_ranges_stamps_spent_idx_for_archived() {
     use rbitcoin_primitives::Height;
     use rbitcoin_store::HeaderRecord;
-    let (dir, q) = temp_query("stamp-spent-idx");
+    let (_dir, q) = temp_query("stamp-spent-idx");
     let parent = coinbase_apply(1);
     let parent_txid = parent.tx.txid;
     let ph = HeaderRecord {
@@ -911,13 +892,12 @@ fn fill_missing_parent_ranges_stamps_spent_idx_for_archived() {
         Some(spent),
         "archived parent must carry spent range on the lookup stamp"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn archive_filter_need_header_fks_drops_archived() {
     use rbitcoin_store::HeaderRecord;
-    let (dir, q) = temp_query("filter-header-fks");
+    let (_dir, q) = temp_query("filter-header-fks");
     let header = HeaderRecord {
         prev_fk: Fk::NULL,
         version: 1,
@@ -936,7 +916,6 @@ fn archive_filter_need_header_fks_drops_archived() {
         .archive_filter_need_header_fks(&[hfk, hfk, Fk(99)])
         .unwrap();
     assert_eq!(need, vec![Fk(99)], "archived + dup dropped; missing kept");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>) {
@@ -1031,7 +1010,7 @@ fn create_pin_loc_set_once_after_append() {
 #[test]
 fn plan_batch_from_wire_skips_tx_apply() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("plan-from-wire");
+    let (_dir, q) = temp_query("plan-from-wire");
     let (block, txids, script_sig) = wire_parent_child_big_script_sig();
     let parent_txid = txids[0];
     let block = Arc::new(block);
@@ -1092,7 +1071,6 @@ fn plan_batch_from_wire_skips_tx_apply() {
     let (_tx, ins, _outs) = q.store().get_tx_full(Fk(2)).unwrap();
     assert_eq!(ins[0].script_sig, script_sig);
     assert_eq!(ins[0].witness, vec![b"wit-item-1".to_vec(), vec![0x21; 33]]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Class A commit drops the decoded block from a wire pin. Later spends still
@@ -1100,7 +1078,7 @@ fn plan_batch_from_wire_skips_tx_apply() {
 #[test]
 fn wire_pin_drops_decoded_block_after_class_a_commit() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("pin-drop-block");
+    let (_dir, q) = temp_query("pin-drop-block");
     let (block, txids, _) = wire_parent_child_big_script_sig();
     let block = Arc::new(block);
     let weak = Arc::downgrade(&block);
@@ -1145,7 +1123,6 @@ fn wire_pin_drops_decoded_block_after_class_a_commit() {
     drop(kept);
     drop(reader);
     assert!(weak.upgrade().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Publish must finish while a reader is still using the decoded block.
@@ -1312,7 +1289,7 @@ fn wire_counts_come_from_the_tx_record() {
 fn pruned_wire_commit_serves_seqsigwit_without_reread() {
     use rbitcoin_primitives::Height;
     use std::sync::Arc;
-    let (dir, q) = temp_query("prune-wire-seqsigwit");
+    let (_dir, q) = temp_query("prune-wire-seqsigwit");
     q.set_prune_seqsigwit(true).unwrap();
     q.set_seqsigwit_ram_threshold_bytes(1 << 20).unwrap();
     let (block, txids, script_sig) = wire_parent_child_big_script_sig();
@@ -1354,13 +1331,12 @@ fn pruned_wire_commit_serves_seqsigwit_without_reread() {
         .expect("child inputs");
     assert_eq!(cached[0].script_sig, script_sig);
     assert!(!cached[0].witness.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn commit_refuses_empty_packed_ins() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("commit-empty-packed-ins");
+    let (_dir, q) = temp_query("commit-empty-packed-ins");
     let (block, txids, _) = wire_parent_child_big_script_sig();
     let block = Arc::new(block);
     let plan = q
@@ -1418,14 +1394,13 @@ fn commit_refuses_empty_packed_ins() {
         }
         Ok(_) => panic!("records pin with empty ins must be corrupt"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mainnet 91842/91880 share a coinbase txid with 91812/91722. A 144-block
 /// load wave includes both; batch_map must not treat that as in-block dup.
 #[test]
 fn plan_batch_from_wire_bip30_same_txid_across_headers() {
-    let (dir, q) = temp_query("bip30-wave-txid");
+    let (_dir, q) = temp_query("bip30-wave-txid");
     let txid = coinbase_apply(1).tx.txid;
     let child = child_spend(txid, 0x99);
     let child_txid = child.tx.txid;
@@ -1449,14 +1424,13 @@ fn plan_batch_from_wire_bip30_same_txid_across_headers() {
         Fk(2),
         "same-wave spend binds newest BIP30 create"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A spend sitting between two copies of one txid must bind the copy that
 /// already exists, not the copy this wave creates later.
 #[test]
 fn plan_batch_spend_between_repeated_txid_binds_the_earlier_copy() {
-    let (dir, q) = temp_query("bip30-between");
+    let (_dir, q) = temp_query("bip30-between");
     let txid = coinbase_apply(1).tx.txid;
     let child = child_spend(txid, 0x99);
     let need = vec![
@@ -1473,12 +1447,11 @@ fn plan_batch_spend_between_repeated_txid_binds_the_earlier_copy() {
         "spend between two copies binds the earlier one, got {:?}",
         spend[0].create_fk
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn archive_plan_dup_is_in_block_only() {
-    let (dir, q) = temp_query("archive-plan-dup");
+    let (_dir, q) = temp_query("archive-plan-dup");
     let normal = vec![(Fk(1), vec![coinbase_apply(1)])];
     let plan = plan_applies(&q, &normal, 1, &rbitcoin_query::InFlight::new(), None)
         .expect("one txid plans");
@@ -1501,12 +1474,11 @@ fn archive_plan_dup_is_in_block_only() {
         .expect("cross-block repeat");
     let txid = coinbase_apply(1).tx.txid;
     assert_eq!(plan.batch_creates, vec![(txid, Fk(1)), (txid, Fk(2))]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn plan_batch_from_wire_duplicate_txid_in_one_block_is_corrupt() {
-    let (dir, q) = temp_query("dup-txid-in-block");
+    let (_dir, q) = temp_query("dup-txid-in-block");
     let need = vec![(Fk(1), vec![coinbase_apply(1), coinbase_apply(1)])];
     let err = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None)
         .expect_err("in-block duplicate txid");
@@ -1515,13 +1487,12 @@ fn plan_batch_from_wire_duplicate_txid_in_one_block_is_corrupt() {
             .contains("duplicate txid in block body (consensus violation)"),
         "got: {err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Packed plan commits the coinbase prevout the apply carried.
 #[test]
 fn plan_packed_commits_coinbase_prevout() {
-    let (dir, q) = temp_query("shared-create-pin");
+    let (_dir, q) = temp_query("shared-create-pin");
     let need = vec![(Fk(1), vec![coinbase_apply(1)])];
     let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
     assert_eq!(plan.packed.len(), 1);
@@ -1535,14 +1506,13 @@ fn plan_packed_commits_coinbase_prevout() {
     let (_tx, _ins, outs) = q.store().get_tx_full(Fk(1)).unwrap();
     assert_eq!(outs[0].value, 50 * 100_000_000);
     assert_eq!(outs[0].script, vec![0x51]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// BQ-ahead facts live on the published layer. A leftover hits map is not
 /// a stamp source (shipped IBD already passes `None`).
 #[test]
 fn plan_batch_from_wire_bq_hits_map_is_not_stamp_source() {
-    let (dir, q) = temp_query("bq-hits-not-stamp");
+    let (_dir, q) = temp_query("bq-hits-not-stamp");
     let parent_txid = {
         let mut t = [0u8; 32];
         t[0] = 0x33;
@@ -1562,7 +1532,6 @@ fn plan_batch_from_wire_bq_hits_map_is_not_stamp_source() {
         assert_eq!(mix.pin_txid_n, 0);
         assert!(mix.head_need > 0, "bq-map-only parent must leftover");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Published union supplies create_fk + range with no pin, BQ hits, or head row.
@@ -1570,7 +1539,7 @@ fn plan_batch_from_wire_bq_hits_map_is_not_stamp_source() {
 fn plan_batch_from_wire_hits_skeleton() {
     use rbitcoin_query::{BatchParentIds, IdMap};
     use std::sync::Arc;
-    let (dir, q) = temp_query("skeleton-ids-stamp");
+    let (_dir, q) = temp_query("skeleton-ids-stamp");
     let parent_txid = {
         let mut t = [0u8; 32];
         t[0] = 0x55;
@@ -1599,14 +1568,13 @@ fn plan_batch_from_wire_hits_skeleton() {
         assert_eq!(mix.pin_txid_n, 1, "skeleton hits use the id_cache meter");
         assert_eq!(mix.head_need, 0, "skeleton must skip leftover TipOnly");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn plan_batch_skeleton_empty_carried_does_not_walk_ins() {
     use rbitcoin_query::{BatchParentIds, IdMap};
     use std::sync::Arc;
-    let (dir, q) = temp_query("skeleton-carried-not-ins");
+    let (_dir, q) = temp_query("skeleton-carried-not-ins");
     let parent_txid = {
         let mut t = [0u8; 32];
         t[0] = 0x55;
@@ -1651,7 +1619,6 @@ fn plan_batch_skeleton_empty_carried_does_not_walk_ins() {
         .find(|e| e.vout != u32::MAX)
         .expect("spend");
     assert_eq!(inp.create_fk, Fk(66));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// S0 plan and the shared helper stamp the same skeleton parent.
@@ -1659,7 +1626,7 @@ fn plan_batch_skeleton_empty_carried_does_not_walk_ins() {
 fn stamp_external_parents_matches_plan_batch_on_skeleton() {
     use rbitcoin_query::{BatchParentIds, IdMap};
     use std::sync::Arc;
-    let (dir, q) = temp_query("stamp-helper-plan");
+    let (_dir, q) = temp_query("stamp-helper-plan");
     let parent_txid = {
         let mut t = [0u8; 32];
         t[0] = 0x71;
@@ -1701,14 +1668,13 @@ fn stamp_external_parents_matches_plan_batch_on_skeleton() {
         plan.external_parent_txid(88),
         helper.idents.get(&88).map(|p| p.txid)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// In-flight CreatePin skips leftover TipOnly (`head_need=0`) and stamps the pin.
 #[test]
 fn stamp_inflight_hit_carries_create_pin() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("inflight-creates-pin");
+    let (_dir, q) = temp_query("inflight-creates-pin");
     let parent_txid = {
         let mut t = [0u8; 32];
         t[0] = 0x93;
@@ -1752,14 +1718,13 @@ fn stamp_inflight_hit_carries_create_pin() {
         let mix = q.confirm_stats().take_window();
         assert_eq!(mix.head_need, 0, "plan path must skip leftover too");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Freeze + append: batch-merge is vector concat of frozen commit halves;
 /// external staging maps are dropped (not union-mutated).
 #[test]
 fn freeze_after_pin_then_append_preserves_fk_order() {
-    let (dir, q) = temp_query("freeze-append");
+    let (_dir, q) = temp_query("freeze-append");
     let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
     let mut plan_a = plan_applies(&q, &need_a, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
     // Simulate residual stamp staging (must not survive freeze/append).
@@ -1816,7 +1781,6 @@ fn freeze_after_pin_then_append_preserves_fk_order() {
     // Contiguous Class A commit of the merged frozen plan.
     assert!(commit_stamped(&q, plan_a).unwrap());
     assert_eq!(q.tx_body_count(), 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2361,4 +2325,96 @@ fn wire_edges_match_rejects_vout_mismatch() {
     assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_err());
     edge.vout = 1;
     assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_ok());
+}
+
+fn bare_pin(tag: u8) -> rbitcoin_query::CreatePin {
+    rbitcoin_query::CreatePinInner::records(
+        rbitcoin_store::TxRecord {
+            txid: [tag; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    )
+}
+
+/// `stamp_inflight_hit_carries_create_pin` notes pins and does not drop a
+/// prefix or insert below the live base. This is that window: a dead prefix,
+/// a gap wider than the prefix, the lower id of a pack, and two overwrites.
+#[test]
+fn out_window_fills_a_dead_prefix_and_keeps_the_lower_id() {
+    let low: Vec<_> = (10..15).map(|id| bare_pin(id as u8)).collect();
+    let high: Vec<_> = (15..21).map(|id| bare_pin(id as u8)).collect();
+    let mut log = rbitcoin_query::InFlight::new();
+    log.note_pins(
+        (10..15).map(|id| (Fk(id), &low[(id - 10) as usize])),
+        Some(1),
+    );
+    log.note_pins(
+        (15..21).map(|id| (Fk(id), &high[(id - 15) as usize])),
+        Some(2),
+    );
+    log.prune_below_height(Some(2));
+    assert_eq!(log.out_base(), Some(15));
+    assert!(log.get_out(14).is_none());
+    assert!(log.get_out(15).is_some());
+    assert!(log.get_out(20).is_some());
+
+    let again = bare_pin(12);
+    log.note_pins([(Fk(12), &again)], Some(3));
+    assert_eq!(log.out_base(), Some(12));
+    assert_eq!(log.get_out(12).expect("reused slot").tx().txid, [12; 32]);
+    assert!(log.get_out(15).is_some());
+    assert!(log.get_out(20).is_some());
+
+    let below = bare_pin(4);
+    log.note_pins([(Fk(4), &below)], Some(4));
+    assert_eq!(log.out_base(), Some(4));
+    assert_eq!(log.get_out(4).expect("wide gap").tx().txid, [4; 32]);
+    assert!(log.get_out(12).is_some(), "compact keeps the reused pin");
+    assert!(log.get_out(15).is_some(), "compact keeps the live tail");
+    assert!(log.get_out(20).is_some());
+
+    let floor = bare_pin(5);
+    let earlier = bare_pin(20);
+    let later = bare_pin(10);
+    let mut heights = rbitcoin_query::InFlight::new();
+    heights.note_pins([(Fk(5), &floor)], Some(1));
+    heights.note_pins([(Fk(20), &earlier), (Fk(10), &later)], Some(2));
+    assert_eq!(heights.min_out_id(), Some(5));
+    heights.prune_below_height(Some(2));
+    assert_eq!(heights.min_out_id(), Some(10));
+
+    let first = bare_pin(10);
+    let second = bare_pin(30);
+    let under = bare_pin(4);
+    let mut absorbed = rbitcoin_query::InFlight::new();
+    absorbed.note_pins([(Fk(4), &under)], Some(1));
+    absorbed.note_pins([(Fk(10), &first)], Some(2));
+    absorbed.note_pins([(Fk(30), &second)], Some(2));
+    absorbed.prune_below_height(Some(2));
+    assert_eq!(absorbed.min_out_id(), Some(10));
+
+    let low_id = bare_pin(10);
+    let high_id = bare_pin(20);
+    let mut ordered = rbitcoin_query::InFlight::new();
+    ordered.note_pins([(Fk(10), &low_id), (Fk(20), &high_id)], Some(1));
+    assert_eq!(ordered.min_out_id(), Some(10));
+
+    let mut packs = rbitcoin_query::InFlight::new();
+    packs.note_creates([([1u8; 32], Fk(1))], Some(1));
+    packs.note_creates([([2u8; 32], Fk(2))], None);
+    assert!(!packs.is_empty());
+    assert_eq!(packs.pack_count(), 2);
+
+    let txid = [7u8; 32];
+    let mut evicted = rbitcoin_query::InFlight::new();
+    evicted.note_creates([(txid, Fk(1))], Some(1));
+    evicted.note_creates([(txid, Fk(2))], Some(2));
+    evicted.note_creates([(txid, Fk(3))], Some(3));
+    assert!(evicted.consume_eviction(&txid));
+    assert!(evicted.consume_eviction(&txid));
+    assert!(!evicted.consume_eviction(&txid));
 }

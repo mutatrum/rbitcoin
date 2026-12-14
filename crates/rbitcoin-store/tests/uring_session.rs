@@ -22,29 +22,52 @@ pub(crate) fn assert_child_aborted(out: &std::process::Output, reason: &str, wha
     );
 }
 
+/// Re-exec this test binary as a child running `body`, with the io_uring
+/// session in pool mode. `None` when the child skipped (io_uring absent).
+#[cfg(target_os = "linux")]
+fn aborting_child(
+    child_env: &str,
+    test: &str,
+    envs: &[(&str, &str)],
+    body: impl FnOnce(),
+) -> Option<std::process::Output> {
+    if std::env::var_os(child_env).is_some() {
+        body();
+        std::process::exit(0);
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args(["--exact", test, "--nocapture"])
+        .env(child_env, "1")
+        .env("RBITCOIN_IO", "pool");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().expect("child test");
+    (out.status.code() != Some(77)).then_some(out)
+}
+
 /// With no pending SQE an enter failure is an ordinary error. With pending
 /// SQEs it aborts like the hard cap: those SQEs still own caller buffers.
 #[test]
 fn enter_failure_with_pending_matches_the_hard_cap() {
-    const CHILD: &str = "RBITCOIN_URING_ENTER_FAILURE_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let _ = inflight_enter_failure(2, StoreError::Corrupt("io_uring submit_and_wait failed"));
-        std::process::exit(0);
-    }
     let idle = inflight_enter_failure(0, StoreError::Corrupt("io_uring submit_and_wait failed"))
         .unwrap_err();
     assert!(idle.to_string().contains("submit_and_wait"), "{idle}");
     #[cfg(target_os = "linux")]
     {
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args([
-                "--exact",
-                "uring_session::enter_failure_with_pending_matches_the_hard_cap",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("child test");
+        let Some(out) = aborting_child(
+            "RBITCOIN_URING_ENTER_FAILURE_CHILD",
+            "uring_session::enter_failure_with_pending_matches_the_hard_cap",
+            &[],
+            || {
+                let _ = inflight_enter_failure(
+                    2,
+                    StoreError::Corrupt("io_uring submit_and_wait failed"),
+                );
+            },
+        ) else {
+            return;
+        };
         assert_child_aborted(
             &out,
             "drain hard cap pending=2",
@@ -207,29 +230,20 @@ fn drain_budget_eintr_spin_does_not_hit_hard_cap() {
 #[test]
 #[cfg(target_os = "linux")]
 fn drain_guard_drop_with_leftover_pending_aborts() {
-    const CHILD: &str = "RBITCOIN_URING_GUARD_LEFTOVER_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        session.pending.insert(1).expect("pending");
-        drop(session.drain_guard());
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::drain_guard_drop_with_leftover_pending_aborts",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_GUARD_LEFTOVER_CHILD",
+        "uring_session::drain_guard_drop_with_leftover_pending_aborts",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            session.pending.insert(1).expect("pending");
+            drop(session.drain_guard());
+        },
+    ) else {
         return;
-    }
+    };
     assert_child_aborted(
         &out,
         "drain hard cap pending=1",
@@ -242,35 +256,25 @@ fn drain_guard_drop_with_leftover_pending_aborts() {
 #[test]
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn drain_all_with_no_completions_for_the_hard_cap_aborts() {
-    const CHILD: &str = "RBITCOIN_URING_DRAIN_HARD_CAP_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        let exe = std::env::current_exe().expect("current_exe");
-        let file = std::fs::File::open(exe).expect("open child exe");
-        let fd = rbitcoin_store::io_handle::IoHandle::from_file(&file);
-        rbitcoin_store::io_handle::arm_sync_delay(fd, Duration::from_secs(30));
-        session.push_sync_data(fd, 1).expect("push sync");
-        session.submit().expect("submit");
-        let _ = session.drain_all();
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::drain_all_with_no_completions_for_the_hard_cap_aborts",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .env("RBITCOIN_URING_DRAIN_HARD_SECS", "1")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_DRAIN_HARD_CAP_CHILD",
+        "uring_session::drain_all_with_no_completions_for_the_hard_cap_aborts",
+        &[("RBITCOIN_URING_DRAIN_HARD_SECS", "1")],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            let file = std::fs::File::open(std::env::current_exe().expect("current_exe"))
+                .expect("open child exe");
+            let fd = rbitcoin_store::io_handle::IoHandle::from_file(&file);
+            rbitcoin_store::io_handle::arm_sync_delay(fd, Duration::from_secs(30));
+            session.push_sync_data(fd, 1).expect("push sync");
+            session.submit().expect("submit");
+            let _ = session.drain_all();
+        },
+    ) else {
         return;
-    }
+    };
     assert_child_aborted(
         &out,
         "drain hard cap pending=1",
@@ -676,40 +680,31 @@ fn session_kind_is_the_engine_built() {
 #[test]
 #[cfg(target_os = "linux")]
 fn with_thread_local_aborts_when_panicking_with_inflight() {
-    const CHILD: &str = "RBITCOIN_URING_INFLIGHT_PANIC_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        if !rbitcoin_store::bulk_io::io_uring_enabled() {
-            std::process::exit(77);
-        }
-        let exe = std::env::current_exe().expect("current_exe");
-        let file = std::fs::File::open(exe).expect("open child exe");
-        let fd = rbitcoin_store::io_handle::IoHandle::from_file(&file);
-        let _ = with_thread_local(DEFAULT_ENTRIES, |s| {
-            // Production drop order: the guard outlives the SQE buffer, so the
-            // buffer is freed before the guard drops during unwind.
-            let mut guard = s.drain_guard();
-            let mut buf = vec![0u8; 8];
-            // SAFETY: the guard aborts on unwind, before the CQE can be
-            // harvested after `buf` is freed.
-            unsafe { guard.push_pread(fd, 0, &mut buf, 1) }.expect("push pread");
-            panic!("in-flight panic");
-        });
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::with_thread_local_aborts_when_panicking_with_inflight",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_INFLIGHT_PANIC_CHILD",
+        "uring_session::with_thread_local_aborts_when_panicking_with_inflight",
+        &[],
+        || {
+            if !rbitcoin_store::bulk_io::io_uring_enabled() {
+                std::process::exit(77);
+            }
+            let file = std::fs::File::open(std::env::current_exe().expect("current_exe"))
+                .expect("open child exe");
+            let fd = rbitcoin_store::io_handle::IoHandle::from_file(&file);
+            let _ = with_thread_local(DEFAULT_ENTRIES, |s| {
+                // Production drop order: the guard outlives the SQE buffer, so
+                // the buffer is freed before the guard drops during unwind.
+                let mut guard = s.drain_guard();
+                let mut buf = vec![0u8; 8];
+                // SAFETY: the guard aborts on unwind, before the CQE can be
+                // harvested after `buf` is freed.
+                unsafe { guard.push_pread(fd, 0, &mut buf, 1) }.expect("push pread");
+                panic!("in-flight panic");
+            });
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -744,29 +739,20 @@ fn arm_unexpected_cqe_with_pending(session: &mut UringSession) {
 #[test]
 #[cfg(target_os = "linux")]
 fn drain_error_with_inflight_sqes_aborts() {
-    const CHILD: &str = "RBITCOIN_URING_DRAIN_ERROR_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        arm_unexpected_cqe_with_pending(&mut session);
-        let _ = session.drain_all();
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::drain_error_with_inflight_sqes_aborts",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_DRAIN_ERROR_CHILD",
+        "uring_session::drain_error_with_inflight_sqes_aborts",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            arm_unexpected_cqe_with_pending(&mut session);
+            let _ = session.drain_all();
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -782,29 +768,20 @@ fn drain_error_with_inflight_sqes_aborts() {
 #[test]
 #[cfg(target_os = "linux")]
 fn drop_after_drain_error_with_inflight_sqes_aborts() {
-    const CHILD: &str = "RBITCOIN_URING_DROP_ERROR_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        arm_unexpected_cqe_with_pending(&mut session);
-        drop(session);
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::drop_after_drain_error_with_inflight_sqes_aborts",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_DROP_ERROR_CHILD",
+        "uring_session::drop_after_drain_error_with_inflight_sqes_aborts",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            arm_unexpected_cqe_with_pending(&mut session);
+            drop(session);
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -835,29 +812,20 @@ fn arm_pending_pread(session: &mut UringSession) {
 #[test]
 #[cfg(target_os = "linux")]
 fn begin_batch_aborts_on_leftover_sqe() {
-    const CHILD: &str = "RBITCOIN_URING_BEGIN_LEFTOVER_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        arm_pending_pread(&mut session);
-        let _ = session.begin_batch();
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::begin_batch_aborts_on_leftover_sqe",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_BEGIN_LEFTOVER_CHILD",
+        "uring_session::begin_batch_aborts_on_leftover_sqe",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            arm_pending_pread(&mut session);
+            let _ = session.begin_batch();
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -872,30 +840,21 @@ fn begin_batch_aborts_on_leftover_sqe() {
 #[test]
 #[cfg(target_os = "linux")]
 fn with_thread_local_aborts_on_leftover_sqe() {
-    const CHILD: &str = "RBITCOIN_URING_TLS_LEFTOVER_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        if !rbitcoin_store::bulk_io::io_uring_enabled() {
-            std::process::exit(77);
-        }
-        let _ = with_thread_local(DEFAULT_ENTRIES, |session| {
-            arm_pending_pread(session);
-        });
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::with_thread_local_aborts_on_leftover_sqe",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_TLS_LEFTOVER_CHILD",
+        "uring_session::with_thread_local_aborts_on_leftover_sqe",
+        &[],
+        || {
+            if !rbitcoin_store::bulk_io::io_uring_enabled() {
+                std::process::exit(77);
+            }
+            let _ = with_thread_local(DEFAULT_ENTRIES, |session| {
+                arm_pending_pread(session);
+            });
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -910,29 +869,20 @@ fn with_thread_local_aborts_on_leftover_sqe() {
 #[test]
 #[cfg(target_os = "linux")]
 fn session_drop_aborts_on_leftover_sqe() {
-    const CHILD: &str = "RBITCOIN_URING_DROP_LEFTOVER_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        arm_pending_pread(&mut session);
-        drop(session);
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::session_drop_aborts_on_leftover_sqe",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_DROP_LEFTOVER_CHILD",
+        "uring_session::session_drop_aborts_on_leftover_sqe",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            arm_pending_pread(&mut session);
+            drop(session);
+        },
+    ) else {
         return;
-    }
+    };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         out.status.signal(),
@@ -948,29 +898,20 @@ fn session_drop_aborts_on_leftover_sqe() {
 #[test]
 #[cfg(target_os = "linux")]
 fn abort_guard_does_not_drain_leftover() {
-    const CHILD: &str = "RBITCOIN_URING_ABORT_GUARD_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
-            std::process::exit(77);
-        };
-        arm_pending_pread(&mut session);
-        drop(session.abort_guard());
-        std::process::exit(0);
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "uring_session::abort_guard_does_not_drain_leftover",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("RBITCOIN_IO", "pool")
-        .output()
-        .expect("child test");
-    if out.status.code() == Some(77) {
+    let Some(out) = aborting_child(
+        "RBITCOIN_URING_ABORT_GUARD_CHILD",
+        "uring_session::abort_guard_does_not_drain_leftover",
+        &[],
+        || {
+            let Ok(mut session) = UringSession::try_open_kind(SessionKind::Pool, 32) else {
+                std::process::exit(77);
+            };
+            arm_pending_pread(&mut session);
+            drop(session.abort_guard());
+        },
+    ) else {
         return;
-    }
+    };
     assert_child_aborted(
         &out,
         "drain hard cap pending=1",

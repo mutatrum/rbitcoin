@@ -59,6 +59,8 @@ pub fn peer_out_channel() -> (PeerOutTx, PeerOutRx) {
     Arc::new(SendQueue::default()).channel()
 }
 
+const PEER_WRITE_HALF_CLOSED: &str = "peer write half closed";
+
 /// The only way onto a session's writer channel.
 #[derive(Clone)]
 pub struct PeerOutTx {
@@ -72,7 +74,11 @@ impl PeerOutTx {
         let charge = Charge::new(&self.queue, &out);
         self.tx
             .send(Queued { out, charge })
-            .map_err(|_| NetError::Protocol("peer write half closed"))
+            .map_err(|_| NetError::Protocol(PEER_WRITE_HALF_CLOSED))
+    }
+
+    pub(crate) fn is_closed_err(&self, err: &NetError) -> bool {
+        self.is_closed() && matches!(err, NetError::Protocol(PEER_WRITE_HALF_CLOSED))
     }
 
     /// The writer task dropped its [`PeerOutRx`].

@@ -29,6 +29,8 @@ pub struct LoadAheadState {
     pub disconnect_gen_seen: u64,
     /// Blocks kept below the drain+fence snapshot around a 1 GiB accounted heap.
     pub retain: InflightRetain,
+    /// Shared retain window published by load for subsequent lookup waves.
+    pub retain_extra: Arc<AtomicU32>,
     /// Where load publishes the in-flight pins for the perf line.
     pub pins: &'static rbitcoin_query::process_mem_stats::PinMeter,
 }
@@ -43,6 +45,7 @@ impl LoadAheadState {
             last_loaded: None,
             disconnect_gen_seen: 0,
             retain: InflightRetain::default(),
+            retain_extra: Arc::new(AtomicU32::new(0)),
             pins: &rbitcoin_query::process_mem_stats::PINS,
         }
     }
@@ -64,12 +67,17 @@ impl LoadAheadState {
             .note(est, self.in_flight.map_bytes_past_estimate());
     }
 
-    /// Drop packs below the lookup wave's drain+fence snapshot, after that
-    /// batch's in-flight read. [`InflightRetain`] may keep a band under it.
+    /// Drop packs below `min(floor, hi - extra)` after that batch's in-flight
+    /// read, and publish the stepped [`InflightRetain`] window for subsequent
+    /// lookup waves. `hi` is the wave's raw `drain_and_fence_hi` snapshot;
+    /// `floor` is the wave's monotone `UndrainedCreates` prune floor so a
+    /// retain shrink never drops heights that queued waves still expect in
+    /// `in_flight`.
     #[doc(hidden)]
     pub fn drop_inflight_below(
         &mut self,
         hi: Option<u32>,
+        floor: Option<u32>,
         hub: &ChainHub,
         queues: &ConfirmQueueDepths,
     ) {
@@ -84,8 +92,13 @@ impl LoadAheadState {
             .in_flight
             .has_tagged_below(inflight_prune_height(hi, self.retain.extra()));
         let extra = self.retain.observe(accounted, inflight_bytes, would_drop);
-        self.in_flight
-            .prune_below_height(inflight_prune_height(hi, extra));
+        self.retain_extra.store(extra, Ordering::Release);
+        let desired = inflight_prune_height(hi, extra);
+        let prune_at = match (desired, floor) {
+            (Some(d), Some(f)) => Some(d.min(f)),
+            (d, _) => d,
+        };
+        self.in_flight.prune_below_height(prune_at);
         self.publish_pins();
     }
 
@@ -190,6 +203,25 @@ struct InstalledLead {
     bytes_left: Option<u64>,
 }
 
+/// Rewinds can overlap across load, scripts and write. A tip read needs
+/// both ends of its queue scan in the same interval between handoffs.
+#[derive(Default)]
+struct TipReadState {
+    handoffs: usize,
+    generation: u64,
+    writer_failed: bool,
+}
+
+struct RetryHandoff<'a>(&'a std::sync::Mutex<TipReadState>);
+
+impl Drop for RetryHandoff<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap();
+        state.handoffs -= 1;
+        state.generation += 1;
+    }
+}
+
 /// Shared feed of tip-extension **readiness** for the dedicated confirm engine.
 ///
 /// **Sole intake:** peer/rehydrate enqueues wire into the **body queue**, then
@@ -202,6 +234,7 @@ struct InstalledLead {
 /// them — otherwise offer re-notes tip+1 every main-loop tick and lookup
 /// re-claims the same batch (duplicate work).
 pub struct ConfirmFeed {
+    tip_reads: std::sync::Mutex<TipReadState>,
     pub inner: std::sync::Mutex<ConfirmFeedInner>,
     pub cv: std::sync::Condvar,
     pub stop: AtomicBool,
@@ -289,6 +322,7 @@ pub fn hold_active(now_ms: u64, until_ms: u64) -> bool {
 impl ConfirmFeed {
     pub fn new() -> Self {
         Self {
+            tip_reads: Default::default(),
             inner: std::sync::Mutex::new(ConfirmFeedInner {
                 ready: std::collections::BTreeMap::new(),
                 inflight: std::collections::HashSet::new(),
@@ -311,6 +345,31 @@ impl ConfirmFeed {
             lead_bounds_dirty: AtomicBool::new(false),
             lead_byte_short: AtomicBool::new(false),
         }
+    }
+
+    fn retry_handoff(&self) -> RetryHandoff<'_> {
+        self.tip_reads.lock().unwrap().handoffs += 1;
+        RetryHandoff(&self.tip_reads)
+    }
+
+    fn fail_writer(&self) {
+        self.tip_reads.lock().unwrap().writer_failed = true;
+    }
+
+    fn tip_read_generation(&self) -> Option<u64> {
+        let state = self.tip_reads.lock().unwrap();
+        (state.handoffs == 0 && !state.writer_failed).then_some(state.generation)
+    }
+
+    /// Never hold a feed lock while scanning the body queue. A complete
+    /// rewind and reinsert between that scan and the claim check also
+    /// invalidates the observation.
+    #[doc(hidden)]
+    pub fn tip_read_idle(&self, check: impl FnOnce() -> bool) -> bool {
+        let Some(before) = self.tip_read_generation() else {
+            return false;
+        };
+        check() && self.tip_read_generation() == Some(before)
     }
 
     /// `hash` left the queue as a lone consensus-invalid body and was not
@@ -486,7 +545,13 @@ impl ConfirmFeed {
     pub fn release_isolate_if_tip(&self, tip: u32) {
         let until = self.isolate_until();
         if until != u32::MAX && tip >= until {
-            self.force_single_until.store(u32::MAX, Ordering::Release);
+            // A request stored after the load is newer than `until` and stays.
+            let _ = self.force_single_until.compare_exchange(
+                until,
+                u32::MAX,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -875,6 +940,7 @@ pub fn requeue_on_uring_recover(
     wave: &[(u32, BlockHash, &bitcoin::Block)],
 ) {
     hub.query.uring_recover_or_abort(reason);
+    let _handoff = feed.retry_handoff();
     feed.finish(wave.iter().map(|&(h, _, _)| h));
     rearm_after_reject(hub, feed, ConfirmRejectClass::EngineFault, wave);
 }
@@ -1006,6 +1072,7 @@ pub fn rearm_after_reject(
     if class == ConfirmRejectClass::Cancelled {
         return false;
     }
+    let _handoff = feed.retry_handoff();
     let retried = class.isolate_if_batched(wave.len()) == ConfirmRejectClass::Cascade;
     let requeue = retried || class == ConfirmRejectClass::EngineFault;
     let prepared = if requeue {
@@ -1025,8 +1092,8 @@ pub fn rearm_after_reject(
             feed.note_dropped_body(hash);
         }
     }
-    hub.query.set_lookup_taken_hi(hub.tip_height());
-    hub.query.set_lookup_started_hi(hub.tip_height());
+    let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
+    hub.query.set_lookup_started_hi(gen, hub.tip_height());
     if requeue {
         offer_back(hub, prepared);
         feed.notify();
@@ -1134,6 +1201,7 @@ pub fn load_fail_rewind_wave(
     let fault = class == ConfirmRejectClass::EngineFault;
     let drop_head = wave.len() == 1 && !fault && class != ConfirmRejectClass::Cascade;
     let prepared = prepare_offer_back(hub, wave[usize::from(drop_head)..].iter().copied());
+    let _handoff = feed.retry_handoff();
     lookup_ahead.clear_all(hub);
     feed.finish(std::iter::once(first_h));
     feed.clear(hub.tip_height().unwrap_or(0));
@@ -1145,8 +1213,8 @@ pub fn load_fail_rewind_wave(
     if drop_head && class == ConfirmRejectClass::ConsensusInvalid {
         feed.note_dropped_body(wave[0].1);
     }
-    hub.query.set_lookup_taken_hi(hub.tip_height());
-    hub.query.set_lookup_started_hi(hub.tip_height());
+    let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
+    hub.query.set_lookup_started_hi(gen, hub.tip_height());
     offer_back(hub, prepared);
     feed.notify();
 }
@@ -1512,19 +1580,21 @@ impl InflightRetain {
     }
 }
 
-/// Drain+fence snapshot lowered by `extra` blocks. `None` still keeps every pack.
-pub fn inflight_prune_height(drain_hi: Option<u32>, extra: u32) -> Option<u32> {
-    drain_hi.map(|h| h.saturating_sub(extra))
-}
+pub use rbitcoin_query::inflight_prune_height;
 
 /// One load-sized run produced by lookup (decoded wire + pres, height-ordered).
 pub struct LoadBatch {
     pub items: Vec<(u32, [u8; 32], rbitcoin_query::ResolvedWire)>,
     pub parent_ids: Option<rbitcoin_query::BatchParentIds>,
-    /// Drain+fence height snapshotted before this lookup wave's TipOnly.
-    /// `Some` only on the last sent batch of the wave; load drops in-flight
-    /// layers with `max_height` below this after the in-flight read.
+    /// Raw `drain_and_fence_hi` snapshotted before this lookup wave's TipOnly.
+    /// `Some` only on the last sent batch of the wave; load steps
+    /// [`InflightRetain`] against this height and prunes below
+    /// `min(drop_inflight_floor, drop_inflight_below - extra)`.
     pub drop_inflight_below: Option<u32>,
+    /// Monotone prune floor for this wave (`drain_and_fence_hi` lowered by the
+    /// published retain window). `Some` only on the last sent batch of the
+    /// wave; load never prunes above this height for this wave.
+    pub drop_inflight_floor: Option<u32>,
     /// [`ConfirmFeed::epoch`] when lookup built this batch.
     pub epoch: u64,
     /// [`rbitcoin_query::Query::lookup_taken_gen`] when lookup selected the
@@ -1596,13 +1666,14 @@ pub fn split_wave_into_load_batches_kind(
     out
 }
 
-/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below`.
+/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below` and `drop_floor`.
 pub fn load_batches_from_wave(
     items: &[(u32, [u8; 32], rbitcoin_query::ResolvedWire)],
     parts: &[usize],
     remaining: usize,
     wave_ids: &rbitcoin_query::BatchParentIds,
     drop_below: Option<u32>,
+    drop_floor: Option<u32>,
 ) -> Vec<LoadBatch> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1619,6 +1690,7 @@ pub fn load_batches_from_wave(
             items: chunk.to_vec(),
             parent_ids: Some(wave_ids.clone()),
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         });
@@ -1626,6 +1698,7 @@ pub fn load_batches_from_wave(
     }
     if let Some(last) = out.last_mut() {
         last.drop_inflight_below = drop_below;
+        last.drop_inflight_floor = drop_floor;
     }
     out
 }
@@ -1709,6 +1782,9 @@ pub fn confirm_row_is_ready(
 /// guard, and none holds it across a channel send or recv.
 #[derive(Debug, Default)]
 pub struct ConfirmQueueDepths {
+    /// The lookup handle joins the pipeline indirectly. A panic or error
+    /// in the writer must not satisfy an RPC read during shutdown.
+    pub(super) writer_joined: AtomicBool,
     counts: std::sync::Mutex<QueueCounts>,
 }
 
@@ -2193,11 +2269,17 @@ fn finish_archived_clear(query: &rbitcoin_query::Query, clear: ArchivedBodyClear
     let _ = clear.reply.send(result);
 }
 
-struct ConfirmWriteDetach<'a>(&'a rbitcoin_query::Query);
+struct ConfirmWriteDetach<'a> {
+    query: &'a rbitcoin_query::Query,
+    feed: &'a ConfirmFeed,
+}
 
 impl Drop for ConfirmWriteDetach<'_> {
     fn drop(&mut self) {
-        self.0.detach_confirm_write();
+        if std::thread::panicking() {
+            self.feed.fail_writer();
+        }
+        self.query.detach_confirm_write();
     }
 }
 
@@ -2427,10 +2509,18 @@ pub fn spawn_confirm_engine(
             move || {
             info!("ibd: confirm write on dedicated OS thread");
             let stats = hub_wb.query.confirm_stats_arc();
-            let _detach = ConfirmWriteDetach(&hub_wb.query);
+            let _detach = ConfirmWriteDetach { query: &hub_wb.query, feed: &feed_wb };
+            let freed = DropThread::spawn();
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
+            // A receive that brings no batch seals the barrier the last
+            // batches left owed. A control message must not put that off.
+            let seal_owed = || {
+                if let Err(e) = hub_wb.query.seal_owed_tip() {
+                    warn!("ibd: tip flush with no batch to write: {e}");
+                }
+            };
             loop {
                 if let Some(clear) = pending_clear.take() {
                     finish_archived_clear(&hub_wb.query, clear);
@@ -2449,10 +2539,12 @@ pub fn spawn_confirm_engine(
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::Pin { height, hash, reply }) => {
                             let _ = reply.send(hub_wb.query.publish_seqsigwit_pin(height, hash));
+                            seal_owed();
                             continue;
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
                             let _ = reply.send(hub_wb.query.unpin_seqsigwit_height(height));
+                            seal_owed();
                             continue;
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
@@ -2460,6 +2552,7 @@ pub fn spawn_confirm_engine(
                                 &hub_wb.query,
                                 ArchivedBodyClear { hash, reply },
                             );
+                            seal_owed();
                             continue;
                         }
                         // Query keeps a sender so clear can arrive. That sender
@@ -2468,12 +2561,13 @@ pub fn spawn_confirm_engine(
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
                             }
+                            seal_owed();
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     },
                 };
-                let (batch, parts, next_left, clear) = drain_script_ok_write_queue(
+                let (mut batch, parts, next_left, clear) = drain_script_ok_write_queue(
                     &hub_wb.query,
                     first,
                     &write_rx,
@@ -2493,6 +2587,8 @@ pub fn spawn_confirm_engine(
                     .fetch_add(unheld as u64, Ordering::Relaxed);
                 confirm_thr_stats::add_write_recv_wait(&stats, t_recv.elapsed());
                 if confirm_stage_stopping(feed_wb.stopped(), hub_wb.query.confirm_cancelled()) {
+                    // The writer already received a batch it will not commit.
+                    feed_wb.fail_writer();
                     break;
                 }
                 publish_confirm_progress(&hub_wb.query);
@@ -2525,6 +2621,8 @@ pub fn spawn_confirm_engine(
                     Ok(h) => h,
                     Err(e) => {
                         warn!("ibd: confirm write {e}");
+                        // Publish failure before the last claim can disappear.
+                        feed_wb.fail_writer();
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         break;
                     }
@@ -2537,7 +2635,7 @@ pub fn spawn_confirm_engine(
                 // while the relay-on purge is choosing the tip it stripped.
                 let mp_hold = hub_wb.mempool().cloned();
                 let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-                match write_batch_trusted(&hub_wb, batch) {
+                match write_batch_trusted(&hub_wb, &mut batch) {
                     Ok(_fks) => {
                         if let Err(e) =
                             hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
@@ -2565,6 +2663,7 @@ pub fn spawn_confirm_engine(
                                 })
                                 .is_err()
                             {
+                                feed_wb.fail_writer();
                                 feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                                 return;
                             }
@@ -2572,14 +2671,23 @@ pub fn spawn_confirm_engine(
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         let deq_ns = t_deq.elapsed().as_nanos() as u64;
                         rbitcoin_query::note_confirm(&stats.write_dequeue_ns, deq_ns);
+                        // A full slot parks this thread, so the template goes first.
+                        drop(template_hold);
+                        let t_free = Instant::now();
+                        freed.free(batch);
+                        rbitcoin_query::note_confirm(
+                            &stats.write_free_wait_ns,
+                            t_free.elapsed().as_nanos() as u64,
+                        );
                         let elapsed = t0.elapsed();
                         confirm_thr_stats::add_write_work(&stats, elapsed);
                     }
-                    Err((e, failed)) => {
+                    Err(e) => {
                         confirm_thr_stats::add_write_work(&stats, t0.elapsed());
                         let mut err = e;
                         let msg = err.to_string();
                         if confirm_stage_stopping(feed_wb.stopped(), err.is_cancelled()) {
+                            feed_wb.fail_writer();
                             info!("ibd: confirm write aborted: {msg}");
                             break;
                         }
@@ -2627,6 +2735,7 @@ pub fn spawn_confirm_engine(
                                                 })
                                                 .is_err()
                                             {
+                                                feed_wb.fail_writer();
                                                 feed_wb.finish_claim(
                                                     heights_hashes.iter().map(|(hh, _)| *hh),
                                                     batch_epoch,
@@ -2646,7 +2755,7 @@ pub fn spawn_confirm_engine(
                                 let t_rearm = Instant::now();
                                 let wave: Vec<(u32, BlockHash, &bitcoin::Block)> = meta
                                     .iter()
-                                    .zip(failed.wire_blocks())
+                                    .zip(batch.wire_blocks())
                                     .map(|(&(h, ha), b)| (h, ha, b.as_ref()))
                                     .collect();
                                 requeue_on_uring_recover(
@@ -2707,6 +2816,7 @@ pub fn spawn_confirm_engine(
                             );
                             continue;
                         }
+                        let _handoff = feed_wb.retry_handoff();
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         loop_stats_wb
                             .confirm_reject_stops
@@ -2718,7 +2828,7 @@ pub fn spawn_confirm_engine(
                         let t_rearm = Instant::now();
                         let wave: Vec<(u32, BlockHash, &bitcoin::Block)> = meta
                             .iter()
-                            .zip(failed.wire_blocks())
+                            .zip(batch.wire_blocks())
                             .map(|(&(h, ha), b)| (h, ha, b.as_ref()))
                             .collect();
                         apply_write_reject(&hub_wb, &feed_wb, class, &wave, &load_ahead_reset_wb);
@@ -2830,6 +2940,7 @@ pub fn spawn_confirm_engine(
                         .first()
                         .map(|(h, raw)| (*h, BlockHash::from_byte_array(*raw)))
                         .unwrap_or((meta.first_h, BlockHash::from_byte_array([0u8; 32])));
+                    let _handoff = feed_sc.retry_handoff();
                     feed_sc.finish_claim(meta.heights_hashes.iter().map(|(h, _)| *h), meta.epoch);
                     for d in dropped {
                         feed_sc.finish_claim(d.heights_hashes.iter().map(|(h, _)| *h), d.epoch);
@@ -2856,7 +2967,9 @@ pub fn spawn_confirm_engine(
                 || confirm_stage_stopping(feed_sc.stopped(), hub_sc.query.confirm_cancelled()),
             );
             drop(write_tx);
-            let _ = write_thr.join();
+            let clean =
+                write_thr.join().is_ok() && !feed_sc.tip_reads.lock().unwrap().writer_failed;
+            q_sc.writer_joined.store(clean, Ordering::Release);
             info!("ibd: confirm scripts exit");
         })
         .expect("spawn ibd-confirm");
@@ -2867,6 +2980,8 @@ pub fn spawn_confirm_engine(
     let loop_stats_load = Arc::clone(&loop_stats);
     let queues_load = Arc::clone(&queues);
     let load_ahead_reset_load = Arc::clone(&load_ahead_reset);
+    let retain_extra = Arc::new(AtomicU32::new(0));
+    let retain_extra_load = Arc::clone(&retain_extra);
     let load_join = std::thread::Builder::new()
         .name("ibd-confirm-load".into())
         .spawn(
@@ -2876,6 +2991,7 @@ pub fn spawn_confirm_engine(
                 "ibd: confirm load on dedicated OS thread (claim resolve-complete → stamp+pin)"
             );
             let mut lookup_ahead = LoadAheadState::new(&hub_load);
+            lookup_ahead.retain_extra = retain_extra_load;
             let mut stamped_gen: Option<u32> = None;
             let stats = hub_load.query.confirm_stats_arc();
             loop {
@@ -2902,6 +3018,7 @@ pub fn spawn_confirm_engine(
                 };
                 confirm_thr_stats::add_load_pack(&stats, t_recv.elapsed());
                 let drop_below = lb.drop_inflight_below;
+                let drop_floor = lb.drop_inflight_floor;
                 let n = lb.items.len();
                 let wire: usize = lb
                     .items
@@ -2925,6 +3042,7 @@ pub fn spawn_confirm_engine(
                     // Clear the stale claim and its reservation before the
                     // bodies are selectable again. A reoffered height must
                     // charge the lead when lookup takes it anew.
+                    let _handoff = feed_load.retry_handoff();
                     feed_load.finish_stale_plan(
                         lb.items.iter().map(|(h, _, _)| *h),
                         Some(claim_epoch),
@@ -2972,7 +3090,12 @@ pub fn spawn_confirm_engine(
                 if batch.is_empty() {
                     if drop_below.is_some() {
                         let t_prune = Instant::now();
-                        lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                        lookup_ahead.drop_inflight_below(
+                            drop_below,
+                            drop_floor,
+                            &hub_load,
+                            &queues_load,
+                        );
                         confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                     }
                     continue;
@@ -3139,7 +3262,12 @@ pub fn spawn_confirm_engine(
                 }
                 if drop_below.is_some() {
                     let t_prune = Instant::now();
-                    lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                    lookup_ahead.drop_inflight_below(
+                        drop_below,
+                        drop_floor,
+                        &hub_load,
+                        &queues_load,
+                    );
                     confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                 }
                 let pipe = lookup_ahead.pipeline_for(
@@ -3319,6 +3447,7 @@ pub fn spawn_confirm_engine(
                     continue;
                 }
                 if hub.query.take_disconnect(&mut disco_seen).is_some() {
+                    let _handoff = feed.retry_handoff();
                     hub.query.set_lookup_taken_hi(None);
                 }
                 let t_sel = Instant::now();
@@ -3405,11 +3534,13 @@ pub fn spawn_confirm_engine(
                 let mut did = false;
                 if !wave_h.is_empty() {
                     let t_wave = Instant::now();
+                    undrained.set_retain_extra(retain_extra.load(Ordering::Acquire));
                     let wave = lookup_bulk_wave(
                         &hub.query,
                         &hub.params,
                         hub.milestone,
                         &wave_h,
+                        taken_gen,
                         max_blocks,
                         max_inputs,
                         &mut undrained,
@@ -3471,6 +3602,15 @@ pub fn spawn_confirm_engine(
                                 }
                             };
                             confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
+                            if kinds.iter().any(|&has_body| has_body) {
+                                let archived: Vec<u32> = wave
+                                    .items
+                                    .iter()
+                                    .zip(kinds.iter())
+                                    .filter_map(|(&(h, _, _), &has_body)| has_body.then_some(h))
+                                    .collect();
+                                undrained.forget_heights(&archived);
+                            }
                             let parts = split_wave_into_load_batches_kind(
                                 &counts,
                                 &kinds,
@@ -3483,6 +3623,7 @@ pub fn spawn_confirm_engine(
                                 remaining,
                                 &wave.parent_ids,
                                 wave.drain_fence_hi,
+                                wave.prune_floor,
                             );
                             for batch in &mut batches {
                                 batch.epoch = claim_epoch;
@@ -3776,33 +3917,77 @@ pub fn take_unproven_lead_at(
     out
 }
 
-/// The write batch's error carries the batch so the caller can offer it back.
-#[allow(clippy::result_large_err)]
+/// The batch stays with the caller: a failed write offers its bodies back,
+/// and a finished one goes to the [`DropThread`].
 fn write_batch_trusted(
     hub: &rbitcoin_net::ChainHub,
-    batch: rbitcoin_query::ScriptOkBatch,
-) -> Result<
-    Vec<rbitcoin_primitives::Fk>,
-    (rbitcoin_query::ConfirmError, rbitcoin_query::ScriptOkBatch),
-> {
+    batch: &mut rbitcoin_query::ScriptOkBatch,
+) -> Result<Vec<rbitcoin_primitives::Fk>, rbitcoin_query::ConfirmError> {
     rbitcoin_query::confirm_run::waive_batch(hub.query.trust_peer(), || {
-        rbitcoin_query::confirm_write_phase_or_return(&hub.query, &hub.params, hub.milestone, batch)
+        rbitcoin_query::confirm_run::write::write_phase(
+            &hub.query,
+            &hub.params,
+            hub.milestone,
+            batch,
+        )
     })
 }
 
+/// Frees values on its own thread. The confirm write hands each finished
+/// batch here, so it starts the next batch without first freeing the last
+/// one's blocks and parent maps. One value waits in the slot behind the one
+/// being freed. A send that finds the slot full blocks until it empties, so
+/// at most three handed-over values are alive, the sender's included.
+/// Dropping this joins the thread, so nothing handed over outlives it.
+#[doc(hidden)]
+pub struct DropThread<T: Send + 'static> {
+    tx: Option<std::sync::mpsc::SyncSender<T>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> DropThread<T> {
+    pub fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+        // A failed spawn drops `rx`, and then every send fails.
+        let join = std::thread::Builder::new()
+            .name("ibd-confirm-drop".into())
+            .spawn(move || while rx.recv().is_ok() {})
+            .ok();
+        Self { tx: Some(tx), join }
+    }
+
+    /// A failed send returns the value in its error, and it drops here.
+    pub fn free(&self, value: T) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(value);
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for DropThread<T> {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// One lookup batch: wait out a rotating-media write burst, then identity / `create.loc`.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 fn lookup_bulk_wave(
     query: &rbitcoin_query::Query,
     params: &rbitcoin_consensus::ChainParams,
     milestone: rbitcoin_consensus::Milestone,
     heights: &[u32],
+    gen: u32,
     max_blocks: usize,
     max_inputs: u32,
     undrained: &mut rbitcoin_query::UndrainedCreates,
 ) -> Result<rbitcoin_query::BqResolveWave, rbitcoin_query::ConfirmError> {
     query.store().spindle_wait();
     rbitcoin_query::confirm_bq_resolve_wave_capped(
-        query, params, milestone, heights, max_blocks, max_inputs, undrained,
+        query, params, milestone, heights, gen, max_blocks, max_inputs, undrained,
     )
 }
 

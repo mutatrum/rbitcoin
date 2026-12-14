@@ -899,7 +899,7 @@ in
     blockVersion = mkOption {
       type = types.nullOr (types.ints.between (-2147483648) 2147483647);
       default = null;
-      description = "Pass `--block-version` for the generate and template version overlay. Null omits the flag.";
+      description = "Pass `--block-version` for the generate and template version overlay. Regtest only: the node refuses it on other networks. Null omits the flag.";
     };
 
     blockMinTxFee = mkOption {

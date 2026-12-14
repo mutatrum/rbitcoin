@@ -9,3 +9,4 @@ mod merkle;
 mod root;
 mod script_sigops;
 mod scriptnum;
+mod sha256;

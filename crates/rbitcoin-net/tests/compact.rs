@@ -899,8 +899,6 @@ fn cmpct_wtxid_shortid_collision_held_fork_journey() {
     ));
     assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
     assert!(!hub.is_block_invalid(&block.block_hash()));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

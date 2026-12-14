@@ -1010,8 +1010,8 @@ fn dns_seed_query_host_matches_core_x_filter() {
     assert!(bits.has(ServiceFlags::P2P_V2));
     assert_eq!(bits.to_u64(), 0x809);
     assert_eq!(
-        dns_seed_query_host("seed.mainnet.achownodes.xyz.", bits),
-        "x809.seed.mainnet.achownodes.xyz."
+        dns_seed_query_host("seed.mainnet.achownodes.org.", bits),
+        "x809.seed.mainnet.achownodes.org."
     );
     assert_eq!(
         dns_seed_query_host("seed.signet.bitcoin.sprovoost.nl", bits),
@@ -1507,7 +1507,7 @@ fn one_peer_batch_skips_a_recently_attempted_overlay() {
 }
 
 #[test]
-fn dns_seeds_match_core_v32() {
+fn dns_seeds_match_core() {
     assert_eq!(
         dns_seeds(Network::Mainnet),
         [
@@ -1517,7 +1517,7 @@ fn dns_seeds_match_core_v32() {
             "seed.bitcoin.sprovoost.nl.",
             "dnsseed.emzy.de.",
             "seed.bitcoin.wiz.biz.",
-            "seed.mainnet.achownodes.xyz.",
+            "seed.mainnet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1526,14 +1526,14 @@ fn dns_seeds_match_core_v32() {
             "testnet-seed.bitcoin.jonasschnelli.ch.",
             "seed.tbtc.petertodd.net.",
             "testnet-seed.bluematt.me.",
-            "seed.testnet.achownodes.xyz.",
+            "seed.testnet.achownodes.org.",
         ]
     );
     assert_eq!(
         dns_seeds(Network::Signet),
         [
             "seed.signet.bitcoin.sprovoost.nl.",
-            "seed.signet.achownodes.xyz.",
+            "seed.signet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1948,4 +1948,53 @@ fn addrman_flags_times_hosts_and_dial_neighborhood() {
         1_600_000_000,
         "exactly one day uses the offline interval"
     );
+}
+
+#[test]
+fn merge_seen_from_takes_a_normalized_older_time() {
+    let now = 1_700_000_000u64;
+    let future = (now + 601) as u32;
+    let mut a = AddrMan::new();
+    let mut b = AddrMan::new();
+    let row = NetAddr::from_socket(addr(70));
+    a.add_learned_addr_at(row, row, future, 0, now, 8);
+    b.add_learned_addr_at(row, row, future, 0, now, 8);
+    assert_eq!(a.last_seen_of(&row), future);
+    b.stamp_missing_seen_for(&[row], now);
+    let backdated = b.last_seen_of(&row);
+    assert!(backdated < future, "the stamp must replace the future time");
+    a.merge_seen_from(&b, row);
+    assert_eq!(
+        a.last_seen_of(&row),
+        backdated,
+        "a normalized replacement is taken even when it is older"
+    );
+
+    let mut newer = AddrMan::new();
+    let later = future.saturating_add(1);
+    newer.add_learned_addr_at(row, row, later, 0, now, 8);
+    a.merge_seen_from(&newer, row);
+    assert_eq!(
+        a.last_seen_of(&row),
+        later,
+        "a strictly newer time is taken without a normalized mark"
+    );
+}
+
+#[test]
+fn pick_dial_candidates_max_zero_is_not_paced() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    am.note_attempt_addr(NetAddr::from_socket(addr(1)));
+    let (got, paced) = am.pick_dial_candidates(0, &HashSet::new(), &[]);
+    assert!(got.is_empty());
+    assert!(
+        !paced,
+        "max 0 must not report a paced redial of a recent attempt"
+    );
+    let empty = AddrMan::new();
+    let (got, paced) = empty.pick_dial_candidates(3, &HashSet::new(), &[]);
+    assert!(got.is_empty());
+    assert!(!paced);
+    assert!(empty.take_outbound_offset_occupied(3, 0, &[]).is_empty());
 }

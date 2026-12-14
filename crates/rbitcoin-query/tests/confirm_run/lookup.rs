@@ -53,7 +53,7 @@ fn spend_block(prev: [u8; 32]) -> Block {
 #[test]
 fn archived_stamp_matches_shared_helper_on_skeleton() {
     use rbitcoin_query::BatchParentIds;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let parent_txid = {
         let mut t = [0u8; 32];
@@ -129,7 +129,6 @@ fn archived_stamp_matches_shared_helper_on_skeleton() {
         !empty_wire.resolved.contains_key(&parent_txid),
         "skeleton stamp must not re-walk wire inputs"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Loadq already hashed; stamp must succeed with the caller pres on the meta.
@@ -139,7 +138,7 @@ fn stamp_uses_caller_pres() {
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::TxPrecompute;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -181,7 +180,6 @@ fn stamp_uses_caller_pres() {
         Some(want_ptr),
         "plan must not copy scriptPubKey"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -190,7 +188,7 @@ fn stamp_skips_header_ensure_when_pipeline_carries_fk() {
     use rbitcoin_query::accept_and_connect_block;
     use std::sync::atomic::Ordering;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -249,7 +247,6 @@ fn stamp_skips_header_ensure_when_pipeline_carries_fk() {
         Err(e) => panic!("expected hash mismatch, got {e}"),
         Ok(_) => panic!("expected hash mismatch, got Ok"),
     }
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -257,7 +254,7 @@ fn wire_lookup_uses_carried_header_hash() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_query::accept_and_connect_block;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -311,7 +308,6 @@ fn wire_lookup_uses_carried_header_hash() {
         Err(e) => panic!("prev change must stay a carried-hash mismatch, got {e}"),
         Ok(_) => panic!("prev change must not adopt the stored header hash"),
     }
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -320,7 +316,7 @@ fn stamp_does_not_bind_carried_fk_when_store_hash_differs() {
     use rbitcoin_query::accept_and_connect_block;
     use std::sync::atomic::Ordering;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -358,7 +354,6 @@ fn stamp_does_not_bind_carried_fk_when_store_hash_differs() {
     );
     assert!(q.store().headers.count() > n_headers);
     assert_ne!(stamped.metas[0].header_fk, genesis_fk);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -366,7 +361,7 @@ fn stamp_rejects_carried_header_length_mismatch() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_query::accept_and_connect_block;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -404,7 +399,6 @@ fn stamp_rejects_carried_header_length_mismatch() {
         Err(e) => panic!("one carried side must still be checked, got {e}"),
         Ok(_) => panic!("empty fks with a hash must fail the length check"),
     }
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 fn empty_header_rec() -> HeaderRecord {

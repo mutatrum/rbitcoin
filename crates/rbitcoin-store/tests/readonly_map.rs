@@ -1,15 +1,10 @@
+use crate::testutil::tmp;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::readonly_map::*;
 
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("romap");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
-
 #[test]
 fn map_prefix_excludes_file_tail() {
-    let dir = tmp();
+    let dir = tmp("romap");
     let path = dir.join("t.bin");
     let mut body = vec![0u8; 64];
     body[0..4].copy_from_slice(b"HEAD");
@@ -32,7 +27,7 @@ fn map_prefix_excludes_file_tail() {
 
 #[test]
 fn map_prefix_longer_than_file_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("romap");
     let path = dir.join("short.bin");
     std::fs::write(&path, b"abcd").unwrap();
     match ReadonlyMap::map_prefix(&path, 16) {

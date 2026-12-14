@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 #[test]
 fn need_any_valid_body_download_empty_and_missing_tip_child() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     assert!(
@@ -35,7 +35,6 @@ fn need_any_valid_body_download_empty_and_missing_tip_child() {
         need_any_valid_body_download(&st, &hub),
         "missing tip+1 must keep download open"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The height-index occupant opens the gate only while `hash_height` still
@@ -44,7 +43,7 @@ fn need_any_valid_body_download_empty_and_missing_tip_child() {
 /// so a competitor at that height is still seen.
 #[test]
 fn path_lo_occupant_needs_body_when_the_slot_still_matches() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let path_lo = hub.tip_height().unwrap().saturating_add(1);
@@ -112,7 +111,6 @@ fn path_lo_occupant_needs_body_when_the_slot_still_matches() {
     st.body.mark_missing(other);
     assert_eq!(path_lo_occupant_needs_body(&st, &hub, path_lo), None);
     assert!(need_path_lo_alt(&st, &hub, path_lo));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 pub(crate) fn h(n: u32) -> BlockHash {
@@ -277,7 +275,7 @@ pub(crate) fn tmp_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
 /// confirmed header there. A different confirmed block leaves it off the path.
 #[test]
 fn off_path_split_settles_against_the_confirmed_header() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let mut other = hub.tip_header().unwrap();
@@ -306,14 +304,13 @@ fn off_path_split_settles_against_the_confirmed_header() {
         st.slots[0].chain.left_path_by(&HashMap::new(), 0),
         "a different confirmed block leaves the peer off the path"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Headers are stored and the walk tip is ahead, but tip+1 is not planted.
 /// A linear extension is not a rewind, and the candidate stays unplanted.
 #[test]
 fn unplanted_linear_walk_is_not_a_rewind() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let first = rbitcoin_consensus::mine_empty_regtest(genesis, 1_500_070_100, 1);
@@ -336,12 +333,11 @@ fn unplanted_linear_walk_is_not_a_rewind() {
         st.ordered.is_empty(),
         "the linear candidate stays unplanted"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn download_gate_stops_getdata_when_tip_plus_one_unconfirmable() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
     plant_work_path(&mut st, 1, 20);
@@ -355,12 +351,11 @@ fn download_gate_stops_getdata_when_tip_plus_one_unconfirmable() {
         "gate must issue no getdata while tip+1 is unconfirmable; inflight={:?}",
         st.inflight.keys().collect::<Vec<_>>()
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn clear_inflight_add_peer_pop_need_and_tip_holes() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let mut st = IbdWorkState::new(vec![dummy_slot(0), dummy_slot(1)], None, Some(0));
     let hash = h(10);
     st.slots[0].in_flight.insert(hash);
@@ -404,13 +399,11 @@ fn clear_inflight_add_peer_pop_need_and_tip_holes() {
     let stats = LoopStats::default();
     let cfg = IbdConfig::for_test();
     assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn issue_batch_does_not_count_as_rx() {
-    let (dir, _hub) = tmp_hub();
+    let (_dir, _hub) = tmp_hub();
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
     st.slots[0].rate.progress_ms = 42;
     st.slots[0].rate.work_started_ms = 7;
@@ -443,7 +436,6 @@ fn issue_batch_does_not_count_as_rx() {
         rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled(&st.slots[0], 9_000 + 30_001, 30_000),
         "silence after the opening write still stalls"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Silence on an old on-wire request stays a stall after a later hash is
@@ -451,7 +443,7 @@ fn issue_batch_does_not_count_as_rx() {
 #[test]
 fn new_hash_on_a_busy_peer_does_not_refresh_stall() {
     use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
-    let (dir, _hub) = tmp_hub();
+    let (_dir, _hub) = tmp_hub();
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
     st.slots[0].in_flight.insert(h(1));
     st.slots[0].rate.progress_ms = 0;
@@ -478,7 +470,6 @@ fn new_hash_on_a_busy_peer_does_not_refresh_stall() {
     assert!(!issue_one(&mut st, 0, h(2), &mut room, &mut issued));
     assert_eq!(st.slots[0].getdata_wire.unwritten(), 0);
     assert_eq!(st.slots[0].getdata_wire.written_ms(), again);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Idle with nothing outstanding, then a queued ask, does not stall until
@@ -486,7 +477,7 @@ fn new_hash_on_a_busy_peer_does_not_refresh_stall() {
 #[test]
 fn queued_getdata_does_not_count_idle_time_before_the_write() {
     use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
-    let (dir, _hub) = tmp_hub();
+    let (_dir, _hub) = tmp_hub();
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
     st.slots[0].rate.progress_ms = 0;
     st.slots[0].rate.work_started_ms = 0;
@@ -504,7 +495,6 @@ fn queued_getdata_does_not_count_idle_time_before_the_write() {
         getdata_on_wire_stalled(&st.slots[0], now + 30_001, 30_000),
         "silence after the opening write still stalls"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Off-path getdata (mainnet 08:16:23: ordered empty, h2h=0, inflight=7)
@@ -512,7 +502,7 @@ fn queued_getdata_does_not_count_idle_time_before_the_write() {
 /// Speculative explore-need at an empty remainder is leftover — drop it.
 #[test]
 fn prune_off_path_inflight_drops_orphans_keeps_path_and_reorg() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
     assert!(st.ordered.is_empty());
@@ -547,8 +537,6 @@ fn prune_off_path_inflight_drops_orphans_keeps_path_and_reorg() {
         assert!(!st.slots[0].in_flight.contains(&hash));
     }
     assert_eq!(st.inflight.len(), 1, "orphans+explore dropped; path kept");
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -745,6 +733,41 @@ fn tip_gap_frontier_and_holes(hub: &ChainHub) {
     );
 }
 
+/// The main loop refills on the short period only for a peer an assign
+/// could fill.
+#[test]
+fn refill_starved_needs_work_room_and_a_fillable_idle_peer() {
+    let (slots, _wire) = wired_slots(2);
+    let mut st = IbdWorkState::new(slots, None, None);
+    assert!(!refill_starved(&st, 8), "nothing to download");
+    plant_work_path(&mut st, 1, 4);
+    assert!(refill_starved(&st, 8));
+
+    st.slots[0].track_insert(h(1));
+    inflight_add_peer(&mut st.inflight, h(1), 0);
+    assert!(refill_starved(&st, 8), "peer 1 is still idle");
+    assert!(!refill_starved(&st, 1), "the request window is full");
+
+    // An assign with room in the window left peer 1 idle (the header peer,
+    // or a peer without these blocks): it does not keep the short period on.
+    note_unfilled(&mut st, 8);
+    assert!(!refill_starved(&st, 8));
+    // A pass that ran into a full window leaves that mark in place.
+    note_unfilled(&mut st, 1);
+    assert!(!refill_starved(&st, 8));
+    // A later assign filled it. Once it drains it is starved again.
+    st.slots[1].track_insert(h(2));
+    note_unfilled(&mut st, 8);
+    st.slots[1].in_flight.clear();
+    assert!(refill_starved(&st, 8));
+    // An assign that ran into a full window did not try the idle peer.
+    note_unfilled(&mut st, 1);
+    assert!(refill_starved(&st, 8));
+
+    st.slots[1].pause_block_download(u64::MAX);
+    assert!(!refill_starved(&st, 8), "a paused peer takes no requests");
+}
+
 /// Tip+1 on one hub at genesis, raced by the same six peers across IBD
 /// restarts: when it is a fetch hole, who races it, which owner leaves the
 /// race, and that a peer is never asked for a hash twice. The same hub
@@ -754,7 +777,7 @@ fn tip_gap_frontier_and_holes(hub: &ChainHub) {
 fn ibd_cover_tip_holes() {
     use rbitcoin_ibd::ibd::peer_io::ibd_mono_ms;
     use rbitcoin_ibd::ibd::progress::claim_ready;
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(6);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -1210,8 +1233,6 @@ fn ibd_cover_tip_holes() {
             .is_none(),
         "a dead slot is not a free replacement for an unsampled owner"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tip-hole hash whose only holders are retired has no live getdata: the
@@ -1221,7 +1242,7 @@ fn ibd_cover_tip_holes() {
 #[test]
 #[allow(clippy::cognitive_complexity)] // one hub, many retire/re-ask arms
 fn ibd_cover_tip_holes_recovers_all_retired() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(4);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -1346,15 +1367,13 @@ fn ibd_cover_tip_holes_recovers_all_retired() {
         "the racerless hash fills up to the cap in one pass"
     );
     assert_eq!(st.inflight[&hole].holders(), TIP_HOLE_MAX_PEERS);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Four retired holders already meet the tip+1 cap. One fresh peer is asked.
 /// The next pass does not add another racer on top of that retired set.
 #[test]
 fn ibd_cover_tip_holes_retired_cap_stays_one_racer() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let n = TIP_HOLE_MAX_PEERS + 1;
     let (slots, mut wire) = wired_slots(n);
@@ -1396,8 +1415,6 @@ fn ibd_cover_tip_holes_retired_cap_stays_one_racer() {
         "a live racer closes the cap; retired holders still count"
     );
     assert_eq!(st.inflight[&hole].len(), 1);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Densify on one hub at genesis across IBD restarts: assign depth, the
@@ -1409,7 +1426,7 @@ fn assign_depth_densify_cache_and_early_exits() {
     use rbitcoin_ibd::ibd::dial::release_peer_block_work;
     use rbitcoin_ibd::ibd::peer_io::ibd_mono_ms;
     use rbitcoin_query::{soft_confirm_window_n, BQ_SOFT_FREE_BYTES};
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(3);
     let mut st = IbdWorkState::new(slots, None, Some(0));
@@ -1871,8 +1888,6 @@ fn assign_depth_densify_cache_and_early_exits() {
         !inflight_needs_racer(&live_and_retired),
         "a live holder plus a retired holder is not a racer"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Assign-stop charge is the max of the last 32 recorded bodies, capped
@@ -2007,7 +2022,7 @@ fn intake_reserve_charges_max_of_recent_bodies() {
 
 #[test]
 fn hostile_peer_session() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let four_mib = GETDATA_RESERVE_BYTES;
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
@@ -2050,8 +2065,6 @@ fn hostile_peer_session() {
         "queue already at the stop: no new getdata; inflight={:?}",
         st.inflight.keys().collect::<Vec<_>>()
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2060,7 +2073,7 @@ fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() 
         (7, AssignDepth::Critical),
         (rbitcoin_query::TIP_HOLE_MIN_AHEAD_BLOCKS, AssignDepth::Full),
     ] {
-        let (dir, hub) = tmp_hub();
+        let (_dir, hub) = tmp_hub();
         hub.ensure_genesis().unwrap();
         let (slots, mut wire) = wired_slots(2);
         let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2105,7 +2118,6 @@ fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() 
         );
         drop(st);
         drop(hub);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2113,7 +2125,7 @@ fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() 
 /// cursor has moved past it. A holder whose peer is gone does not cover it.
 #[test]
 fn tip_hole_in_front_of_queued_bodies_is_requested() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(2);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2148,15 +2160,13 @@ fn tip_hole_in_front_of_queued_bodies_is_requested() {
         "a gone holder does not cover the hole; inflight={:?}",
         st.inflight.get(&h(1)).map(|req| req.racing_set())
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Stuck-gate age is closed at 30s and open one nanosecond before.
 /// A young stuck confirm still prunes off-path getdata.
 #[test]
 fn download_gate_closes_at_thirty_seconds() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let now = Instant::now();
@@ -2195,13 +2205,12 @@ fn download_gate_closes_at_thirty_seconds() {
         !st.inflight.contains_key(&orphan),
         "a young gate still drops off-path getdata"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Archived tip+1 and a confirmed reorg hash are already in hand.
 #[test]
 fn archived_tip_and_confirmed_reorg_need_no_download() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let tip1 = hub.tip_height().unwrap().saturating_add(1);
@@ -2219,13 +2228,12 @@ fn archived_tip_and_confirmed_reorg_need_no_download() {
         !need_any_valid_body_download(&st, &hub),
         "archived tip+1 and a confirmed reorg hash do not open download"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Stale pending expires only inside the tip batch, including both ends.
 #[test]
 fn stale_pending_expires_only_inside_the_tip_batch() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, _wire) = wired_slots(1);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2265,14 +2273,13 @@ fn stale_pending_expires_only_inside_the_tip_batch() {
         st.body.is_pending(&low),
         "a height at the tip stays pending"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// One alive header-timeout peer is not retired. A racing tip does not
 /// retire its timeout owner before the race.
 #[test]
 fn header_timeout_retire_is_not_a_solo_or_racing_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, _wire) = wired_slots(1);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2321,14 +2328,13 @@ fn header_timeout_retire_is_not_a_solo_or_racing_tip() {
         st.inflight[&h(1)].is_racing(0),
         "a racing tip does not retire the timeout owner first"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two archived tip holes count as two getdatas. A pre-hole with no owner
 /// counts as two racers. Two reorg hashes go to two peers.
 #[test]
 fn assign_counts_each_getdata_and_rotates_reorg_peers() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let stats = LoopStats::default();
     let mut cfg = IbdConfig::for_test();
@@ -2374,14 +2380,13 @@ fn assign_counts_each_getdata_and_rotates_reorg_peers() {
     assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
     assert_eq!(stats.assign_issued.load(Ordering::Relaxed), 2);
     assert!(st.inflight[&a].is_racing(0) && st.inflight[&b].is_racing(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The densify cursor resets only when the tip moves backward, and a
 /// cached ready prefix is not walked again while the tip stays put.
 #[test]
 fn densify_cursor_resets_only_when_the_tip_shrinks() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(1);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2416,14 +2421,13 @@ fn densify_cursor_resets_only_when_the_tip_shrinks() {
         st.inflight.contains_key(&h(33)),
         "a lower tip pulls the cursor back to the first missing height"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Band cap is one hash. An empty height does not advance the cursor.
 /// `lo > hi` is an empty band.
 #[test]
 fn collect_band_cap_and_empty_height() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     assert!(
@@ -2456,14 +2460,13 @@ fn collect_band_cap_and_empty_height() {
         st.densify_scan_lo, 11,
         "the cursor stops on the height with no header"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A rejected height is not the pre-hole. Consensus-invalid, with the hash
 /// still missing, is not a densify need.
 #[test]
 fn rejected_height_is_not_a_pre_hole_or_densify_need() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     plant_work_path(&mut st, 1, 2);
@@ -2476,13 +2479,12 @@ fn rejected_height_is_not_a_pre_hole_or_densify_need() {
         need_hash_at(&mut st, &hub, 2, 8).is_none(),
         "consensus-invalid is not a densify need"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A body the confirm engine still holds is not demoted.
 #[test]
 fn held_pending_is_not_demoted() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
     let hash = h(7);
@@ -2490,7 +2492,6 @@ fn held_pending_is_not_demoted() {
     demote_zombie_pending_for_fetch(&mut body, &hub, hash, Some(1), true);
     assert!(body.is_pending(&hash));
     assert!(!body.is_missing(&hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Same rate: the peer with the empty queue is asked first.
@@ -2512,7 +2513,7 @@ fn tip_hole_rank_uses_that_peers_queue() {
 /// A dead slow owner does not earn an extra pre-hole racer.
 #[test]
 fn dead_slow_owner_is_not_an_extra_racer() {
-    let (dir, _hub) = tmp_hub();
+    let (_dir, _hub) = tmp_hub();
     let mut slow = dummy_slot(0);
     slow.alive = false;
     seed_ewma(&mut slow, 100_000);
@@ -2525,13 +2526,12 @@ fn dead_slow_owner_is_not_an_extra_racer() {
         !pre_hole_should_extra_racer(&st, hash, &[1]),
         "a dead owner's rate does not open a second racer"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A dead hung owner is not stolen. A sole streaming owner is not dropped.
 #[test]
 fn dead_hung_owner_stays_and_sole_streamer_is_kept() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, _wire) = wired_slots(2);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2568,14 +2568,13 @@ fn dead_hung_owner_stays_and_sole_streamer_is_kept() {
         None,
         "the only streaming peer is not dropped"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// An empty alive list does not re-ask. A covered hole does not stop the
 /// next hole. A dead retired owner is not re-asked.
 #[test]
 fn cover_keeps_later_holes_and_skips_dead_retired() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, _wire) = wired_slots(2);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -2620,5 +2619,4 @@ fn cover_keeps_later_holes_and_skips_dead_retired() {
         st.inflight.contains_key(&next),
         "a hole that already has an owner does not stop the next one"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }

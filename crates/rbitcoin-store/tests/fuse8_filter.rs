@@ -1,11 +1,7 @@
+use crate::testutil::tmp;
 use rbitcoin_store::binary_fuse8::{BinaryFuse8, Fingerprints};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::fuse8_filter::*;
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("fuse8");
-    let _ = std::fs::create_dir_all(&p);
-    p
-}
 
 #[test]
 fn fuse8_segment_count_must_be_a_multiple_of_segment_length() {
@@ -29,7 +25,7 @@ fn fuse8_segment_count_must_be_a_multiple_of_segment_length() {
         Ok(_) => panic!("segment count 0 was accepted"),
         Err(other) => panic!("{other}"),
     }
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("geom.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -107,7 +103,7 @@ fn decode_body(payload: &[u8]) -> Result<BinaryFuse8, StoreError> {
 
 #[test]
 fn empty_fuse_file_is_corrupt_empty() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("empty.fuse8");
     std::fs::write(&path, b"").unwrap();
     match SealedFuse8::read_from(&path) {
@@ -126,7 +122,7 @@ fn no_false_negatives_and_roundtrip() {
     for &k in &keys {
         assert!(f.contains(k), "FN on {k}");
     }
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("seg.fuse8");
     f.write_to(&path).unwrap();
     let f2 = SealedFuse8::read_from(&path).unwrap();
@@ -148,7 +144,7 @@ fn empty_build_and_bad_header_errors() {
     let _ = empty.contains(0);
     assert!(empty.fingerprint_bytes() > 0);
 
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("bad.fuse8");
     std::fs::write(
         &path,
@@ -166,7 +162,7 @@ fn empty_build_and_bad_header_errors() {
 
 #[test]
 fn v2_unreadable_body_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("badv2.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -182,7 +178,7 @@ fn v2_unreadable_body_is_corrupt() {
 
 #[test]
 fn fuse8_wrapped_body_length_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("wrap.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -266,7 +262,7 @@ fn fuse_key_from_mixed_xors_quarters() {
 
 #[test]
 fn roundtrip_v2_write_read_and_fingerprint_bytes() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("rt.fuse8");
     let gate = SealedFuse8::build(&[10u64, 20, 30, 40, 50]).unwrap();
     assert!(gate.fingerprint_bytes() > 0);
@@ -284,7 +280,7 @@ fn roundtrip_v2_write_read_and_fingerprint_bytes() {
 
 #[test]
 fn open_unknown_version_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("v99.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&99u32.to_le_bytes());
@@ -323,4 +319,42 @@ fn v2_geometry_reads_each_fixed_field() {
         Ok(_) => panic!("short payload decoded"),
         Err(err) => panic!("{err}"),
     }
+}
+
+#[test]
+fn write_to_matches_v2_header_plus_encode_body() {
+    let dir = tmp("fuse8-exact");
+    let path = dir.join("exact.fuse8");
+    let keys: Vec<u64> = (1..=500u64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    let gate = SealedFuse8::build(&keys).unwrap();
+    gate.write_to(&path).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let body = encode_body(&gate.filter);
+    let mut expected = Vec::with_capacity(16 + body.len());
+    expected.extend_from_slice(MAGIC);
+    expected.extend_from_slice(&VERSION_V2.to_le_bytes());
+    expected.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    expected.extend_from_slice(&body);
+    assert_eq!(on_disk, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_to_refuses_mapped_fingerprints() {
+    let dir = tmp("fuse8-mapped-write");
+    let path = dir.join("seg.fuse8");
+    let other = dir.join("copy.fuse8");
+    SealedFuse8::build(&[1u64, 2, 3])
+        .unwrap()
+        .write_to(&path)
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mapped = SealedFuse8::read_from(&path).unwrap();
+    assert!(mapped.write_to(&other).is_err());
+    assert!(mapped.write_to(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(SealedFuse8::read_from(&path).unwrap().contains(2));
+    let _ = std::fs::remove_dir_all(&dir);
 }

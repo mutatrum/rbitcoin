@@ -164,8 +164,22 @@ impl SealedTip {
 pub enum TipFlush {
     #[default]
     Idle,
+    /// Committed batches no barrier has covered yet. IBD starts one barrier
+    /// per [`Query::IBD_TIP_SEAL_PERIOD`], not one per batch.
+    Owed,
     Running(InflightFlush),
     Failed,
+}
+
+/// Run the IBD barrier and note when it finished: [`Query::flush_tip`] paces
+/// the next one from there.
+fn seal_tip(
+    store: &Store,
+    sealed: &std::sync::Mutex<Option<std::time::Instant>>,
+) -> Result<Option<Height>, StoreError> {
+    let landed = store.flush_class_c_tip()?;
+    *sealed.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    Ok(landed)
 }
 
 pub struct InflightFlush {
@@ -189,6 +203,8 @@ pub struct TipFlushJob {
 pub struct TipFlushWorker {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<TipFlushJob>>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// When the last IBD barrier finished, on this thread or inline.
+    sealed: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// Live threads of this worker. A second spawn would leave this above one.
     #[cfg(debug_assertions)]
     alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -208,6 +224,7 @@ impl Default for TipFlushWorker {
         Self {
             tx: std::sync::Mutex::new(None),
             thread: std::sync::Mutex::new(None),
+            sealed: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(debug_assertions)]
             alive: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -272,8 +289,10 @@ impl Query {
         let expected = self.read_height_index(|index| index.tip);
         let start = match expected {
             None => {
-                if rows.len() == 1 && height == 0 {
-                    let _ = self.extend_height_index(rows, 0, None, false);
+                if rows.len() == 1 {
+                    if height == 0 {
+                        let _ = self.extend_height_index(rows, 0, None, false);
+                    }
                 }
                 return;
             }
@@ -301,15 +320,59 @@ impl Query {
     }
 
     /// Block until the in-flight tip flush or disconnect releases the commit,
-    /// then join an IBD tip flush that is still running.
+    /// then join an IBD tip flush that is still running and seal an owed one.
     pub fn lock_tip_commit(&self) -> Result<std::sync::MutexGuard<'_, ()>, QueryError> {
         let commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
         self.join_tip_flush()?;
         Ok(commit)
     }
 
+    /// [`Self::lock_tip_commit`] for a confirm batch. A paced IBD batch
+    /// leaves an owed barrier owed: its own [`Self::flush_tip`] decides.
+    fn lock_batch_commit(&self) -> Result<std::sync::MutexGuard<'_, ()>, QueryError> {
+        let commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
+        if !(self.tip_flush_owed() && self.paces_tip_flush()?) {
+            self.join_tip_flush()?;
+        }
+        Ok(commit)
+    }
+
+    fn tip_flush_owed(&self) -> bool {
+        matches!(
+            &*self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()),
+            TipFlush::Owed
+        )
+    }
+
+    /// An IBD batch that commits less than this long after the last tip
+    /// barrier finished leaves its barrier owed. A kill loses the batches
+    /// committed since that barrier, and restart downloads them again.
+    pub const IBD_TIP_SEAL_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A batch may leave its barrier owed only while the confirm writer is
+    /// attached (it seals when it idles or exits) and every barrier table is
+    /// a RAM image, so the unsealed commits have written nothing to disk.
+    /// Seqsigwit prune keeps its window below the sealed tip and is not paced.
+    fn paces_tip_flush(&self) -> Result<bool, QueryError> {
+        Ok(!self.index_mode()?.is_tip()
+            && self.confirm_write_attached()
+            && !self.prune_seqsigwit()
+            && self.store.class_c_in_ram())
+    }
+
+    /// Run the barrier that paced batches left owed. The confirm writer
+    /// calls this when it has no batch to write, and when it exits.
+    pub fn seal_owed_tip(&self) -> Result<(), QueryError> {
+        let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.tip_flush_owed() {
+            return Ok(());
+        }
+        self.join_tip_flush()
+    }
+
     /// `None` while a confirm flush or disconnect holds the commit, while an
-    /// IBD tip flush is still running, or after one failed.
+    /// IBD tip flush is still running or owed (this starts the owed one), or
+    /// after one failed.
     /// Rewind uses this so the orchestration task does not wait on that disk.
     pub fn try_lock_tip_commit(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         let commit = match self.tip_commit.try_lock() {
@@ -324,22 +387,28 @@ impl Query {
         if running {
             return None;
         }
+        if self.tip_flush_owed() {
+            let _ = self.spawn_tip_flush();
+            return None;
+        }
         if self.join_tip_flush().is_err() {
             return None;
         }
         Some(commit)
     }
 
-    /// Wait for the IBD tip barrier. Its failure sticks: a failed `fsync` is
-    /// not retried, so every later commit fails until restart.
+    /// Wait for the IBD tip barrier, or run the one that is owed. Its failure
+    /// sticks: a failed `fsync` is not retried, so every later commit fails
+    /// until restart.
     pub fn join_tip_flush(&self) -> Result<(), QueryError> {
         let mut state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
-        let joined = match std::mem::take(&mut *state) {
+        let flushed = match std::mem::take(&mut *state) {
             TipFlush::Idle => return Ok(()),
             TipFlush::Failed => Err(StoreError::io(
                 self.store.path(),
                 std::io::Error::other("an earlier IBD tip flush failed; restart the node"),
             )),
+            TipFlush::Owed => seal_tip(&self.store, &self.tip_flush_worker.sealed),
             TipFlush::Running(flush) => {
                 #[cfg(debug_assertions)]
                 self.note_tip_commit_blocked();
@@ -352,34 +421,47 @@ impl Query {
                     &self.confirm_stats().write_tip_flush_wait_ns,
                     t.elapsed().as_nanos() as u64,
                 );
-                match r {
-                    Ok(Some(h)) => {
-                        self.sealed_tip.landed(h);
-                        Ok(())
-                    }
-                    Ok(None) => Ok(()),
-                    Err(e) => Err(e),
-                }
+                r
             }
         };
-        if joined.is_err() {
-            *state = TipFlush::Failed;
+        match flushed {
+            Ok(landed) => {
+                if let Some(h) = landed {
+                    self.sealed_tip.landed(h);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                *state = TipFlush::Failed;
+                Err(e)
+            }
         }
-        joined
     }
 
     /// L2 write-behind barrier: the complete-or-fail Class C image to disk.
     /// Tip mode returns after it. IBD returns before it and may dequeue the
-    /// RAM body queue: a kill then loses at most one more batch to download
-    /// again. Returns the last sealed tip. IBD returns that height while
-    /// this batch's flush is still running. Seqsigwit prune keeps its window
-    /// below that tip.
+    /// RAM body queue, and a paced batch ([`Self::paces_tip_flush`]) leaves
+    /// it owed while the last barrier finished less than
+    /// [`Self::IBD_TIP_SEAL_PERIOD`] ago: a kill then loses the unsealed
+    /// batches to download again. Returns the last sealed tip. Seqsigwit
+    /// prune keeps its window below that tip.
     #[doc(hidden)]
     pub fn flush_tip(&self, before: Option<Height>) -> Result<Option<Height>, QueryError> {
         self.require_pruned_keep_spills()?;
         if self.index_mode()?.is_tip() {
             let landed = self.store.flush_class_c_tip()?;
             return Ok(self.sealed_tip.for_prune(before, landed));
+        }
+        let sealed = *self
+            .tip_flush_worker
+            .sealed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sealed.is_some_and(|at| at.elapsed() < Self::IBD_TIP_SEAL_PERIOD)
+            && self.paces_tip_flush()?
+        {
+            *self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()) = TipFlush::Owed;
+            return Ok(self.sealed_tip.for_prune(before, None));
         }
         self.spawn_tip_flush()?;
         Ok(self.sealed_tip.for_prune(before, None))
@@ -422,7 +504,8 @@ impl Query {
     fn flush_tip_inline(&self, why: &str) -> Result<(), QueryError> {
         rbitcoin_log::warn!("store: no IBD tip flush thread ({why}); flushing inline");
         let mut state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
-        match self.store.flush_class_c_tip() {
+        *state = TipFlush::Idle;
+        match seal_tip(&self.store, &self.tip_flush_worker.sealed) {
             Ok(Some(h)) => {
                 self.sealed_tip.landed(h);
                 Ok(())
@@ -453,6 +536,7 @@ impl Query {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let store = Arc::clone(&self.store);
+        let sealed = Arc::clone(&self.tip_flush_worker.sealed);
         #[cfg(debug_assertions)]
         let hold = Arc::clone(&self.tip_flush_hold);
         #[cfg(debug_assertions)]
@@ -477,7 +561,7 @@ impl Query {
                     // Pause after the flush excludes stores, not before it starts.
                     #[cfg(debug_assertions)]
                     rbitcoin_store::bind_tip_flush_hold(Some(Arc::clone(&hold)));
-                    let result = store.flush_class_c_tip();
+                    let result = seal_tip(&store, &sealed);
                     #[cfg(debug_assertions)]
                     rbitcoin_store::bind_tip_flush_hold(None);
                     let _ = job.reply.send(result);
@@ -822,7 +906,7 @@ impl Query {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let commit = self.lock_tip_commit()?;
+        let commit = self.lock_batch_commit()?;
         let durable_before = self.tip_height();
         if let Some(fk) = self.check_run_extends_tip(items)? {
             // Already confirmed. Do not apply Class C again. A missing spill
@@ -1540,8 +1624,11 @@ impl Query {
         let _ = self.on_load_pack();
         if let Some(new_tip) = self.tip_height() {
             let (_, rec) = self
-                .header_at_height(new_tip)?
-                .ok_or(StoreError::Corrupt("disconnect left a tip with no header"))?;
+                .header_at_height(new_tip)
+                .and_then(|row| {
+                    row.ok_or(StoreError::Corrupt("disconnect left a tip with no header"))
+                })
+                .inspect_err(|_| self.clear_published_tip())?;
             self.publish_confirmed_tip(new_tip.0, rec.hash);
             let _ = self.ensure_height_by_hash_index(new_tip);
         } else {
@@ -1723,6 +1810,26 @@ impl Query {
         if let Err(e) = self.persist_dirty_seqsigwit_pins() {
             rbitcoin_log::warn!(
                 "seqsigwit: disconnect at height {} left the pin sidecar dirty ({e})",
+                height.0
+            );
+        }
+        // Cap and sample the tip before the view drops. A checkpoint
+        // waiting on this view would otherwise freeze the old tip, and
+        // a reconnect can raise the ring before this write takes the
+        // delta writer. The write is after the view: the checkpoint
+        // holds that writer and then this view. The newest ring tip
+        // has to fall to the sampled height, or a copy of this
+        // directory paired with a later marker skips replacement
+        // spends at or below the old tip. A failed write leaves the
+        // tip high until a filter runs while the chain is still below
+        // it. Failing this disconnect would drop transactions the
+        // reorg caller already read.
+        self.store.cap_spend_sealed_tip();
+        let ring_tip = self.tip_height().map_or(0, |h| h.0);
+        drop(_utxo_view);
+        if let Err(e) = self.store.lower_spend_ring_tip(ring_tip) {
+            rbitcoin_log::warn!(
+                "spend delta: disconnect at height {} left the ring tip unchanged ({e})",
                 height.0
             );
         }

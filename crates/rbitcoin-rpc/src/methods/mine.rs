@@ -6,9 +6,9 @@ use bitcoin::hashes::Hash;
 use bitcoin::key::PublicKey;
 use bitcoin::script::Builder;
 use bitcoin::{Address, Block, BlockHash, Network as BtcNetwork, ScriptBuf, Transaction, Txid};
+use rbitcoin_consensus::versionbits::ThresholdState;
 use rbitcoin_net::Selected;
 use rbitcoin_primitives::{Height, Network};
-use rbitcoin_query::ThresholdState;
 
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -30,13 +30,18 @@ pub fn allow_local_miner(ctx: &RpcContext) -> bool {
     if ctx.network == Network::Regtest {
         return true;
     }
-    ctx.network == Network::Signet
-        && ctx.chain.as_ref().is_some_and(|c| {
+    let mut op_true_signet = false;
+    if ctx.network == Network::Signet {
+        if ctx.chain.as_ref().is_some_and(|c| {
             c.params
                 .signet_challenge
                 .as_ref()
                 .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE])
-        })
+        }) {
+            op_true_signet = true;
+        }
+    }
+    op_true_signet
 }
 
 pub fn require_regtest_miner<'a>(
@@ -686,7 +691,7 @@ pub(crate) fn getblocktemplate(ctx: &RpcContext, params: &RpcParams) -> Result<V
             return Err(rpc_error(ERR_CLIENT_NOT_CONNECTED, "Shutting down"));
         }
     }
-    let params = gbt_params(ctx);
+    let params = super::ctx_params(ctx);
     if params.signet_challenge.is_some() && !rules.contains(&"signet") {
         return Err(rpc_error(ERR_INVALID_PARAMETER, SIGNET_RULE_REQUIRED));
     }
@@ -885,13 +890,6 @@ fn next_block(
     })
 }
 
-fn gbt_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
-    ctx.chain
-        .as_ref()
-        .map(|c| c.params.clone())
-        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
-}
-
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct GbtRenderWait {
@@ -986,7 +984,7 @@ struct GbtSketch {
     params: rbitcoin_consensus::ChainParams,
     pre_segwit: bool,
     legacy_scale: u64,
-    testdummy: Option<rbitcoin_query::DeploymentState>,
+    deployments: Vec<rbitcoin_query::DeploymentState>,
     mintime: u32,
     curtime: u32,
     bits: u32,
@@ -1005,12 +1003,12 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         .map(|m| m.template_updates() as u32)
         .unwrap_or(0);
     let next_h = tip_h.saturating_add(1);
-    let params = gbt_params(ctx);
+    let params = super::ctx_params(ctx);
     let pre_segwit = next_h < params.segwit_height();
     let legacy_scale = if pre_segwit { 4 } else { 1 };
-    let testdummy = ctx
+    let deployments = ctx
         .query
-        .testdummy_state(&params, Height(tip_h))
+        .deployment_states(&params, Height(tip_h), &parse_hash32_display(&prev_hex)?)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     let NextBlock {
         mintime,
@@ -1030,7 +1028,7 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         params,
         pre_segwit,
         legacy_scale,
-        testdummy,
+        deployments,
         mintime,
         curtime,
         bits,
@@ -1055,7 +1053,7 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
         params,
         pre_segwit,
         legacy_scale,
-        testdummy,
+        deployments,
         mintime,
         curtime,
         bits,
@@ -1108,19 +1106,19 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let mut version = ctx
         .chain
         .as_ref()
-        .map(|c| c.gbt_block_version(testdummy))
-        .unwrap_or_else(|| rbitcoin_query::compute_block_version(testdummy));
-    if let Some(d) = testdummy {
+        .map(|c| c.gbt_block_version(&deployments))
+        .unwrap_or_else(|| rbitcoin_query::compute_block_version(&deployments));
+    for d in &deployments {
         match d.state {
             ThresholdState::Started => {
-                vbavailable.insert("testdummy".into(), json!(d.bit));
+                vbavailable.insert(d.id.name().into(), json!(d.bit));
             }
             ThresholdState::LockedIn => {
                 version |= 1 << d.bit;
-                vbavailable.insert("testdummy".into(), json!(d.bit));
+                vbavailable.insert(d.id.name().into(), json!(d.bit));
             }
-            ThresholdState::Active => rules.push("testdummy"),
-            ThresholdState::Defined => {}
+            ThresholdState::Active => rules.push(d.id.name()),
+            ThresholdState::Defined | ThresholdState::Failed => {}
         }
     }
     let mut template = json!({
@@ -1283,7 +1281,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         let (tip, rec) = tip_header(ctx)?;
         #[cfg(debug_assertions)]
         at(MininginfoPoint::BeforeNext);
-        let next = next_block(ctx, &gbt_params(ctx), tip.0, rec.bits)?;
+        let next = next_block(ctx, &super::ctx_params(ctx), tip.0, rec.bits)?;
         let hashps = network_hash_ps(ctx, 120, i64::from(tip.0)).unwrap_or(0.0);
         #[cfg(debug_assertions)]
         at(MininginfoPoint::BeforeRecheck);
@@ -1410,7 +1408,9 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
     if tip == 0 {
         return Ok(0.0);
     }
-    let end = if height < 0 || (height as u32) > tip {
+    let end = if height < 0 {
+        tip
+    } else if (height as u32) > tip {
         tip
     } else {
         height as u32
@@ -1448,7 +1448,10 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
         min_time = min_time.min(t);
         max_time = max_time.max(t);
     }
-    if min_time == u32::MAX || min_time == max_time {
+    if min_time == u32::MAX {
+        return Ok(0.0);
+    }
+    if min_time == max_time {
         return Ok(0.0);
     }
     let work = work_to_f64(work_through(ctx, end)) - work_to_f64(work_through(ctx, start));
@@ -1576,15 +1579,21 @@ pub fn finish_submit(
         Ok(AcceptOutcome::IgnoredWeaker) if already_held => SubmitBlockOutcome::Duplicate,
         Ok(AcceptOutcome::IgnoredWeaker) => SubmitBlockOutcome::IgnoredWeaker,
         Err(rbitcoin_net::NetError::Cancelled) => SubmitBlockOutcome::IgnoredWeaker,
+        Err(rbitcoin_net::NetError::CatchUpOwnsChain) => SubmitBlockOutcome::Warmup,
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
-            if submit_reason_sticks(hub, block, &reason)
-                && !(hub.query.trust_peer()
-                    && rbitcoin_net::chain::accept_err_is_warn_and_apply(&e))
-            {
-                hub.note_invalid_block(hash);
-                let _ = hub.ensure_header(&block.header);
+            if submit_reason_sticks(hub, block, &reason) {
+                let mut apply = true;
+                if hub.query.trust_peer() {
+                    if rbitcoin_net::chain::accept_err_is_warn_and_apply(&e) {
+                        apply = false;
+                    }
+                }
+                if apply {
+                    hub.note_invalid_block(hash);
+                    let _ = hub.ensure_header(&block.header);
+                }
             }
             SubmitBlockOutcome::Rejected(reason)
         }
@@ -1598,6 +1607,10 @@ fn submit_outcome_json(outcome: SubmitBlockOutcome) -> Result<Value, Value> {
         SubmitBlockOutcome::IgnoredWeaker => Ok(json!("inconclusive")),
         SubmitBlockOutcome::Rejected(reason) => Ok(json!(reason)),
         SubmitBlockOutcome::Error(msg) => Err(rpc_error(ERR_VERIFY_ERROR, msg)),
+        SubmitBlockOutcome::Warmup => Err(rpc_error(
+            ERR_IN_WARMUP,
+            rbitcoin_net::NetError::CatchUpOwnsChain.to_string(),
+        )),
     }
 }
 
@@ -1711,13 +1724,21 @@ pub fn confirmed_parents_of(
 /// time stay retryable. A warn-and-apply fault stays retryable while
 /// `--trust-peer` is on. `bad-diffbits` sticks.
 fn submit_reason_sticks(hub: &rbitcoin_net::ChainHub, block: &Block, reason: &str) -> bool {
-    !submit_reason_is_mutated(block, reason)
+    let prefix = !submit_reason_is_mutated(block, reason)
         && reason != "high-hash"
         && reason != "prev-blk-not-found"
         && reason != "bad-prevblk"
         && reason != "time-too-new"
-        && reason != "time-too-old"
-        && !(hub.query.trust_peer() && rbitcoin_consensus::reason_is_warn_and_apply(reason))
+        && reason != "time-too-old";
+    if prefix {
+        if hub.query.trust_peer() {
+            if rbitcoin_consensus::reason_is_warn_and_apply(reason) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Witness and merkle bytes are not the block hash. Caching them drops the
@@ -1842,8 +1863,10 @@ fn tx_reject_on_tip(
             }
             // Same-block coinbase is immature. Core reports that before
             // `bad-txns-in-belowout`.
-            if op.txid == txids[0] && created.contains_key(&op) {
-                return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
+            if op.txid == txids[0] {
+                if created.contains_key(&op) {
+                    return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
+                }
             }
             let txout = if let Some(o) = created.get(&op) {
                 o.clone()
@@ -1901,10 +1924,22 @@ pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
     let s = e.to_string();
     let s = s.strip_prefix("consensus: ").unwrap_or(s.as_str());
     let s = s.strip_prefix("protocol: ").unwrap_or(s);
-    if s.contains("unknown parent") || s.contains("BadPrev") || s.contains("unexpected previous") {
+    if s.contains("unknown parent") {
         return "prev-blk-not-found".into();
     }
-    if s.contains("pow invalid") || s.contains("InvalidPow") || s.contains("high-hash") {
+    if s.contains("BadPrev") {
+        return "prev-blk-not-found".into();
+    }
+    if s.contains("unexpected previous") {
+        return "prev-blk-not-found".into();
+    }
+    if s.contains("pow invalid") {
+        return "high-hash".into();
+    }
+    if s.contains("InvalidPow") {
+        return "high-hash".into();
+    }
+    if s.contains("high-hash") {
         return "high-hash".into();
     }
     for needle in [
@@ -1990,25 +2025,34 @@ pub fn decode_package_tx_hex(hex: &str) -> Result<Transaction, Value> {
     })
 }
 
+/// Core `TxToUniv` `include_hex`: `decoderawtransaction` omits the top-level
+/// `hex`, the other verbose tx objects print it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxHex {
+    Print,
+    Omit,
+}
+
 pub fn tx_to_json(
     tx: &Transaction,
     txid: Option<&[u8; 32]>,
     extra: Option<Value>,
     network: BtcNetwork,
+    hex: TxHex,
 ) -> Value {
-    let raw = bitcoin::consensus::encode::serialize(tx);
+    let raw = rbitcoin_consensus::wire::encode_tx(tx);
+    let weight = tx.base_size() * (bitcoin::constants::WITNESS_SCALE_FACTOR - 1) + raw.len();
     let txid_bytes = match txid {
         Some(id) => *id,
         None => tx.compute_txid().to_byte_array(),
     };
     let txid_hex = hash_hex_display(&txid_bytes);
     let mut vin = Vec::new();
-    for (i, inp) in tx.input.iter().enumerate() {
+    for inp in &tx.input {
         let mut row = if tx.is_coinbase() {
             json!({
                 "coinbase": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         } else {
             json!({
@@ -2019,7 +2063,6 @@ pub fn tx_to_json(
                     "hex": rbitcoin_primitives::hex_encode(inp.script_sig.as_bytes() ),
                 },
                 "sequence": inp.sequence.to_consensus_u32(),
-                "n": i,
             })
         };
         // Core keeps a segwit coinbase's witness reserved value here too.
@@ -2048,15 +2091,17 @@ pub fn tx_to_json(
     let mut obj = json!({
         "txid": txid_hex,
         "hash": hash_hex_display(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
-        "version": tx.version.0,
+        "version": tx.version.0 as u32,
         "size": raw.len(),
-        "vsize": tx.vsize(),
-        "weight": tx.weight().to_wu(),
+        "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight as u64),
+        "weight": weight,
         "locktime": tx.lock_time.to_consensus_u32(),
         "vin": vin,
         "vout": vout,
-        "hex": rbitcoin_primitives::hex_encode(&raw),
     });
+    if hex == TxHex::Print {
+        obj["hex"] = json!(rbitcoin_primitives::hex_encode(&raw));
+    }
     if let Some(Value::Object(m)) = extra {
         if let Some(o) = obj.as_object_mut() {
             for (k, v) in m {

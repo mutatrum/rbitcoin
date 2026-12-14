@@ -28,6 +28,7 @@ use bitcoin::BlockHash;
 use bitcoin::CompactTarget;
 use bitcoin::Work;
 use rbitcoin_net::chain::ChainHub;
+use rbitcoin_net::most_work::saturating_add_work;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -449,7 +450,7 @@ pub fn load_origin(hub: &ChainHub, input: &OriginInput) -> OriginLoaded {
             if invalid.contains(next) {
                 report_epoch = None;
             }
-            work = work + hdr.work();
+            work = saturating_add_work(work, hdr.work());
             if input.milestone_height == *next_h {
                 let mut latch = WalkTip {
                     height: *next_h,
@@ -654,6 +655,20 @@ pub fn wants_lookahead(st: &IbdWorkState) -> bool {
     st.slots
         .iter()
         .any(|s| s.alive && s.peer_height > tip && !st.header_walk.walk_quiet.contains(&s.id))
+}
+
+/// The walk stands at genesis and a live peer has not yet answered headers
+/// there. A version `start_height` of 0 is the peer's claim at connect, not
+/// its chain, so at genesis every live peer is asked before IBD can end.
+#[doc(hidden)]
+pub fn genesis_peer_unconfirmed(st: &IbdWorkState) -> bool {
+    st.header_walk.origin
+        && st.header_walk.tip_height() == 0
+        && st.slots.iter().any(|s| {
+            s.alive
+                && !st.header_walk.walk_quiet.contains(&s.id)
+                && !st.empty_header_peers.contains(&s.id)
+        })
 }
 
 /// The proven walk is at or below the confirmed tip, and every connected
@@ -1080,7 +1095,7 @@ pub fn header_poll(st: &IbdWorkState, poll: HeaderPollIn) -> HeaderPoll {
         return HeaderPoll::Wait;
     }
     if poll.live == 0 {
-        return if poll.fan == 0 && !walk_ahead_of_stored(st) {
+        return if poll.fan == 0 && !walk_ahead_of_stored(st) && !genesis_peer_unconfirmed(st) {
             HeaderPoll::LatchDone
         } else {
             HeaderPoll::Ask
@@ -1672,7 +1687,7 @@ fn chain_work_after(parent: Work, headers: &[Header]) -> Work {
         if hdr.prev_blockhash != link {
             break;
         }
-        work = work + hdr.work();
+        work = saturating_add_work(work, hdr.work());
         link = hdr.block_hash();
     }
     work
@@ -1721,7 +1736,7 @@ pub fn push_header(tip: &mut WalkTip, hub: &ChainHub, hdr: &Header) -> bool {
     if hdr.prev_blockhash != cur {
         return false;
     }
-    tip.work = tip.work + hdr.work();
+    tip.work = saturating_add_work(tip.work, hdr.work());
     let next = wide_height(tip.height_wide, tip.height).saturating_add(1);
     tip.height_wide = next;
     tip.height = u32::try_from(next).unwrap_or(u32::MAX);
@@ -2219,7 +2234,7 @@ pub fn fold_stored_anchor(
         if hdr.prev_blockhash != prev {
             return None;
         }
-        work = work + hdr.work();
+        work = saturating_add_work(work, hdr.work());
         note_period_snap(&mut diff, hub, hdr, h);
         note_full_diff_snap(&mut diff, hub, &hdr, h);
         prev = next;
@@ -3030,6 +3045,7 @@ pub fn remember_milestone(tip: &mut WalkTip, hub: &ChainHub) {
 
 #[doc(hidden)]
 pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
+    st.min_chain_work = hub.min_chain_work_floor();
     publish_header_tip(st, hub);
     if below_floor(hub, &st.header_walk.tip_work()) {
         st.header_walk.proven = false;
@@ -3397,7 +3413,8 @@ pub fn send_getheaders(
         release_lane(&mut st.header_walk.walk);
         return Ok(false);
     }
-    let want = owed || wants_lookahead(st) || walk_ahead_of_queue(st, hub);
+    let want =
+        owed || wants_lookahead(st) || walk_ahead_of_queue(st, hub) || genesis_peer_unconfirmed(st);
     if !want {
         release_lane(&mut st.header_walk.walk);
         return Ok(false);

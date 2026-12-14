@@ -58,24 +58,7 @@ fn verify_pubkey_hash_mismatch() {
             script_pubkey: ScriptBuf::from_bytes(spk),
         }];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut cache = SighashCache::new(&*job.tx);

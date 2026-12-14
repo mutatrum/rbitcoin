@@ -115,13 +115,15 @@ pub fn submit_fees_json(
             };
             inc.push(hash_hex_display(&wt.to_byte_array()));
         }
-        if inc.len() == ids.len() && vsize_sum > 0 {
-            return accept_fees_parts(
-                base_fee,
-                eff.clamp(0, i128::from(u64::MAX)) as u64,
-                vsize_sum.saturating_mul(4),
-                &inc,
-            );
+        if inc.len() == ids.len() {
+            if vsize_sum > 0 {
+                return accept_fees_parts(
+                    base_fee,
+                    eff.clamp(0, i128::from(u64::MAX)) as u64,
+                    vsize_sum.saturating_mul(4),
+                    &inc,
+                );
+            }
         }
     }
     let modified = rbitcoin_consensus::policy::modified_fee_sat(base_fee, mp.fee_delta(txid));
@@ -188,7 +190,7 @@ pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -
         // ancestorfees/descendantfees). Real modified value is `fees.modified`.
         "modifiedfee": sat_btc_json(fee as i64),
         "time": mp.accept_time_txid(txid).unwrap_or(0),
-        "height": 0,
+        "height": mp.accept_height_txid(txid).unwrap_or(0),
         "descendantcount": dc,
         "descendantsize": dsz,
         "descendantfees": dfee,
@@ -536,12 +538,24 @@ fn finish_verbose_tx(
     if verbosity >= 2 {
         if let Some((fee, prevouts)) = raw_tx_prevouts(ctx, tx, fk, block, UndoRead::Prevouts)? {
             extra.insert("fee".into(), sat_btc_json(fee));
-            let mut obj = tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net);
+            let mut obj = tx_to_json(
+                tx,
+                Some(txid),
+                Some(Value::Object(extra)),
+                net,
+                TxHex::Print,
+            );
             insert_vin_prevouts(&mut obj, &prevouts);
             return Ok(obj);
         }
     }
-    Ok(tx_to_json(tx, Some(txid), Some(Value::Object(extra)), net))
+    Ok(tx_to_json(
+        tx,
+        Some(txid),
+        Some(Value::Object(extra)),
+        net,
+        TxHex::Print,
+    ))
 }
 
 fn getrawtransaction_in_block(
@@ -660,6 +674,7 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
                 Some(&want),
                 Some(extra),
                 rpc_btc_network(ctx.network),
+                TxHex::Print,
             ))
         }
         RawTxHit::Chain { tx, fk } => {
@@ -1593,7 +1608,20 @@ pub async fn submitpackage_async(
         .mempool
         .clone()
         .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    if arr.is_empty() || arr.len() > MempoolHub::max_package_count() {
+    submitpackage_hex_async(&mp, arr, max_feerate, max_burn, ctx.package_dialect).await
+}
+
+/// Core `submitpackage` on hex members, after its parameters are parsed.
+/// Esplora `POST /txs/package` answers with this too, because
+/// mempool/electrs relays bitcoind `submitpackage` there.
+pub async fn submitpackage_hex_async(
+    mp: &Arc<MempoolHub>,
+    hexes: &[Value],
+    max_feerate: u64,
+    max_burn: u64,
+    dialect: bool,
+) -> Result<Value, Value> {
+    if hexes.is_empty() || hexes.len() > MempoolHub::max_package_count() {
         return Err(rpc_error(
             ERR_INVALID_PARAMETER,
             format!(
@@ -1602,23 +1630,23 @@ pub async fn submitpackage_async(
             ),
         ));
     }
-    let txs = submitpackage_txs(ctx, arr, max_burn)?;
-    let mp_s = Arc::clone(&mp);
+    let txs = submitpackage_txs(hexes, max_burn, dialect)?;
+    let mp_s = Arc::clone(mp);
     let txs_s = txs.clone();
     if let Some(done) =
         rbitcoin_net::off_pool_budgeted(move || submitpackage_screen(&mp_s, &txs_s)).await?
     {
         return Ok(done);
     }
-    Ok(submitpackage_admit_async(&mp, txs, max_feerate).await)
+    Ok(submitpackage_admit_async(mp, txs, max_feerate).await)
 }
 
 /// Core `submitpackage` decode: each member's `maxburnamount` as it decodes,
 /// then the topology gate.
 fn submitpackage_txs(
-    ctx: &RpcContext,
     arr: &[Value],
     max_burn: u64,
+    dialect: bool,
 ) -> Result<Vec<Transaction>, Value> {
     let mut txs = Vec::with_capacity(arr.len());
     for v in arr {
@@ -1629,7 +1657,7 @@ fn submitpackage_txs(
         reject_burn_over_max(&tx, max_burn)?;
         txs.push(tx);
     }
-    if submitpackage_topology_disallowed(&txs, ctx.package_dialect) {
+    if submitpackage_topology_disallowed(&txs, dialect) {
         return Err(rpc_error(ERR_VERIFY_ERROR, PACKAGE_TOPOLOGY_DISALLOWED));
     }
     Ok(txs)
@@ -1692,7 +1720,9 @@ pub async fn submitpackage_admit_async(
 ) -> Value {
     let mp_p = Arc::clone(mp);
     let txs_p = txs;
-    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p, max_feerate)).await;
+    let plan =
+        rbitcoin_net::off_pool_budgeted(move || submitpackage_plan(&mp_p, &txs_p, max_feerate))
+            .await;
     let mp_a = Arc::clone(mp);
     // `note_unbroadcast` is inside `submitpackage_apply`. That call shares
     // the admit task so a dropped request still records each published member.

@@ -578,7 +578,7 @@ fn getheaders_locator_stops_at_eight_hashes() {
 
 #[test]
 fn successor_at_the_walk_tip_is_what_gets_asked() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
     let (s0, mut rx) = slot(0, 50_000);
     let mut st = IbdWorkState::new(vec![s0], None, None);
     let parent = BlockHash::from_byte_array([0x11; 32]);
@@ -591,7 +591,6 @@ fn successor_at_the_walk_tip_is_what_gets_asked() {
         took_getheaders(&mut rx),
         "the ask is a getheaders, not a skipped successor"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1552,4 +1551,178 @@ fn three_quiet_peers_relatch_headers_done_after_reset() {
         "headers_done must re-latch when all three peers are already in walk_quiet (asked={reasked:?})"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One live peer whose chain is genesis alone, and the walk installed at
+/// genesis. With no milestone anchor the walk is proven there on every
+/// network; IBD ends only when genesis meets the `-minimumchainwork` floor.
+struct GenesisWalk {
+    _dir: rbitcoin_query::testutil::TempDir,
+    hub: rbitcoin_net::chain::ChainHub,
+    st: IbdWorkState,
+    rx0: mpsc::UnboundedReceiver<PeerCmd>,
+}
+
+fn genesis_walk(
+    label: &str,
+    params: rbitcoin_consensus::ChainParams,
+    floor: Option<[u8; 32]>,
+    others: Vec<PeerSlot>,
+) -> GenesisWalk {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let hub = rbitcoin_net::chain::ChainHub::new(q, params, rbitcoin_consensus::Milestone::NONE);
+    hub.ensure_genesis().unwrap();
+    hub.set_minimum_chain_work(floor);
+    assert_eq!(hub.tip_height(), Some(0));
+    assert!(hub.milestone.anchor.is_none());
+    let (s0, rx0) = slot(0, 0);
+    let mut slots = vec![s0];
+    slots.extend(others);
+    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    plant_origin(&mut st, &hub);
+    assert!(st.header_walk.origin && st.header_walk.proven);
+    assert_eq!(st.header_walk.tip_height(), 0);
+    GenesisWalk {
+        _dir: dir,
+        hub,
+        st,
+        rx0,
+    }
+}
+
+/// The IBD loop's header poll on an empty path with no peer ahead.
+fn genesis_poll(w: &mut GenesisWalk) {
+    match header_poll(&w.st, poll_in(0, false, 0, 4096, 0)) {
+        HeaderPoll::Ask => {
+            send_getheaders(&mut w.st, &w.hub).unwrap();
+        }
+        HeaderPoll::LatchDone => w.st.headers_done = true,
+        HeaderPoll::Wait => {}
+    }
+}
+
+/// Peer 0 is asked for headers at genesis and answers empty, then the poll
+/// latches header sync.
+fn genesis_peer_answers_empty(w: &mut GenesisWalk) {
+    genesis_poll(w);
+    assert!(took_getheaders(&mut w.rx0), "peer 0 is asked at genesis");
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    genesis_poll(w);
+    assert!(w.st.headers_done);
+}
+
+#[test]
+fn genesis_peer_ends_ibd_on_regtest() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let mut w = genesis_walk(
+        "genesis-peer-regtest",
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::params::default_min_chain_work_be(
+            rbitcoin_primitives::Network::Regtest,
+        ),
+        Vec::new(),
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// A version `start_height` of 0 is a claim made at connect. The peer is
+/// still asked for headers at genesis, and until it answers, the poll does
+/// not latch header sync and IBD does not end.
+#[test]
+fn genesis_peer_is_asked_before_ibd_ends() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let mut w = genesis_walk(
+        "genesis-peer-asked",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        Vec::new(),
+    );
+    assert!(
+        matches!(
+            header_poll(&w.st, poll_in(0, false, 0, 4096, 0)),
+            HeaderPoll::Ask
+        ),
+        "an unanswered peer at genesis is asked, not latched"
+    );
+    assert!(send_getheaders(&mut w.st, &w.hub).unwrap());
+    assert!(took_getheaders(&mut w.rx0));
+    // The poll does not latch while a peer is unanswered. The flag is set by
+    // hand to check that the exit itself also waits for the answer.
+    w.st.headers_done = true;
+    assert!(
+        !ibd_caught_up(&w.st, 0),
+        "a peer that has not answered headers holds the genesis exit"
+    );
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// Testnet4 has a minimum-work floor and no milestone anchor, so the walk at
+/// genesis is proven, yet genesis is below the floor and IBD goes on.
+#[test]
+fn genesis_peer_below_the_testnet4_floor_holds_ibd() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let floor = rbitcoin_consensus::params::default_min_chain_work_be(
+        rbitcoin_primitives::Network::Testnet4,
+    );
+    assert!(floor.is_some());
+    let mut w = genesis_walk(
+        "genesis-peer-testnet4",
+        rbitcoin_consensus::ChainParams::testnet4(),
+        floor,
+        Vec::new(),
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert_eq!(w.st.min_chain_work, floor);
+    assert!(!ibd_caught_up(&w.st, 0));
+}
+
+/// A peer that advertised height 1 and disconnected before sending headers
+/// leaves `max_peer_height` at 1. The live peer at genesis still ends IBD.
+#[test]
+fn departed_taller_peer_does_not_hold_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (mut gone, _rx) = slot(1, 1);
+    gone.alive = false;
+    let mut w = genesis_walk(
+        "genesis-peer-departed",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![gone],
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert_eq!(w.st.max_peer_height, 1);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// A live peer taller than genesis is asked first. Once it answers empty,
+/// the peer at genesis is asked too, and only then does IBD end.
+#[test]
+fn every_live_peer_answers_before_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (taller, mut rx1) = slot(1, 1);
+    let mut w = genesis_walk(
+        "genesis-peer-taller",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![taller],
+    );
+    genesis_poll(&mut w);
+    assert!(took_getheaders(&mut rx1), "the taller peer is asked first");
+    // Set by hand, as above, to check the exit itself; the poll asks on.
+    w.st.headers_done = true;
+    assert!(!ibd_caught_up(&w.st, 0));
+    apply_headers_event(&mut w.st, &w.hub, 1, vec![]);
+    assert!(
+        !ibd_caught_up(&w.st, 0),
+        "the peer at genesis has not answered yet"
+    );
+    w.st.headers_done = false;
+    genesis_poll(&mut w);
+    assert!(took_getheaders(&mut w.rx0), "then the peer at genesis");
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    genesis_poll(&mut w);
+    assert!(w.st.headers_done);
+    assert!(ibd_caught_up(&w.st, 0));
 }

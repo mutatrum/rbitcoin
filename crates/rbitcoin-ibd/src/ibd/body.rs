@@ -120,6 +120,10 @@ impl BodyPresence {
         }
     }
 
+    pub(crate) fn pending_hashes(&self) -> impl Iterator<Item = &BlockHash> {
+        self.pending_keys.iter()
+    }
+
     #[inline]
     #[doc(hidden)]
     pub fn is_pending_hash(&self, h: &BlockHash) -> bool {

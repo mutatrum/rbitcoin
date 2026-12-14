@@ -11,6 +11,8 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
 
 use rbitcoin_consensus::script;
 
+use super::standard_flags as flags;
+
 fn make_p2wpkh_spend() -> (ScriptCheckJob, bool) {
     let secp = Secp256k1::new();
     let sk = SecretKey::from_slice(&[1u8; 32]).unwrap();
@@ -61,24 +63,7 @@ fn make_p2wpkh_spend() -> (ScriptCheckJob, bool) {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     (job, true)
@@ -141,24 +126,7 @@ fn mainnet_508011_nested_p2wpkh_raw_sighash_0x65() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).unwrap_or_else(|e| {
@@ -197,22 +165,10 @@ fn pretaproot_v1_witness_program_anyone_can_spend() {
         let prevouts = vec![prevout];
         let tx = tx.clone();
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
             taproot_active: false,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            p2mr_active: false,
+            checkshrincs_active: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -244,24 +200,7 @@ fn empty_script_pubkey_rejects() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!(
@@ -310,24 +249,7 @@ fn p2sh_legacy_multi_push_op_true_accepts() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("p2sh multi-push legacy");
@@ -358,24 +280,7 @@ fn mainnet_block_183_high_s_p2pk_accepts() {
         let txid = [0u8; 32];
         let prevouts = vec![prev.output[vout].clone()];
         let tx = spend;
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("mainnet 183 high-S P2PK must verify");
@@ -410,24 +315,7 @@ fn mainnet_block_110300_sighash_type_zero_p2pkh() {
         let txid = [0u8; 32];
         let prevouts = vec![prev.output[0].clone()];
         let tx = spend;
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("hashtype 0 P2PKH must verify");
@@ -471,22 +359,8 @@ fn mainnet_block_124276_lax_der_pre_bip66() {
         let prevouts = vec![prev.output[0].clone()];
         let tx = spend;
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
             bip66_active: false,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -640,18 +514,7 @@ fn mainnet_block_170060_pre_bip16_p2sh_as_bare() {
             bip112_active: false,
             bip66_active: false,
             bip16_active: false,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -703,19 +566,7 @@ fn mainnet_block_163685_scriptsig_codeseparator_checkmultisig() {
             bip65_active: false,
             bip112_active: false,
             bip66_active: false,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -757,22 +608,8 @@ fn mainnet_block_140493_high_bit_s_lax_der_p2pkh() {
         let prevouts = vec![prev.output[vout].clone()];
         let tx = spend;
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
             bip66_active: false,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -859,24 +696,7 @@ fn mainnet_block_443992_p2sh_codeseparator_scriptcode() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = spend;
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job)
@@ -909,22 +729,14 @@ fn cltv_in_scriptsig_with_op_true_spk_enforced() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
             bip112_active: false,
             bip66_active: false,
             bip16_active: false,
             taproot_active: false,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
+            p2mr_active: false,
+            checkshrincs_active: false,
             witness_active: false,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -962,24 +774,7 @@ fn unknown_witness_v16_accepts_without_discourage() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("unknown v16 ACS without discourage");
@@ -1010,24 +805,7 @@ fn unknown_witness_v16_malleated_scriptsig() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let err = script::verify_job_all_inputs(&job).expect_err("malleated");
@@ -1064,22 +842,8 @@ fn unknown_witness_v16_discourage_rejects() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
             discourage_upgradable_witness: true,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -1118,24 +882,7 @@ fn p2wsh_oversized_witness_element_rejected() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let err = script::verify_job_all_inputs(&job).expect_err("oversized element");
@@ -1187,24 +934,7 @@ fn p2wsh_witness_script_larger_than_520_is_valid() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect(

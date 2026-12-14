@@ -99,6 +99,217 @@ fn snapshot_hides_fin_completed_keeps_connecting() {
     );
 }
 
+fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::net_totals::NetBytes {
+    rbitcoin_net::net_totals::NetBytes { recv, sent }
+}
+
+/// Counted halves of a test socket. Reads return zeros and writes go
+/// nowhere.
+type Halves = (
+    rbitcoin_net::net_totals::CountRead<tokio::io::Repeat>,
+    rbitcoin_net::net_totals::CountWrite<tokio::io::Sink>,
+);
+
+fn halves(counters: rbitcoin_net::CountersHandle) -> Halves {
+    counters.wrap(tokio::io::repeat(0), tokio::io::sink())
+}
+
+/// Reads `recv` bytes and writes `sent` bytes through `halves`.
+fn move_bytes(rt: &tokio::runtime::Runtime, halves: &mut Halves, recv: usize, sent: usize) {
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (read, write) = halves;
+        read.read_exact(&mut vec![0u8; recv]).await.unwrap();
+        write.write_all(&vec![0u8; sent]).await.unwrap();
+    })
+}
+
+fn current_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+}
+
+/// The byte totals must not drop when a peer disconnects. Prometheus
+/// `increase()` treats a drop as a counter reset.
+#[test]
+fn byte_totals_keep_bytes_of_disconnected_peers() {
+    use rbitcoin_net::NetAddr;
+
+    let rt = current_thread_rt();
+    let hub = PeerHub::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
+    let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 8333);
+    let a_net = NetAddr::Ip(a_addr);
+    let connecting =
+        hub.register_connecting_net(a_addr, a_net, bind, false, PeerConnType::OutboundFullRelay);
+    let a_counters_handle = connecting.open_socket();
+    let a_counters = a_counters_handle.counters();
+    let mut a_halves = halves(a_counters_handle);
+    move_bytes(&rt, &mut a_halves, 300, 200);
+    let a = hub
+        .register_handshaken_net(
+            &connecting,
+            PeerEndpoint {
+                addr: a_addr,
+                net: a_net,
+                addrbind: NetAddr::from_socket(bind),
+            },
+            &ver("/a/"),
+            PeerConnType::OutboundFullRelay,
+            a_counters,
+        )
+        .expect("endpoint is not banned");
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(300, 200),
+        "handshake bytes are counted once"
+    );
+    move_bytes(&rt, &mut a_halves, 1_000, 500);
+
+    let b = hold_session(
+        &hub,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 8333),
+    );
+    let mut b_halves = halves(b.open_socket());
+    move_bytes(&rt, &mut b_halves, 40, 30);
+    assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
+
+    hub.unregister(a.id);
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_340, 730),
+        "totals keep a disconnected peer's bytes"
+    );
+
+    // `disconnect_id` removes a peer that is still handshaking, but its task
+    // can still use the socket. Those bytes must count.
+    move_bytes(&rt, &mut a_halves, 7, 3);
+    assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
+
+    hub.unregister(b.id);
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_347, 733),
+        "totals keep all bytes after the last peer disconnects"
+    );
+
+    drop((connecting, a, a_halves, b, b_halves));
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_347, 733),
+        "totals keep a socket's bytes after its counters are dropped"
+    );
+}
+
+/// `totals()` sweeps all closed sockets in one call. A second call changes
+/// nothing.
+#[test]
+fn net_totals_sweep_closed_sockets_once() {
+    let rt = current_thread_rt();
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
+    let mut sockets = [(); 4].map(|_| halves(net_totals.open_socket()));
+    for (i, socket) in sockets.iter_mut().enumerate() {
+        move_bytes(&rt, socket, 10 << i, 1 << i);
+    }
+    let [c0, c1, c2, c3] = sockets;
+    drop((c0, c1, c3));
+    assert_eq!(net_totals.open_sockets(), 4, "not swept before a read");
+
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 1, "only the open socket stays");
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 1);
+
+    drop(c2);
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 0);
+}
+
+/// `open_socket()` also sweeps closed sockets.
+#[test]
+fn net_totals_open_socket_sweeps_closed_sockets() {
+    let rt = current_thread_rt();
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
+    let mut sockets = [(); 3].map(|_| halves(net_totals.open_socket()));
+    for socket in &mut sockets {
+        move_bytes(&rt, socket, 5, 2);
+    }
+    drop(sockets);
+    assert_eq!(net_totals.open_sockets(), 3);
+
+    let mut socket = halves(net_totals.open_socket());
+    assert_eq!(
+        net_totals.open_sockets(),
+        1,
+        "`open_socket` swept the closed sockets"
+    );
+    move_bytes(&rt, &mut socket, 1, 1);
+    assert_eq!(net_totals.totals(), net_bytes(16, 7));
+}
+
+/// A socket stays open while either adapter holds its counters. Bytes
+/// counted after the other adapter is dropped still reach the totals.
+#[test]
+fn net_totals_count_bytes_of_a_kept_adapter() {
+    use tokio::io::AsyncReadExt;
+
+    let rt = current_thread_rt();
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
+    let (mut reader, writer) = halves(net_totals.open_socket());
+    drop(writer);
+
+    let mut buf = [0u8; 24];
+    rt.block_on(reader.read_exact(&mut buf)).unwrap();
+    assert_eq!(net_totals.totals(), net_bytes(24, 0));
+    assert_eq!(
+        net_totals.open_sockets(),
+        1,
+        "an adapter still holds the counters"
+    );
+
+    rt.block_on(reader.read_exact(&mut buf)).unwrap();
+    drop(reader);
+    assert_eq!(net_totals.totals(), net_bytes(48, 0));
+    assert_eq!(net_totals.open_sockets(), 0);
+}
+
+/// A reader task and a writer task on different threads count every byte.
+#[test]
+fn net_totals_count_reads_and_writes_on_two_threads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
+    let counters_handle = net_totals.open_socket();
+    let counters = counters_handle.counters();
+    let (mut read, mut write) = halves(counters_handle);
+    rt.block_on(async {
+        let reader = tokio::spawn(async move {
+            for _ in 0..1_000 {
+                read.read_exact(&mut [0u8; 7]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let writer = tokio::spawn(async move {
+            for _ in 0..1_000 {
+                write.write_all(&[0u8; 5]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        reader.await.unwrap();
+        writer.await.unwrap();
+    });
+    assert_eq!((counters.recv(), counters.sent()), (7_000, 5_000));
+    drop(counters);
+    assert_eq!(net_totals.totals(), net_bytes(7_000, 5_000));
+    assert_eq!(net_totals.open_sockets(), 0);
+}
+
 #[test]
 fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
     use std::io::{Read, Write};
@@ -3281,4 +3492,103 @@ fn peer_hub_flags_host_port_and_charge_neighborhood() {
     });
     let zero_short = outbound_msg_bytes(&compact0);
     assert_eq!(one_short, zero_short + 6);
+}
+
+#[test]
+fn try_start_headers_sync_refuses_stopped_or_already_started() {
+    let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
+    let stopped = hub.register(
+        a,
+        a,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    let now = 1_700_000_000u64;
+    let genesis_time = 1_231_006_505u64;
+    stopped.request_disconnect();
+    assert!(
+        !hub.try_start_headers_sync(&stopped, now, genesis_time),
+        "a peer already leaving must not take the headers-sync slot"
+    );
+    let live = hub.register(
+        b,
+        b,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    assert!(hub.try_start_headers_sync(&live, now, genesis_time));
+    // Caught up: the slot exchange is not consulted, so only `sync_started`
+    // can refuse this call. A not-caught-up retry fails the exchange either way.
+    assert!(
+        !hub.try_start_headers_sync(&live, now, now),
+        "a peer that already started must not start again once the tip is caught up"
+    );
+}
+
+#[test]
+fn release_cmpct_fill_keeps_row_while_either_side_holds() {
+    let hub = PeerHub::new();
+    let blk = BlockHash::from_byte_array([0x33; 32]);
+    assert!(hub.try_cmpct_fill_slot(blk, true));
+    assert!(hub.try_cmpct_fill_slot(blk, true));
+    hub.release_cmpct_fill(blk, false);
+    assert!(
+        !hub.try_cmpct_fill_slot(blk, true),
+        "two inbound fills still occupy the row after a no-op outbound release"
+    );
+    hub.release_cmpct_fill(blk, true);
+    hub.release_cmpct_fill(blk, true);
+    assert!(hub.try_cmpct_fill_slot(blk, true));
+    assert!(hub.try_cmpct_fill_slot(blk, false));
+    hub.release_cmpct_fill(blk, true);
+    assert!(
+        !hub.try_cmpct_fill_slot(blk, false),
+        "an outbound fill keeps the row after the inbound side is gone"
+    );
+    hub.release_cmpct_fill(blk, false);
+    assert!(
+        hub.try_cmpct_fill_slot(blk, false),
+        "the row is gone when inbound and outbound are both zero"
+    );
+}
+
+#[test]
+fn queue_feefilter_all_skips_block_relay_and_forcerelay() {
+    let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
+    let c = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3);
+    let inbound = hub.register(a, a, &ver("/rbitcoin:test/"), true, PeerConnType::Inbound);
+    let block_relay = hub.register(
+        b,
+        b,
+        &ver("/rbitcoin:test/"),
+        false,
+        PeerConnType::BlockRelay,
+    );
+    let forced = hub.register(c, c, &ver("/rbitcoin:test/"), true, PeerConnType::Inbound);
+    let (_in_tx, _in_rx) = inbound.open_out();
+    let (_br_tx, _br_rx) = block_relay.open_out();
+    let (_forced_tx, _forced_rx) = forced.open_out();
+    hub.queue_feefilter_all(1_000);
+    assert_eq!(inbound.sent_feefilter_sat_kvb(), 1_000);
+    assert_eq!(
+        block_relay.sent_feefilter_sat_kvb(),
+        -1,
+        "block-relay must not get a feefilter"
+    );
+    assert_eq!(forced.sent_feefilter_sat_kvb(), 1_000);
+    hub.set_forcerelay_perm(true);
+    hub.queue_feefilter_all(2_000);
+    assert_eq!(
+        inbound.sent_feefilter_sat_kvb(),
+        1_000,
+        "forcerelay must not get a later feefilter"
+    );
+    assert_eq!(forced.sent_feefilter_sat_kvb(), 1_000);
+    assert_eq!(block_relay.sent_feefilter_sat_kvb(), -1);
 }

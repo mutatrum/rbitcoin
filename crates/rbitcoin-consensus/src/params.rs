@@ -5,23 +5,15 @@ use bitcoin::consensus::Params as BtcParams;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::{BlockHash, CompactTarget, Network, Target};
+
+use crate::versionbits::{Deployment, DeploymentStart, Deployments, VersionBitsParams, NO_TIMEOUT};
+
 /// Height from which BIP34's ancestry no longer turns BIP30 off (Core).
 pub const BIP34_IMPLIES_BIP30_LIMIT: u32 = 1_983_702;
 
 #[doc(hidden)]
 pub fn bip34_block_hash(display_hex: &str) -> BlockHash {
     BlockHash::from_str(display_hex).expect("BIP34 block hash")
-}
-
-/// Core `Consensus::BIP9Deployment` that starts at time 0, never times
-/// out, and activates as soon as it locks in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bip9Deployment {
-    pub bit: u8,
-    /// Blocks per signalling period (Core `period`).
-    pub period: u32,
-    /// Signalling blocks in one period that lock it in (Core `threshold`).
-    pub threshold: u32,
 }
 
 /// Mainnet-style retargeting on regtest at a chosen block time and period.
@@ -57,6 +49,8 @@ pub struct ChainParams {
     pub csv_height_overlay: Option<u32>,
     /// `-testactivationheight=segwit@H` overlay (`None` = network default).
     pub segwit_height_overlay: Option<u32>,
+    /// `-testactivationheight=p2mr@H` overlay (`None` = network default).
+    pub p2mr_height_overlay: Option<u32>,
     /// Subsidy halving interval overlay (`None` = network default).
     pub subsidy_halving_overlay: Option<u32>,
     /// Regtest fixed difficulty for every block at height >= 1 (`None` = the
@@ -71,8 +65,8 @@ pub struct ChainParams {
     /// Header hash at BIP34 height that turns BIP30 off. `None` on signet and
     /// regtest (Core's null hash), so BIP30 stays on at every height.
     pub bip34_hash: Option<BlockHash>,
-    /// Core `DEPLOYMENT_TESTDUMMY`. `None` is Core's `NEVER_ACTIVE`.
-    pub testdummy: Option<Bip9Deployment>,
+    /// Core `Consensus::Params::vDeployments`.
+    pub deployments: Deployments,
     /// Core `enforce_BIP94`: a retarget multiplies the period's first `nBits`,
     /// and a period's first header is at most 600 seconds before its parent.
     pub enforce_bip94: bool,
@@ -119,12 +113,16 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            p2mr_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
             bip34_hash: None,
-            testdummy: Some(Bip9Deployment {
+            deployments: Deployments::new(Deployment {
                 bit: 28,
+                start: DeploymentStart::Time(0),
+                timeout: NO_TIMEOUT,
+                min_activation_height: 0,
                 period: 144,
                 threshold: 108,
             }),
@@ -145,6 +143,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            p2mr_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -152,7 +151,7 @@ impl ChainParams {
                 // Core `consensus.BIP34Hash`: mainnet block 227931.
                 "000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8",
             )),
-            testdummy: None,
+            deployments: Deployments::new(Deployment::never_active_testdummy(1815)),
             enforce_bip94: false,
             enforce_bip54: false,
             testnet5: false,
@@ -170,13 +169,14 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            p2mr_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
             bip34_hash: Some(bip34_block_hash(
                 "0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8",
             )),
-            testdummy: None,
+            deployments: Deployments::new(Deployment::never_active_testdummy(1512)),
             enforce_bip94: false,
             enforce_bip54: false,
             testnet5: false,
@@ -196,11 +196,12 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            p2mr_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
             bip34_hash: None,
-            testdummy: None,
+            deployments: Deployments::new(Deployment::never_active_testdummy(1512)),
             enforce_bip94: true,
             enforce_bip54: false,
             testnet5: false,
@@ -252,11 +253,12 @@ impl ChainParams {
             signet_challenge: Some(challenge),
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            p2mr_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
             bip34_hash: None,
-            testdummy: None,
+            deployments: Deployments::new(Deployment::never_active_testdummy(1815)),
             enforce_bip94: false,
             enforce_bip54: false,
             testnet5: false,
@@ -457,17 +459,19 @@ impl ChainParams {
         }
     }
 
-    /// Core `-testactivationheight=name@height` (regtest only).
+    /// Core `-testactivationheight=name@height`, on every network but mainnet.
+    /// A custom signet uses it to set its own heights (SHRINCSnet: `p2mr@1850`).
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
-    /// `dersig`, `cltv`, `csv`. Confirm / script jobs read these getters.
+    /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft. Confirm /
+    /// script jobs read these getters.
     pub fn apply_test_activation_height(
         &mut self,
         name: &str,
         height: u32,
     ) -> Result<(), &'static str> {
-        if self.network != Network::Regtest {
-            return Err("testactivationheight is regtest only");
+        if self.network == Network::Bitcoin {
+            return Err("testactivationheight may not be used on mainnet");
         }
         match name {
             "bip34" => self.btc.bip34_height = height,
@@ -475,8 +479,25 @@ impl ChainParams {
             "cltv" => self.btc.bip65_height = height,
             "csv" => self.csv_height_overlay = Some(height),
             "segwit" => self.segwit_height_overlay = Some(height),
+            "p2mr" => self.p2mr_height_overlay = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
+        Ok(())
+    }
+
+    /// Core `-vbparams`: a deployment's start, timeout and minimum
+    /// activation height. Core refuses it on mainnet only.
+    pub fn apply_version_bits_params(
+        &mut self,
+        vb: &VersionBitsParams,
+    ) -> Result<(), &'static str> {
+        if self.network == Network::Bitcoin {
+            return Err("--version-bits-params may not be used on mainnet");
+        }
+        let dep = self.deployments.get_mut(vb.id);
+        dep.start = vb.start;
+        dep.timeout = vb.timeout;
+        dep.min_activation_height = vb.min_activation_height;
         Ok(())
     }
 
@@ -615,6 +636,26 @@ impl ChainParams {
             Network::Testnet => 2_011_968,
             Network::Signet | Network::Testnet4 => 1,
             Network::Regtest => 0,
+        }
+    }
+
+    /// BIP 360 P2MR (draft) active? bip-checkshrincs activates with it: one
+    /// deployment, `p2mr`, in the reference branch of Core.
+    #[inline]
+    pub fn p2mr_active_at(&self, height: u32) -> bool {
+        height >= self.p2mr_height()
+    }
+
+    /// The draft is deployed on regtest, from height 1 as in the reference
+    /// branch of Core. Elsewhere it activates only at a
+    /// `-testactivationheight=p2mr@H` overlay.
+    pub fn p2mr_height(&self) -> u32 {
+        if let Some(h) = self.p2mr_height_overlay {
+            return h;
+        }
+        match self.network {
+            Network::Regtest => 1,
+            Network::Bitcoin | Network::Testnet | Network::Signet | Network::Testnet4 => u32::MAX,
         }
     }
 }

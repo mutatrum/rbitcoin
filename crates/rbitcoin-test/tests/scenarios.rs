@@ -305,6 +305,7 @@ fn pin_operator_smokes(td: &TestDatadir) {
             "--sp-tweaks-dust=546",
             "--test-activation-height=csv@102",
             "--test-activation-height=dersig@50",
+            "--version-bits-params=testdummy:0:9223372036854775807:288",
             "--trusted",
             "--limit-cluster-count=10",
             "--min-chain-work=0x65",
@@ -911,7 +912,7 @@ fn pin_empty_chain_then_same_height_replace(
 fn pin_disconnect_logs_and_rewinds_ibd_marks(q: &Query, top: u32, top_hash: &[u8; 32]) {
     let loc_fk = q.block_tx_fks(Height(top)).unwrap()[0];
     q.set_lookup_taken_hi(Some(top + 4));
-    q.set_lookup_started_hi(Some(top + 4));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(top + 4));
     q.set_class_a_hi(Some(top + 2));
     let pair = rbitcoin_store::CreateLocPair {
         txout: (10, 8),
@@ -1560,6 +1561,7 @@ fn pin_head_parent_via_waves_and_leftover_stamp(
             params,
             ms,
             &[h],
+            q.lookup_taken_gen(),
             BQ_RESOLVE_WAVE_MAX_BLOCKS,
             BQ_RESOLVE_WAVE_MAX_INPUTS,
             &mut rbitcoin_query::UndrainedCreates::default(),
@@ -2111,6 +2113,7 @@ fn pin_abandoned_fork_is_not_a_parent(
         params,
         Milestone::NONE,
         &[tip_h + 1],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut rbitcoin_query::UndrainedCreates::default(),
@@ -3380,6 +3383,7 @@ fn pin_bq_wave_then_stamp_confirms_empty_block(
         params,
         ms,
         &[h],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut rbitcoin_query::UndrainedCreates::default(),

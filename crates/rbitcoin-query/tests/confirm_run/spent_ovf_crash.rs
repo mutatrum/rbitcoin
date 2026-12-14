@@ -1,88 +1,11 @@
 //! A crash between checkpoints reopens `spent.ovf` at the checkpoint's
 //! length. Replay then appends the nodes the chain's spend delta names.
-use bitcoin::absolute::LockTime;
-use bitcoin::block::{Header, Version};
+use super::{mine, spend_one};
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
-    TxOut, Txid, Witness,
-};
-use rbitcoin_consensus::block::bip34_height_script;
+use bitcoin::Amount;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::accept_and_connect_block;
-
-fn coinbase(height: u32) -> Transaction {
-    let mut ss = if height == 0 {
-        vec![0x00]
-    } else {
-        bip34_height_script(height)
-    };
-    while ss.len() < 2 {
-        ss.push(0x00);
-    }
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(ss),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
-}
-
-fn spend_one(prev: Txid, val: Amount) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: val,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
-}
-
-fn mine(prev: bitcoin::BlockHash, time: u32, height: u32, extra: Vec<Transaction>) -> Block {
-    let bits = CompactTarget::from_consensus(0x207f_ffff);
-    let mut txdata = vec![coinbase(height)];
-    txdata.extend(extra);
-    let mut block = Block {
-        header: Header {
-            version: Version::from_consensus(4),
-            prev_blockhash: prev,
-            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-            time,
-            bits,
-            nonce: 0,
-        },
-        txdata,
-    };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
-    let target = bitcoin::Target::from_compact(bits);
-    for nonce in 0..u32::MAX {
-        block.header.nonce = nonce;
-        if block.header.validate_pow(target).is_ok() {
-            break;
-        }
-    }
-    block
-}
 
 /// Checkpoint two overflow nodes, append more, and die before the next
 /// checkpoint.

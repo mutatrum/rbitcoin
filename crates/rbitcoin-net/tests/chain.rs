@@ -348,7 +348,7 @@ fn tip_hash_after_genesis_is_the_published_snapshot() {
 /// count on the tip perf line.
 #[test]
 fn latest_run_chain_surfaces() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let genesis = genesis_block(&hub.params);
     let ghash = genesis.block_hash();
     let child = mine(ghash, genesis.header.time.saturating_add(1), 1);
@@ -465,13 +465,11 @@ fn latest_run_chain_surfaces() {
         Some(ahead.block_hash()),
         "a cache ahead of the store is the tip hash"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn precious_archive_block_returns_after_the_tip_is_invalidated() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -519,12 +517,11 @@ fn precious_archive_block_returns_after_the_tip_is_invalidated() {
         Some(a1_hash),
         "a precious archive block that is not held replaces the block just received"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn invalid_child_missing_parent_and_linked_reconsider() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -578,12 +575,11 @@ fn invalid_child_missing_parent_and_linked_reconsider() {
         !hub.is_block_invalid(&d_hash),
         "reconsider clears a path whose parent was on the path just restored"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn held_genesis_is_a_valid_header_chain() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let genesis = genesis_block(&hub.params);
     let hash = genesis.block_hash();
     hub.hold_body(Arc::new(genesis), false);
@@ -597,14 +593,13 @@ fn held_genesis_is_a_valid_header_chain() {
         Some("valid-headers"),
         "a held genesis body has no gap: {status:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn wire_load_skips_a_block_below_the_pipeline_floor() {
     use rbitcoin_query::WireLoadPipeline;
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -629,7 +624,6 @@ fn wire_load_skips_a_block_below_the_pipeline_floor() {
         .expect("load")
         .expect("the height-2 block is still a contiguous load");
     assert_eq!(loaded.batch.len(), 1);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -679,7 +673,6 @@ fn conflicting_mempool_spend_leaves_with_the_block() {
         !mp.contains(&live_id),
         "the mempool tx that spends the coinbase leaves with the block"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Production cap is 10_000. One past it is refused before genesis is
@@ -746,7 +739,7 @@ fn generate_returns_when_regtest_pow_does_not_fit_one_nonce_span() {
 
 #[test]
 fn rewind_defers_while_a_tip_commit_is_open() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_041_000, 1);
@@ -761,14 +754,13 @@ fn rewind_defers_while_a_tip_commit_is_open() {
     drop(hold);
     assert!(hub.try_rewind_to_height(0).unwrap());
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The selection named tip 2 and LCA 1. Another rewind lowers the tip to
 /// genesis before the call. That is a moved tip, not `rewind above tip`.
 #[test]
 fn rewind_at_a_tip_below_the_lca_is_a_retry_not_an_error() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_041_100, 1);
@@ -783,7 +775,6 @@ fn rewind_at_a_tip_below_the_lca_is_a_retry_not_an_error() {
         "a tip below the LCA is a stale selection, not an error"
     );
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -898,7 +889,6 @@ async fn confirmed_private_broadcast_is_not_sent_again_before_the_pool_is_mainta
         ),
         "once the block is gone the tx is sent again"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tx spending the coinbase at `height`.
@@ -1067,8 +1057,6 @@ fn chain_hub_prefill_and_version() {
     hub.mine(6, op_true(), vec![]).unwrap();
     assert_eq!(hub.tip_height(), Some(110));
     bad_version(111, 3);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn coinbase(height: u32) -> Transaction {
@@ -1129,7 +1117,7 @@ fn block_with_wire_len(n: usize) -> Block {
 
 #[test]
 fn hold_body_caps_fifo() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut exact = block_with_wire_len(HeldBodies::MAX_BLOCK_SERIALIZED);
     exact.header.nonce = 1;
@@ -1160,12 +1148,11 @@ fn hold_body_caps_fifo() {
         "lowest-seq (first held) must be FIFO-evicted at cap"
     );
     assert!(hub.held_body(&hashes[HeldBodies::CAP]).is_some());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn hold_body_spares_asked_getdata_from_fifo() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let asked = mine_distinct(gen, 1_400_000_000, 1, &[]);
@@ -1183,7 +1170,6 @@ fn hold_body_spares_asked_getdata_from_fifo() {
         "in-flight getdata body must not FIFO-evict at cap"
     );
     assert_eq!(hub.held_body_count(), HeldBodies::CAP);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A held side block is one `Arc`: the hub hands out the body it holds,
@@ -1191,7 +1177,7 @@ fn hold_body_spares_asked_getdata_from_fifo() {
 /// ancestor step made a long side branch cost its length squared per block.
 #[test]
 fn held_body_and_best_held_branch_are_the_held_arcs() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = Arc::new(mine_distinct(gen, 1_500_000_000, 1, &[]));
@@ -1204,7 +1190,6 @@ fn held_body_and_best_held_branch_are_the_held_arcs() {
     assert_eq!(branch.len(), 2);
     assert!(Arc::ptr_eq(&branch[0], &b1), "assembled branch shares b1");
     assert!(Arc::ptr_eq(&branch[1], &b2), "assembled branch shares b2");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `best_held_branch` walks each held leaf once. A ranked branch covers the
@@ -1212,7 +1197,7 @@ fn held_body_and_best_held_branch_are_the_held_arcs() {
 /// held block cost a long side branch its length squared per accepted block.
 #[test]
 fn best_held_branch_walks_each_leaf_once() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut prev = hub.tip_hash().unwrap();
     let mut held = Vec::new();
@@ -1235,7 +1220,6 @@ fn best_held_branch_walks_each_leaf_once() {
         "an invalid leaf still yields its valid prefix"
     );
     assert_eq!(branch[2].block_hash(), held[2]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A held leaf whose branch cannot be ranked does not hide its held
@@ -1243,7 +1227,7 @@ fn best_held_branch_walks_each_leaf_once() {
 /// sum; the parent's branch is still the best held branch.
 #[test]
 fn best_held_branch_keeps_a_parent_whose_child_cannot_rank() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let parent = mine_distinct(gen, 1_700_000_000, 1, &[]);
@@ -1255,12 +1239,11 @@ fn best_held_branch_keeps_a_parent_whose_child_cannot_rank() {
     let branch = hub.best_held_branch().unwrap();
     assert_eq!(branch.len(), 1);
     assert_eq!(branch[0].block_hash(), p);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn held_missing_parents_skips_connected_and_held() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let orphan_prev = BlockHash::from_byte_array([0x09; 32]);
@@ -1277,7 +1260,6 @@ fn held_missing_parents_skips_connected_and_held() {
         !missing.contains(&parent.block_hash()),
         "a held parent that is not connected yet is not missing"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1325,7 +1307,7 @@ fn core_log_helpers_match_step21_needles() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_received_block_async_connects_off_worker() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = ChainHub::into_arc(hub);
     let task = tokio::spawn(async move {
         {
@@ -1340,7 +1322,6 @@ async fn accept_received_block_async_connects_off_worker() {
     let (out, tip) = task.await.expect("join worker task");
     assert_eq!(out, AcceptOutcome::Accepted { height: 1 });
     assert_eq!(tip, Some(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn linux_thread_comms() -> Vec<String> {
@@ -1395,12 +1376,11 @@ fn tip_accept_script_jobs_use_steal_pool() {
         comms.iter().any(|c| c.starts_with("rbtc-scripts-")),
         "tip connect must publish script jobs to steal workers, comms={comms:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn tip_is_stale_respects_configured_max_tip_age() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let tip_time = 1_700_000_000u32;
@@ -1428,17 +1408,14 @@ fn tip_is_stale_respects_configured_max_tip_age() {
         !hub.in_ibd(),
         "Core m_cached_finished_ibd stays false after leave"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn feefilter_sat_kvb_is_rounded_max_during_ibd() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     assert!(hub.in_ibd(), "regtest genesis is older than 24h");
     assert_eq!(hub.feefilter_sat_kvb(), IBD_FEEFILTER_SAT_KVB);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1461,7 +1438,6 @@ fn ibd_accept_does_not_fill_recent_confirmed_wtxid() {
         !mp.try_contains_wtxid(&wtxid),
         "txs confirmed during IBD must not be in the recently-confirmed filter"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Regtest `generate` runs while scripthash materialize still holds the
@@ -1524,7 +1500,6 @@ fn fresh_tip_accept_maintains_pool_without_peer_relay() {
         "a later block strips while peer relay is still off"
     );
     assert!(!mp.relay_enabled());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Catch-up can still be writing blocks after the connect that leaves IBD
@@ -1588,7 +1563,6 @@ fn bulk_confirm_strips_once_the_pool_is_maintained() {
         "the catch-up batch is in fee history"
     );
     assert!(!mp.relay_enabled());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `-blocksonly` stays quiet after the same fresh tip. The accept path must
@@ -1609,7 +1583,6 @@ fn fresh_tip_accept_stays_quiet_when_blocks_only() {
     assert!(!mp.relay_enabled());
     assert!(!mp.pool_maintained());
     assert!(!mp.take_fee_backfill_due());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A local `accept_block` does not start peer relay. Maintenance stays set
@@ -1649,12 +1622,11 @@ fn fresh_tip_does_not_reenable_relay_once_ibd_has_ended() {
         "a local accept_block does not start peer relay"
     );
     assert!(mp.pool_maintained());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn feefilter_sat_kvb_is_min_relay_once_tip_is_fresh() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let now = 1_700_000_000u32;
@@ -1665,7 +1637,6 @@ fn feefilter_sat_kvb_is_min_relay_once_tip_is_fresh() {
         hub.feefilter_sat_kvb(),
         rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1690,12 +1661,11 @@ fn feefilter_sat_kvb_tracks_enforced_floor() {
     assert_eq!(hub.feefilter_sat_kvb(), min + min);
     mp.set_min_relay_sat_kvb(1_000);
     assert_eq!(hub.feefilter_sat_kvb(), 1_100);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn stale_relay_allowed_withholds_month_old_side_block() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = 1_700_000_000u32;
@@ -1737,7 +1707,6 @@ fn stale_relay_allowed_withholds_month_old_side_block() {
         "stale more than a month behind best header must not be served"
     );
     assert!(hub.stale_relay_allowed(&hub.tip_hash().unwrap()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Work floor, submitheader parents, chaintips rank, and the 288-header
@@ -1745,7 +1714,7 @@ fn stale_relay_allowed_withholds_month_old_side_block() {
 #[test]
 #[allow(clippy::cognitive_complexity)] // one hub, many chain-edge arms
 fn chain_edges_pin_work_headers_and_reopen() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let genesis = hub.header_of(&gen).unwrap();
@@ -1927,13 +1896,11 @@ fn chain_edges_pin_work_headers_and_reopen() {
     time = time.saturating_add(1);
     let past = mine(prev, time, tip_h + 289);
     assert!(hub.unrequested_too_far_ahead(&past.header));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn min_diff_limit_starts_after_two_spacings_and_walks_back() {
-    let (dir, mut hub) = tmp_hub();
+    let (_dir, mut hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.params.btc.no_pow_retargeting = false;
     hub.params.btc.allow_min_difficulty_blocks = true;
@@ -2021,7 +1988,6 @@ fn min_diff_limit_starts_after_two_spacings_and_walks_back() {
     let threshold = hub.anti_dos_work_threshold();
     let tip_work = hub.chain_work().unwrap();
     assert!(threshold <= tip_work);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2055,7 +2021,6 @@ fn reopened_chain_seeds_heights_between_genesis_and_the_tip() {
         hub.has_block(&mid),
         "reopening a height-3 chain fills the height between genesis and the tip"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2092,14 +2057,13 @@ fn has_block_follows_the_best_chain_across_rewind_and_restart() {
         hub.has_block(&genesis_block(&hub.params).block_hash()),
         "genesis is still the header at height 0"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A pin makes a below-fence body readable. Rewind still stops before any
 /// disconnect once the keep height is under the prune watermark.
 #[test]
 fn pinned_rewind_does_not_disconnect_above_the_prune_fence() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.query.set_prune_seqsigwit(true).unwrap();
     hub.ensure_genesis().unwrap();
     let mut prev = hub.tip_hash().unwrap();
@@ -2128,7 +2092,6 @@ fn pinned_rewind_does_not_disconnect_above_the_prune_fence() {
     );
     hub.rewind_to_height(1).unwrap();
     assert_eq!(hub.tip_height(), Some(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Drop the hub and open a new one on the same store, as a node restart does
@@ -2254,14 +2217,13 @@ fn block_at_height_after_restart_is_the_block_at_that_height() {
         assert_eq!(got, Some(*want), "block_at_height({h})");
     }
     drop(hub);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A disconnect that fails after the store tip dropped still trims the cache
 /// to the store tip, so the block it took off is not "already have".
 #[test]
 fn failed_disconnect_after_the_tip_drops_trims_the_cache() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut prev = hub.tip_hash().unwrap();
     let mut time = hub.tip_header().unwrap().time;
@@ -2287,12 +2249,11 @@ fn failed_disconnect_after_the_tip_drops_trims_the_cache() {
     assert_eq!(hub.cache.tip_height(), Some(2));
     assert_ne!(hub.tip_hash(), Some(top));
     assert!(!hub.already_have(top));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn unrequested_header_below_minwork_is_anti_dos() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut min = [0u8; 32];
     min[31] = 0x10;
@@ -2315,12 +2276,11 @@ fn unrequested_header_below_minwork_is_anti_dos() {
         ),
         "genesis-fork at height 1 is weaker than tip 2"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn disconnect_to_without_mempool_skips_block_at_height() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_040_000, 1);
@@ -2334,7 +2294,6 @@ fn disconnect_to_without_mempool_skips_block_at_height() {
         "IBD disconnect must not reconstruct the losing branch"
     );
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2354,7 +2313,6 @@ fn disconnect_to_with_mempool_still_harvests() {
         "tip-mode reorg still reconstructs for reorg_reaccept"
     );
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Fork point `fork` (mature coinbases at 1 and 2), then the old branch:
@@ -2714,7 +2672,7 @@ fn branch_reorg_whose_first_block_fails_sends_no_tip_event() {
 
 #[test]
 fn ensure_header_rejects_claimed_hard_bits_without_pow() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let mut bad = mine(gen, 1_300_031_000, 1).header;
@@ -2724,12 +2682,11 @@ fn ensure_header_rejects_claimed_hard_bits_without_pow() {
         hub.ensure_header(&bad).is_err(),
         "persist must not accept nBits/POW that confirm would reject"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn ensure_header_fork_child_rejects_old_time_and_wrong_bits() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_000_000, 1);
@@ -2852,12 +2809,11 @@ fn ensure_header_fork_child_rejects_old_time_and_wrong_bits() {
         b1.block_hash()
     );
     assert!(hub.header_along_off_tip(&b1.header, 1, 2, &empty).is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn tip_follow_accept_logs_update_tip_per_block() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_000_000, 1);
@@ -2886,12 +2842,11 @@ fn tip_follow_accept_logs_update_tip_per_block() {
         AcceptOutcome::Accepted { height: 2 }
     ));
     assert_eq!(hub.tip_height(), Some(2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ensure_headers_batch_chain_and_missing_parent() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_000_000, 1);
@@ -2944,7 +2899,6 @@ fn ensure_headers_batch_chain_and_missing_parent() {
     assert!(!hub.knows_header(&zero.block_hash()));
     hub.ensure_header(&rbitcoin_consensus::genesis_block(&hub.params).header)
         .expect("genesis still writes its zero-parent row");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2978,7 +2932,7 @@ fn tip_accept_line_is_timestamped_json() {
 
 #[test]
 fn tip_accept_drain_ns_is_the_head_join() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     tip_accept_stats_reset(&hub.query);
     rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_head_sub_ns, 42_000);
     rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_drain_join_ns, 99_000);
@@ -2987,12 +2941,11 @@ fn tip_accept_drain_ns_is_the_head_join() {
         line.contains("\"drain_ns\":99000"),
         "drain_ns is the residual head join: {line}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ensure_genesis_accept_extend_and_already_have() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     assert!(hub.tip_height().is_none());
     hub.ensure_genesis().unwrap();
     assert_eq!(hub.tip_height(), Some(0));
@@ -3013,7 +2966,7 @@ fn ensure_genesis_accept_extend_and_already_have() {
         AcceptOutcome::AlreadyHave
     ));
 
-    let (dir2, empty) = tmp_hub();
+    let (_dir2, empty) = tmp_hub();
     let err = empty.accept_block(b1.clone()).unwrap_err();
     assert!(matches!(err, NetError::Protocol(_)));
 
@@ -3039,15 +2992,12 @@ fn ensure_genesis_accept_extend_and_already_have() {
     );
     assert!(hub.mempool().is_none());
     let _ = hub.subscribe_tips();
-
-    let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(dir2);
 }
 
 /// A failed rebuild must not leave a prefix the next call will extend.
 #[test]
 fn chain_work_error_leaves_prefix_empty() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let b1 = mine(hub.tip_hash().unwrap(), 1_300_000_000, 1);
     hub.accept_block(b1).unwrap();
@@ -3068,7 +3018,6 @@ fn chain_work_error_leaves_prefix_empty() {
         0,
         "a failed chain-work fill does not keep the heights already summed"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Shifted `nBits` must not still sum, so the three headers use different targets.
@@ -3078,7 +3027,7 @@ fn chain_work_sums_distinct_header_bits() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let targets = [0x207f_ffffu32, 0x1e0f_ffff, 0x1d00_ffff];
     let works: Vec<_> = targets.iter().copied().map(header_work_bits).collect();
     assert_ne!(works[0], works[1]);
@@ -3130,7 +3079,84 @@ fn chain_work_sums_distinct_header_bits() {
     }
     hub.test_clear_chain_work_prefix();
     assert_eq!(hub.chain_work().unwrap(), sum);
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Writes a header with `bits = 0` over confirmed slot `h`, as a corrupted
+/// store can hold. It carries all-ones work.
+fn plant_zero_target_header(hub: &ChainHub, h: u32) {
+    let (parent_fk, parent) = hub.query.header_at_height(Height(h - 1)).unwrap().unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = rbitcoin_store::block_header_hash(
+        bad.version,
+        &parent.hash,
+        &bad.merkle_root,
+        bad.timestamp,
+        bad.bits,
+        bad.nonce,
+    );
+    let bad_fk = hub.query.put_header(&bad).unwrap();
+    hub.query
+        .store()
+        .confirmed
+        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), bad_fk)
+        .unwrap();
+}
+
+fn three_block_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    for h in 1..=3 {
+        let b = mine(prev, 1_300_000_000 + 100 * h, h);
+        hub.accept_block(b.clone()).unwrap();
+        prev = b.block_hash();
+    }
+    assert!(hub.chain_work().is_ok());
+    (dir, hub)
+}
+
+/// A confirmed header whose `bits` decode to a zero target carries all-ones
+/// work. Both prefix builders saturate there: the append past a warm prefix
+/// and the cold fill from `header.body`. A sum on top of that prefix
+/// saturates too. A range above it is not the difference of two capped
+/// totals: that read is an error, not zero work for the tip side.
+#[test]
+fn chain_work_prefix_saturates_on_zero_target_bits() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 2);
+    let saturated = Work::from_be_bytes([0xff; 32]);
+    hub.chain_work_prefix.write().unwrap().truncate(2);
+    assert_eq!(hub.chain_work().unwrap(), saturated, "append");
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.chain_work().unwrap(), saturated, "cold fill");
+    let child = mine(hub.tip_hash().unwrap(), 1_300_000_400, 4);
+    assert_eq!(
+        hub.branch_chain_work(&[Arc::new(child)]).unwrap(),
+        saturated
+    );
+    for fork in [0, 1, 2] {
+        let err = hub.work_from_fork_to_tip(Some(fork)).unwrap_err();
+        assert!(err.is_local_fault(), "fork {fork}: {err}");
+    }
+    assert_eq!(hub.work_from_fork_to_tip(None).unwrap(), saturated);
+}
+
+/// The anti-DoS window adds the tip header's work 144 times. A tip header
+/// with a zero target saturates the window instead of overflowing it.
+#[test]
+fn anti_dos_threshold_with_a_zero_target_tip_header() {
+    let (_dir, hub) = three_block_hub();
+    plant_zero_target_header(&hub, 3);
+    hub.test_clear_chain_work_prefix();
+    assert_eq!(hub.tip_header().unwrap().bits.to_consensus(), 0);
+    let floor = hub
+        .min_chain_work_floor()
+        .map_or(Work::from_be_bytes([0u8; 32]), Work::from_be_bytes);
+    assert_eq!(hub.anti_dos_work_threshold(), floor);
 }
 
 /// Multi-peer concurrent accept of the same tip block: exactly one Accepted,
@@ -3138,7 +3164,7 @@ fn chain_work_sums_distinct_header_bits() {
 #[test]
 fn concurrent_same_block_accept_no_orphan_class_c() {
     use std::sync::Arc;
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
@@ -3176,7 +3202,6 @@ fn concurrent_same_block_accept_no_orphan_class_c() {
         );
         assert!(hub.query.store().is_confirmed_strong(fk).unwrap());
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Load batch N+1 must succeed while N is only loaded (not committed).
@@ -3185,7 +3210,7 @@ fn concurrent_same_block_accept_no_orphan_class_c() {
 fn wire_prep_ahead_of_store_tip_with_pipeline() {
     use rbitcoin_query::WireLoadPipeline;
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.query.enter_direct_index_mode().unwrap();
     let gen = hub.tip_hash().unwrap();
@@ -3268,12 +3293,11 @@ fn wire_prep_ahead_of_store_tip_with_pipeline() {
     );
     assert_eq!(hub.tip_height(), Some(0));
     let _ = (h2,);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn archive_then_confirm_run_and_empty_paths() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_000_100, 1);
@@ -3310,20 +3334,17 @@ fn archive_then_confirm_run_and_empty_paths() {
         hub.accept_branch(&arcs(std::slice::from_ref(&b2))).unwrap(),
         AcceptOutcome::Accepted { height: 2 }
     ));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn accept_unknown_parent_errors() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let orphan = mine(BlockHash::from_byte_array([9u8; 32]), 1_300_000_500, 99);
     assert!(matches!(
         hub.accept_block(orphan).unwrap_err(),
         NetError::UnknownParent
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A long easy regtest chain asks for min-difficulty bits on every header.
@@ -3331,7 +3352,7 @@ fn accept_unknown_parent_errors() {
 /// it back to the retarget boundary.
 #[test]
 fn regtest_header_batch_remembers_the_min_diff_walk() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut header = hub.tip_header().unwrap();
     let mut prev = header.block_hash();
@@ -3361,14 +3382,13 @@ fn regtest_header_batch_remembers_the_min_diff_walk() {
             "min-diff walk rewalked the easy chain: {steps} steps"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The remembered walk has to agree with the slow walk when an ancestor
 /// left the pow limit. The oracle fills the batch with `min_diff_walk: None`.
 #[test]
 fn header_batch_min_diff_matches_the_unremembered_walk() {
-    let (dir, mut hub) = tmp_hub();
+    let (_dir, mut hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.params.btc.no_pow_retargeting = false;
     hub.params.btc.allow_min_difficulty_blocks = true;
@@ -3429,12 +3449,11 @@ fn header_batch_min_diff_matches_the_unremembered_walk() {
     hub.ensure_headers_batch(&headers)
         .unwrap_or_else(|e| panic!("batch disagreed with the walk: {e}"));
     assert_eq!(hub.best_header_height(), 22);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn submit_header_child_is_headers_only_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_020_000, 1);
@@ -3508,7 +3527,6 @@ fn submit_header_child_is_headers_only_tip() {
     );
     run_on_tip_accept(|| hub.reconsider_block_inner(b1.block_hash())).unwrap();
     assert_eq!(hub.best_header_height(), 10_003);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `prev_of` names the parent of genesis, a best-chain block, a disconnected
@@ -3668,13 +3686,11 @@ fn accept_competing_tip_and_block_at_height_paths() {
     let tip_h = hub.tip_height().unwrap();
     let b_next = mine(tip, 1_300_001_200, tip_h + 1);
     hub.accept_block(b_next).unwrap();
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn connect_at_releases_sh_after_tip_event() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let genesis = hub
         .block_at_height(0)
@@ -3706,13 +3722,11 @@ fn connect_at_releases_sh_after_tip_event() {
         Some(2),
         "release must not seed; worker/apply does that"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn note_confirmed_tip_sends_the_wire_header() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let block = hub
         .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
@@ -3749,7 +3763,6 @@ fn note_confirmed_tip_sends_the_wire_header() {
         err.to_string().contains("invariant: wire headers length"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3877,8 +3890,6 @@ fn exclusive_sh_handoff_mempool_to_pending() {
         !in_hist(),
         "disconnected spend must not remain confirmed history"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `mempool_reorg.py`. Invalidating the block that confirmed a parent puts
@@ -3995,7 +4006,6 @@ fn invalidate_evicts_bip68_and_immature_spends() {
         0,
         "invalidate below maturity must evict the coinbase spends and the child"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -4037,8 +4047,6 @@ fn confirm_wire_script_split() {
         "IBD confirm_write must fill recent-confirmed wtxid"
     );
     assert!(mp.try_contains(&cb_txid));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Mine a coinbase-only block with optional extra txs (for invalid mid-branch).
@@ -4050,7 +4058,7 @@ fn mine_with_extra(prev: BlockHash, time: u32, height: u32, extra: Vec<Transacti
 /// restores pre-attempt tip (shipped `accept_branch`).
 #[test]
 fn most_work_reorg_depth16_and_invalid_mid_branch_restores_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let mut tip = gen;
@@ -4177,14 +4185,12 @@ fn most_work_reorg_depth16_and_invalid_mid_branch_restores_tip() {
         pre_tip,
         "tip hash must equal pre-attempt tip after mid-branch invalid"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Tip-follow capacity: 99-block competing branch via shipped `accept_branch`.
 #[test]
 fn most_work_reorg_depth99_tip_follow_capacity() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let mut tip = gen;
@@ -4230,12 +4236,11 @@ fn most_work_reorg_depth99_tip_follow_capacity() {
     );
     assert_eq!(hub.tip_height(), Some(100));
     assert_eq!(hub.tip_hash().unwrap(), branch.last().unwrap().block_hash());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn held_bodies_trim_stale_below_unrequested_window() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_040_000, 1);
@@ -4342,8 +4347,6 @@ fn held_bodies_trim_stale_below_unrequested_window() {
         hub.held_body(&far.block_hash()).is_none(),
         "must not hold IgnoredWeaker already >288 below tip"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn missing_prevout_child(prev: BlockHash, time: u32, height: u32) -> Block {
@@ -4375,7 +4378,7 @@ fn missing_prevout_child(prev: BlockHash, time: u32, height: u32) -> Block {
 
 #[test]
 fn invalid_held_child_does_not_poison_later_apply() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_050_000, 1);
@@ -4438,8 +4441,6 @@ fn invalid_held_child_does_not_poison_later_apply() {
         }
         other => panic!("expected invalidated refuse, got {other:?}"),
     }
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn mine_chain(hub: &ChainHub, len: u32, time: u32) -> Vec<Block> {
@@ -4457,7 +4458,7 @@ fn mine_chain(hub: &ChainHub, len: u32, time: u32) -> Vec<Block> {
 
 #[test]
 fn sibling_claiming_more_work_with_wrong_bits_keeps_the_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 5, 1_300_060_000);
     let tip = main[4].block_hash();
@@ -4475,7 +4476,6 @@ fn sibling_claiming_more_work_with_wrong_bits_keeps_the_tip() {
             "a rejected sibling at height {h} must not move the tip"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Side branch `w2, w3, w4` off `main[0]`, where `w4` has a wrong BIP34
@@ -4505,7 +4505,7 @@ fn side_branch_with_bad_tip(
 
 #[test]
 fn unrecorded_side_walk_stops_past_the_cap() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().expect("genesis");
     struct RestoreWalkCap(u32);
@@ -4531,12 +4531,11 @@ fn unrecorded_side_walk_stops_past_the_cap() {
             .is_none(),
         "the fourth unrecorded header stops the walk"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn failed_branch_tip_keeps_the_heavier_valid_prefix() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 2, 1_300_070_000);
     let (out, [_, w3, w4]) = side_branch_with_bad_tip(&hub, &main);
@@ -4547,7 +4546,6 @@ fn failed_branch_tip_keeps_the_heavier_valid_prefix() {
     assert_eq!(hub.tip_hash(), Some(w3.block_hash()));
     assert!(hub.is_block_invalid(&w4.block_hash()));
     assert!(!hub.is_block_invalid(&w3.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `w2, w3` are held and out-work `x2`; the offered `w4` fails connect.
@@ -4556,7 +4554,7 @@ fn failed_branch_tip_keeps_the_heavier_valid_prefix() {
 /// would refuse `w4` before it is held.
 #[test]
 fn failed_offered_block_is_rejected_when_its_held_prefix_stays() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 2, 1_300_074_000);
     let x1 = &main[0];
@@ -4582,7 +4580,6 @@ fn failed_offered_block_is_rejected_when_its_held_prefix_stays() {
     );
     assert_eq!(hub.tip_hash(), Some(w3.block_hash()));
     assert!(hub.is_block_invalid(&w4.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `AcceptBlock` checks a peer's side block against its own parent
@@ -4590,7 +4587,7 @@ fn failed_offered_block_is_rejected_when_its_held_prefix_stays() {
 /// wrong BIP34 height on a block whose parent is held.
 #[test]
 fn side_block_is_checked_against_its_parent_before_it_is_held() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 2, 1_300_075_000);
     let x1 = &main[0];
@@ -4638,12 +4635,11 @@ fn side_block_is_checked_against_its_parent_before_it_is_held() {
     let w2 = mine(w1.block_hash(), w1.header.time + 600, 9);
     assert_eq!(reason(&w2), "bad-cb-height");
     assert_eq!(hub.tip_hash(), Some(main[1].block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn failed_branch_tip_does_not_reject_the_offered_parent() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 3, 1_300_071_000);
     let (out, [_, w3, w4]) = side_branch_with_bad_tip(&hub, &main);
@@ -4654,14 +4650,13 @@ fn failed_branch_tip_does_not_reject_the_offered_parent() {
     assert_eq!(hub.tip_hash(), Some(main[2].block_hash()));
     assert!(hub.is_block_invalid(&w4.block_hash()));
     assert!(!hub.is_block_invalid(&w3.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two held branches score the same work from their own fork points.
 /// The later one forks higher, so it has more total chain work.
 #[test]
 fn held_branch_with_more_total_work_beats_an_earlier_local_tie() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 3, 1_300_072_000);
     let [x1, x2, x3] = [&main[0], &main[1], &main[2]];
@@ -4681,14 +4676,13 @@ fn held_branch_with_more_total_work_beats_an_earlier_local_tie() {
         "z4 has the most total work: {out:?}"
     );
     assert_eq!(hub.tip_hash(), Some(z4.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `p2` completes two held branches. The heavier one fails at `m3`; the
 /// lighter `n3` is still heavier than the tip and must win.
 #[test]
 fn failed_heavier_held_branch_does_not_hide_a_valid_one() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let main = mine_chain(&hub, 2, 1_300_073_000);
     let x1 = &main[0];
@@ -4714,7 +4708,6 @@ fn failed_heavier_held_branch_does_not_hide_a_valid_one() {
     );
     assert_eq!(hub.tip_hash(), Some(n3.block_hash()));
     assert!(hub.is_block_invalid(&m3.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn find_store_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
@@ -4786,7 +4779,7 @@ fn coinbase_out(b: &Block) -> OutPoint {
 /// The spend is also immature, so a missed fault would cache the hash.
 #[test]
 fn store_fault_on_tip_connect_does_not_cache_block_invalid() {
-    let (dir, hub, b1, t2) = hub_with_truncated_body();
+    let (_dir, hub, b1, t2) = hub_with_truncated_body();
 
     let b3 = spend_block(t2.block_hash(), t2.header.time + 600, 3, coinbase_out(&b1));
     let err = hub
@@ -4814,8 +4807,6 @@ fn store_fault_on_tip_connect_does_not_cache_block_invalid() {
         "a store fault during reorg is not a block verdict"
     );
     assert_eq!(hub.tip_hash(), Some(t2.block_hash()));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Equal-height accept parks before the branch attempt. A store fault must
@@ -4848,7 +4839,7 @@ fn equal_height_store_fault_drops_only_a_fresh_hold() {
     );
     let _ = std::fs::remove_dir_all(dir);
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let tip = mine(genesis, 1_300_080_000, 1);
@@ -4864,12 +4855,11 @@ fn equal_height_store_fault_drops_only_a_fresh_hold() {
         hub.held_body(&loser_hash).is_some(),
         "an equal-work loser stays parked"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn store_fault_applying_held_child_does_not_cache_block_invalid() {
-    let (dir, hub, b1, t2) = hub_with_truncated_body();
+    let (_dir, hub, b1, t2) = hub_with_truncated_body();
 
     let b3 = mine(t2.block_hash(), t2.header.time + 600, 3);
     let c4 = spend_block(b3.block_hash(), b3.header.time + 600, 4, coinbase_out(&b1));
@@ -4888,15 +4878,13 @@ fn store_fault_applying_held_child_does_not_cache_block_invalid() {
         !hub.is_block_invalid(&c4.block_hash()),
         "a store fault applying a held child is not a block verdict"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tip-connect store fault must not stick the hash in `asked_blocks`.
 /// The session stays up and the block is not cached invalid.
 #[test]
 fn store_fault_on_block_releases_the_body_ask() {
-    let (dir, hub, b1, t2) = hub_with_truncated_body();
+    let (_dir, hub, b1, t2) = hub_with_truncated_body();
     let b3 = spend_block(t2.block_hash(), t2.header.time + 600, 3, coinbase_out(&b1));
     let hash = b3.block_hash();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -4938,7 +4926,6 @@ fn store_fault_on_block_releases_the_body_ask() {
         hub.claim_block_ask(&hash).is_some(),
         "drain_pending store fault must release the body ask"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A body we already have must return while another accept still owns the
@@ -5154,8 +5141,6 @@ fn short_pwrite_on_tip_connect_does_not_swap_gettxout() {
     );
     assert!(!file_has(&failed_hash));
     assert!(!file_has(&next_hash));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A reconstructed compact block takes the same tip-connect read fault.
@@ -5164,7 +5149,7 @@ fn short_pwrite_on_tip_connect_does_not_swap_gettxout() {
 fn store_fault_on_cmpct_releases_the_body_ask() {
     use bitcoin::bip152::HeaderAndShortIds;
 
-    let (dir, hub, b1, t2) = hub_with_truncated_body();
+    let (_dir, hub, b1, t2) = hub_with_truncated_body();
     let b3 = spend_block(t2.block_hash(), t2.header.time + 600, 3, coinbase_out(&b1));
     let hash = b3.block_hash();
     let hsi = HeaderAndShortIds::from_block(&b3, 1, 2, &[0]).expect("compact header");
@@ -5189,13 +5174,12 @@ fn store_fault_on_cmpct_releases_the_body_ask() {
         "store fault is not a block verdict"
     );
     assert_eq!(hub.tip_hash(), Some(t2.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one hub: tip rejects, 64-byte body, in-block duplicates
 #[test]
 fn hostile_peer_session() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
 
@@ -5352,8 +5336,6 @@ fn hostile_peer_session() {
         "time-too-old caches BLOCK_FAILED"
     );
     assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A cached create height is not spendable once the fence drops that fk.
@@ -5362,7 +5344,7 @@ fn hostile_peer_session() {
 /// `bad-txns-inputs-missingorspent`.
 #[test]
 fn coinbase_spend_rejects_cached_height_after_disconnect() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = std::sync::Arc::new(hub);
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.mine(1, op_true, vec![]).unwrap();
@@ -5384,7 +5366,6 @@ fn coinbase_spend_rejects_cached_height_after_disconnect() {
     )
     .expect_err("a disconnected create is not a mature input");
     assert_eq!(err, "bad-txns-inputs-missingorspent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// One regtest node at height 101 checking block proposals, the Core
@@ -5420,7 +5401,7 @@ fn coinbase_spend_rejects_cached_height_after_disconnect() {
 /// `bad-txns-inputs-missingorspent` and the stale row is not decoded.
 #[test]
 fn check_block_proposal_prices_fees_and_rejects_on_one_chain() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = std::sync::Arc::new(hub);
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.confirm_empty_regtest(101).unwrap();
@@ -5576,7 +5557,6 @@ fn check_block_proposal_prices_fees_and_rejects_on_one_chain() {
         0,
         "a row with no fence height is not decoded"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn trust_log_text() -> String {
@@ -5607,7 +5587,7 @@ fn spend_coinbase(txid: bitcoin::Txid, sats: u64, spk: ScriptBuf) -> Transaction
 /// A side block whose parent header read is cancelled is not `BLOCK_FAILED`.
 #[test]
 fn cancelled_header_read_on_a_side_block_is_not_cached_invalid() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_050_000, 1);
@@ -5625,7 +5605,6 @@ fn cancelled_header_read_on_a_side_block_is_not_cached_invalid() {
         !hub.is_block_invalid(&side.block_hash()),
         "a cancelled header read must not be BLOCK_FAILED, err={err}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -5655,7 +5634,7 @@ fn store_fault_during_header_check_is_not_a_failed_block() {
 /// `bad-txns-nonfinal`.
 #[test]
 fn check_block_proposal_reads_medians_from_confirmed_headers() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let t0 = hub.tip_header().unwrap().time;
     let mut tip = hub.tip_hash().unwrap();
@@ -5695,14 +5674,13 @@ fn check_block_proposal_reads_medians_from_confirmed_headers() {
     hub.query.store().rebuild_height_fence().unwrap();
     let err = hub.check_block_proposal(&empty).unwrap_err();
     assert!(err.contains(missing), "tip median: {err}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Witness sigops are not in the structure walk. Eight P2WSH inputs of
 /// 10_000 `OP_CHECKSIG` each are the 80_000 limit; nine are over it.
 #[test]
 fn check_block_proposal_rejects_witness_sigops_over_the_limit() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.confirm_empty_regtest(101).unwrap();
     let ws = ScriptBuf::from_bytes(vec![0xac; 10_000]);
@@ -5773,7 +5751,6 @@ fn check_block_proposal_rejects_witness_sigops_over_the_limit() {
         hub.check_block_proposal(&over).unwrap_err(),
         "bad-blk-sigops"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `HaveInputs` drops a leading `OP_RETURN` and a script longer than
@@ -5811,7 +5788,7 @@ fn proposal_spend_of_an_unspendable_output_is_missing() {
         }
     }
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = Arc::new(hub);
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.confirm_empty_regtest(101).unwrap();
@@ -5874,7 +5851,6 @@ fn proposal_spend_of_an_unspendable_output_is_missing() {
         hub.check_block_proposal(&block).unwrap_err(),
         "bad-txns-inputs-missingorspent"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn spend_out(txid: bitcoin::Txid, value: u64) -> Transaction {
@@ -6000,7 +5976,6 @@ fn reconsider_skips_a_branch_that_fails() {
     let err = run_on_tip_accept(|| hub.reconsider_block_inner(tip)).unwrap_err();
     assert!(err.is_local_fault(), "{err}");
     assert!(hub.fork_tips.read().unwrap().iter().any(|h| h == tip));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `ActivateBestChainStep` after `invalidateblock`: a fork block that
@@ -6016,7 +5991,7 @@ fn invalidate_skips_a_fork_that_fails() {
         rbitcoin_consensus::grind_regtest_pow(&mut b.header);
         b
     }
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let t0 = hub.tip_header().unwrap().time;
     let mut a = vec![hub.tip_hash().unwrap()];
@@ -6102,7 +6077,6 @@ fn invalidate_skips_a_fork_that_fails() {
     // `reconsiderblock` clears the mark before it prunes the kept failure.
     hub.invalidated.set.write().unwrap().remove(&bad5_hash);
     assert_ne!(status(bad5_hash), Some("invalid"));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A block that extends the tip, claims difficulty 1, and has no matching
@@ -6576,7 +6550,7 @@ fn review_trust_side_header_mtp_is_held() {
 /// an excess coinbase, a same-block coinbase spend, and a bad script.
 #[test]
 fn review_trust_proposal_is_silent() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = std::sync::Arc::new(hub);
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.mine(1, op_true.clone(), vec![]).unwrap();
@@ -6646,7 +6620,6 @@ fn review_trust_proposal_is_silent() {
     );
     assert_proposal_silent();
     rbitcoin_log::capture_logs(false);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn assert_proposal_silent() {
@@ -6962,7 +6935,7 @@ fn is_timewarp(err: &NetError) -> bool {
 /// in-batch parent fails, and 600 s passes.
 #[test]
 fn bip94_off_tip_period_start_rejects_a_timewarp() {
-    let (dir, hub) = bip94_pad("bip94-off-tip");
+    let (_dir, hub) = bip94_pad("bip94-off-tip");
     let h2 = bip94_header_at(&hub, 2);
     let fork3 = bip94_child(&h2, h2.time + 2000, 0x31);
     let warped = bip94_child(&fork3, fork3.time - 601, 0x41);
@@ -6971,14 +6944,13 @@ fn bip94_off_tip_period_start_rejects_a_timewarp() {
     let floor = bip94_child(&fork3, fork3.time - 600, 0x42);
     hub.ensure_headers_batch(&[fork3, floor])
         .expect("600 s before the parent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP94 on a branch: the period start after the fork block is judged on
 /// the branch parent's time.
 #[test]
 fn bip94_branch_period_start_rejects_a_timewarp() {
-    let (dir, hub) = bip94_pad("bip94-branch");
+    let (_dir, hub) = bip94_pad("bip94-branch");
     let h2 = bip94_header_at(&hub, 2);
     let fork3 = bip94_child(&h2, h2.time + 2000, 0x31);
     let block = |header| Block {
@@ -6993,13 +6965,12 @@ fn bip94_branch_period_start_rejects_a_timewarp() {
     let floor = bip94_child(&fork3, fork3.time - 600, 0x42);
     hub.accept_branch_check_headers(&arcs(&[block(fork3), block(floor)]), Some(2))
         .expect("600 s before the parent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP94 on a block proposal (Core `TestBlockValidity`).
 #[test]
 fn bip94_proposal_rejects_a_timewarp() {
-    let (dir, hub) = bip94_pad("bip94-proposal");
+    let (_dir, hub) = bip94_pad("bip94-proposal");
     let tip = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
     let template = hub
         .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
@@ -7014,7 +6985,6 @@ fn bip94_proposal_rejects_a_timewarp() {
     floor.header.time = tip.time - 600;
     hub.check_block_proposal(&floor)
         .expect("600 s before the parent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Regtest with BIP 54 on and a 4-block difficulty period, with one block
@@ -7083,7 +7053,7 @@ fn is_negative_interval(err: &NetError) -> bool {
 /// before its in-batch parent fails, and two hours passes.
 #[test]
 fn bip54_off_tip_period_start_rejects_a_timewarp() {
-    let (dir, hub) = bip54_pad("bip54-off-tip", &BIP54_BEFORE_PERIOD);
+    let (_dir, hub) = bip54_pad("bip54-off-tip", &BIP54_BEFORE_PERIOD);
     let h2 = bip94_header_at(&hub, 2);
     let fork3 = bip94_child(&h2, h2.time + 10_000, 0x31);
     let warped = bip94_child(&fork3, fork3.time - 7201, 0x41);
@@ -7092,7 +7062,6 @@ fn bip54_off_tip_period_start_rejects_a_timewarp() {
     let floor = bip94_child(&fork3, fork3.time - 7200, 0x42);
     hub.ensure_headers_batch(&[fork3, floor])
         .expect("two hours before the parent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP 54 on header sync: a period's last header before the period's first
@@ -7100,7 +7069,7 @@ fn bip54_off_tip_period_start_rejects_a_timewarp() {
 /// batch, then the parent is the confirmed tip.
 #[test]
 fn bip54_header_sync_rejects_a_negative_interval() {
-    let (dir, hub) = bip54_pad("bip54-neg-sync", &BIP54_INSIDE_PERIOD);
+    let (_dir, hub) = bip54_pad("bip54-neg-sync", &BIP54_INSIDE_PERIOD);
     hub.clock.set_mock(i64::from(BIP54_PERIOD_FIRST));
     let h5 = bip94_header_at(&hub, 5);
     let fork6 = bip94_child(&h5, h5.time + 10_000, 0x61);
@@ -7118,14 +7087,13 @@ fn bip54_header_sync_rejects_a_negative_interval() {
     let level = bip94_child(&tip, BIP54_PERIOD_FIRST, 0x74);
     hub.ensure_headers_batch(&[level])
         .expect("the first header's own time");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP 54 on a branch: the period's last block is judged against the
 /// branch's own first header, here the fork block itself.
 #[test]
 fn bip54_branch_rejects_a_negative_interval() {
-    let (dir, hub) = bip54_pad("bip54-neg-branch", &BIP54_BEFORE_PERIOD);
+    let (_dir, hub) = bip54_pad("bip54-neg-branch", &BIP54_BEFORE_PERIOD);
     let fork_first = BIP54_T0 + 90_000;
     hub.clock.set_mock(i64::from(fork_first));
     let block = |header| Block {
@@ -7145,7 +7113,6 @@ fn bip54_branch_rejects_a_negative_interval() {
     let level = bip94_child(&fork6, fork_first, 0x72);
     hub.accept_branch_check_headers(&branch(level), Some(3))
         .expect("the first header's own time");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP 54 on a block proposal (Core `TestBlockValidity`) and on the block a
@@ -7167,7 +7134,7 @@ fn bip54_proposal_and_tip_block_reject_both_time_faults() {
         .expect("two hours before the parent");
     let _ = std::fs::remove_dir_all(dir);
 
-    let (dir, hub) = bip54_pad("bip54-proposal-neg", &BIP54_INSIDE_PERIOD);
+    let (_dir, hub) = bip54_pad("bip54-proposal-neg", &BIP54_INSIDE_PERIOD);
     hub.clock.set_mock(i64::from(BIP54_PERIOD_FIRST));
     let template = bip54_block(&hub, ScriptBuf::from_bytes(vec![0x51]), vec![]);
     assert_eq!(
@@ -7188,7 +7155,6 @@ fn bip54_proposal_and_tip_block_reject_both_time_faults() {
         .expect("the first header's own time");
     hub.accept_block(template).expect("a valid period end");
     assert_eq!(hub.tip_height(), Some(7));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP 54 on a block proposal and on the tip block: the coinbase is
@@ -7196,7 +7162,7 @@ fn bip54_proposal_and_tip_block_reject_both_time_faults() {
 /// locktime apply.
 #[test]
 fn bip54_coinbase_is_timelocked_to_its_height() {
-    let (dir, hub) = bip54_pad("bip54-coinbase", &[10_000]);
+    let (_dir, hub) = bip54_pad("bip54-coinbase", &[10_000]);
     let pay = || ScriptBuf::from_bytes(vec![0x51]);
     let rejects = |block: Block, reason: &str| {
         assert_eq!(hub.check_block_proposal(&block).unwrap_err(), reason);
@@ -7226,7 +7192,6 @@ fn bip54_coinbase_is_timelocked_to_its_height() {
     hub.accept_block(any_other_sequence)
         .expect("a sequence that is not final");
     assert_eq!(hub.tip_height(), Some(2));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `OP_0 OP_IF <checkmultisigs> <checksigs> OP_ENDIF OP_1`: anyone can spend
@@ -7384,7 +7349,7 @@ fn bip94_off_tip_retarget_scales_the_period_first_bits() {
 /// read and three output decodes.
 #[test]
 fn check_block_proposal_decodes_only_the_spent_outputs_of_a_wide_parent() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = std::sync::Arc::new(hub);
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     hub.confirm_empty_regtest(101).unwrap();
@@ -7430,12 +7395,11 @@ fn check_block_proposal_decodes_only_the_spent_outputs_of_a_wide_parent() {
         3,
         "only the three spent outputs decoded"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn try_apply_held_store_fault_is_not_a_failed_block() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let side = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
@@ -7450,7 +7414,6 @@ fn try_apply_held_store_fault_is_not_a_failed_block() {
         !hub.is_block_invalid(&side_hash),
         "a store fault must not mark the held tip"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -7517,7 +7480,6 @@ fn chain_pin_blocks_only_does_not_maintain_the_pool() {
         !mp.pool_maintained(),
         "blocksonly must not start pool maintenance"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A marked grandparent of another mark is under that mark. Deleting `!`
@@ -7526,7 +7488,7 @@ fn chain_pin_blocks_only_does_not_maintain_the_pool() {
 /// the grandparent either way.
 #[test]
 fn chain_pin_a_marked_grandparent_is_not_a_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let time = hub.tip_header().unwrap().time;
@@ -7552,7 +7514,6 @@ fn chain_pin_a_marked_grandparent_is_not_a_tip() {
         !tips.iter().any(|t| t.hash == a.block_hash()),
         "the marked grandparent is under that tip: {tips:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Off a retarget boundary, bits that are not the pow limit are the answer.
@@ -7597,7 +7558,6 @@ fn chain_pin_invalidating_a_fresh_tip_does_not_maintain() {
         !mp.pool_maintained(),
         "leaving a fresh tip does not start pool maintenance"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// No outer template hold, so maintenance runs. Deleting `!` skips it.
@@ -7615,7 +7575,6 @@ fn chain_pin_a_reorg_without_a_hold_maintains_the_pool() {
         mp.pool_maintained(),
         "a reorg with no template hold maintains the pool"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The RPC tip wait follows the job that is running. An empty body returns
@@ -7661,7 +7620,7 @@ fn chain_pin_rpc_tip_wait_blocks_until_the_job_finishes() {
 /// A disconnect that fails before the tip moves leaves that block connected.
 #[test]
 fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.confirm_empty_regtest(1).unwrap();
     let tip = hub.tip_hash().unwrap();
     let height = hub.tip_height().unwrap();
@@ -7681,7 +7640,6 @@ fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
         hub.is_connected(&tip),
         "the tip did not move, so the block stays connected"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(debug_assertions)]
@@ -7703,7 +7661,7 @@ fn generate_stops_before_the_fail_latch() {
 
 #[test]
 fn remember_failed_accept_skips_not_found() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let missing = BlockHash::from_byte_array([0x11; 32]);
     hub.remember_failed_accept(missing, &NetError::Consensus("Block not found".into()));
@@ -7711,7 +7669,6 @@ fn remember_failed_accept_skips_not_found() {
     let marked = BlockHash::from_byte_array([0x22; 32]);
     hub.remember_failed_accept(marked, &NetError::Consensus("high-hash".into()));
     assert!(hub.is_block_invalid(&marked));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -7736,7 +7693,6 @@ fn prune_failed_stays_pending_when_the_file_cannot_write() {
         !hub.note_failed_connect(h2),
         "retry still cannot write while the path is a directory"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Equal work and equal sequence is a tie. The candidate does not beat the
@@ -7750,7 +7706,7 @@ fn held_branch_beats_equal_seq_does_not_prefer_the_candidate() {
 
 #[test]
 fn chaintips_invalid_outranks_a_held_valid_headers_row() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let side = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
@@ -7765,12 +7721,11 @@ fn chaintips_invalid_outranks_a_held_valid_headers_row() {
         .find(|t| t.hash == hash)
         .map(|t| t.status);
     assert_eq!(status, Some("invalid"));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn header_ancestry_stops_at_a_connected_parent() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
@@ -7785,12 +7740,11 @@ fn header_ancestry_stops_at_a_connected_parent() {
         .map(|t| t.status);
     assert_eq!(status, Some("headers-only"));
     assert!(!hub.is_block_invalid(&child.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn precious_later_equal_work_held_tip_wins() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -7818,12 +7772,11 @@ fn precious_later_equal_work_held_tip_wins() {
     );
     run_on_tip_accept(|| hub.invalidate_block_inner(a1_hash)).unwrap();
     assert_eq!(hub.tip_hash(), Some(c1_hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn check_block_proposal_allows_time_at_mtp() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     let mut block = hub.assemble_block_to_script(op_true, vec![]).unwrap();
@@ -7837,7 +7790,6 @@ fn check_block_proposal_allows_time_at_mtp() {
         hub.check_block_proposal(&block).unwrap_err(),
         "time-too-old"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// IBD look-ahead height is the last increasing anchor on the fast path.
@@ -7845,7 +7797,7 @@ fn check_block_proposal_allows_time_at_mtp() {
 /// publish. Refresh after an invalid ancestor keeps the proved prefix.
 #[test]
 fn ibd_header_publish_tracks_look_ahead_height() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -7969,13 +7921,50 @@ fn ibd_header_publish_tracks_look_ahead_height() {
         1,
         "re-submitting an invalid header with a connected parent does not raise the proved height"
     );
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Fast publish is same-epoch with no invalid marks, or a reusable prefix
+/// after an invalid mark.
+#[test]
+fn ibd_header_publish_fast_path_is_epoch_or_reusable() {
+    let (_dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let epoch0 = hub.ibd_header_epoch();
+    let look = BlockHash::from_byte_array([0x51; 32]);
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch0, vec![(look, 4)]),
+        Some(epoch0),
+        "same epoch and empty invalid is the fast path"
+    );
+    assert_eq!(hub.best_header_height(), 4);
+
+    let gen = hub.tip_hash().unwrap();
+    let t0 = hub.tip_header().unwrap().time;
+    let b1 = mine(gen, t0.saturating_add(1), 1);
+    hub.ensure_header(&b1.header).unwrap();
+    let side = mine_distinct(gen, t0.saturating_add(20), 1, &[b1.block_hash()]);
+    hub.ensure_header(&side.header).unwrap();
+    hub.note_invalid_block(side.block_hash());
+    let epoch1 = hub.ibd_header_epoch();
+    assert_ne!(epoch1, epoch0);
+    let walk = vec![(b1.block_hash(), 1)];
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch1, walk.clone()),
+        None,
+        "a new invalid mark is not the epoch-empty fast path"
+    );
+    hub.refresh_header_report();
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch1, walk),
+        Some(epoch1),
+        "a proved walk is the reusable fast path"
+    );
 }
 
 /// Reconsider of a losing fork parks the leaf, not an ancestor under it.
 #[test]
 fn reconsider_losing_fork_parks_only_the_leaf() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8019,14 +8008,13 @@ fn reconsider_losing_fork_parks_only_the_leaf() {
         !forks.contains(&c2_hash),
         "an ancestor under a parked leaf is not itself a fork tip: {forks:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A heavier time-reject fork is tried once and is not a mark. The next
 /// most-work valid fork still connects.
 #[test]
 fn invalidate_skips_a_time_reject_heavier_fork() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8052,13 +8040,12 @@ fn invalidate_skips_a_time_reject_heavier_fork() {
     run_on_tip_accept(|| hub.invalidate_block_inner(a2_hash)).unwrap();
     assert_eq!(hub.tip_hash(), Some(v2_hash));
     assert!(!hub.is_block_invalid(&late[2]));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Equal-work precious at the same height reorgs. The new tip is not held.
 #[test]
 fn precious_equal_height_received_block_is_not_held() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8078,14 +8065,13 @@ fn precious_equal_height_received_block_is_not_held() {
         hub.held_body(&b1_hash).is_none(),
         "a connected equal-height tip is not held"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A zero-target held child cannot be ranked. Invalidate still connects the
 /// valid parent and does not return that consensus skip as a fault.
 #[test]
 fn zero_target_held_child_does_not_fail_invalidate() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8100,14 +8086,13 @@ fn zero_target_held_child_does_not_fail_invalidate() {
     hub.hold_body(Arc::new(child), false);
     run_on_tip_accept(|| hub.invalidate_block_inner(a1_hash)).unwrap();
     assert_eq!(hub.tip_hash(), Some(p));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A store fault while ActivateBestChain connects a side branch is not a
 /// block verdict.
 #[test]
 fn activate_best_side_branch_store_fault_is_not_a_failed_block() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8125,14 +8110,13 @@ fn activate_best_side_branch_store_fault_is_not_a_failed_block() {
         !hub.is_block_invalid(&b1_hash),
         "a store fault on the side branch is not a block verdict"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// T1: two equal-work siblings are scripted together and exactly one becomes
 /// the tip. The held sibling is discovered before its own lane job runs.
 #[test]
 fn equal_work_sibling_pair_connects_exactly_one_tip() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t = 1_700_000_000u32;
@@ -8187,7 +8171,6 @@ fn equal_work_sibling_pair_connects_exactly_one_tip() {
         "{out_c:?}"
     );
     assert_eq!(hub.tip_hash(), Some(child.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// P2PK needs a signature; an empty scriptSig fails the script stage.
@@ -8202,7 +8185,7 @@ fn p2pk_requires_sig() -> ScriptBuf {
 /// honest block invalid. The valid sibling wins and the bad hash is marked.
 #[test]
 fn pair_script_invalid_sibling_loses_and_is_marked() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t = 1_700_000_000u32;
@@ -8235,14 +8218,13 @@ fn pair_script_invalid_sibling_loses_and_is_marked() {
         hub.accept_received_block(child.clone()).unwrap(),
         AcceptOutcome::Accepted { height: 103 }
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// T3: a heavier held branch whose first block fails scripts must not strand
 /// the valid tip child. The branch is recorded and the child connects.
 #[test]
 fn failed_heavier_branch_does_not_strand_the_tip_child() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t = 1_700_000_000u32;
@@ -8284,14 +8266,13 @@ fn failed_heavier_branch_does_not_strand_the_tip_child() {
     );
     assert_eq!(hub.tip_hash().unwrap(), child.block_hash());
     assert!(hub.is_block_invalid(&q1.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// T3: a valid heavier held branch connects before the tip child. The child
 /// is parked and its caller is told it did not win.
 #[test]
 fn valid_heavier_branch_wins_before_the_tip_child() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t = 1_700_000_000u32;
@@ -8319,7 +8300,6 @@ fn valid_heavier_branch_wins_before_the_tip_child() {
     assert_eq!(hub.tip_height(), Some(103));
     assert!(!hub.is_connected(&child.block_hash()));
     assert!(hub.held_body(&child.block_hash()).is_some());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The pair winner can fail its write with no index wave. The loser was
@@ -8328,7 +8308,7 @@ fn valid_heavier_branch_wins_before_the_tip_child() {
 /// jobs so an unclaimed chunk remains when it is withdrawn.
 #[test]
 fn pair_winner_write_failure_promotes_an_unpublished_loser() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.confirm_empty_regtest(101).unwrap();
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
@@ -8384,7 +8364,6 @@ fn pair_winner_write_failure_promotes_an_unpublished_loser() {
     assert_eq!(hub.tip_hash(), Some(good.block_hash()));
     assert!(hub.is_block_invalid(&bad.block_hash()));
     assert!(hub.held_body(&bad.block_hash()).is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A side block held as a body (a `submitblock` that lost a race) gets its
@@ -8397,7 +8376,7 @@ fn held_body_has_a_header_row_and_a_held_orphan_does_not() {
     use rbitcoin_net::peer::{
         header_announcement_connects, header_is_stored, persist_pending_header_path,
     };
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = hub.tip_header().unwrap().time;
@@ -8444,5 +8423,4 @@ fn held_body_has_a_header_row_and_a_held_orphan_does_not() {
         !header_announcement_connects(&hub, &pending, d.header.prev_blockhash),
         "a header on a held orphan is unconnecting"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }

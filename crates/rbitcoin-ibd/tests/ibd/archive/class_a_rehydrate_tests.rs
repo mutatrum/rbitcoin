@@ -65,19 +65,18 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
 
 #[test]
 fn class_a_rehydrate_max_zero_is_zero() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-max0");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-max0");
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let feed = ConfirmFeed::new();
     assert_eq!(
         rehydrate_class_a_into_body_queue(&hub, &mut st, &feed, 0).unwrap(),
         0
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn class_a_rehydrate_makes_tip_plus_one_claim_ready() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-rehydrate");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-rehydrate");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let time = 1_300_000_000u32;
@@ -130,13 +129,11 @@ fn class_a_rehydrate_makes_tip_plus_one_claim_ready() {
     // Idempotent: second call counts already-queued as ready, no error.
     let n2 = rehydrate_class_a_into_body_queue(&hub, &mut st, &feed, 32).unwrap();
     assert_eq!(n2, 3);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn bq_rehydrate_residue_keep_drop_gap_and_unknown() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let time = 1_300_000_000u32;
@@ -220,13 +217,11 @@ fn bq_rehydrate_residue_keep_drop_gap_and_unknown() {
     );
     assert_eq!(st.header_fks.get(&hashes[1]).copied(), Some(fks[1]));
     assert_eq!(feed.size_snap().0, 2);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn bq_rehydrate_no_tip_keeps_height_zero() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate-notip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate-notip");
     assert!(hub.tip_height().is_none());
     let h = BlockHash::from_byte_array([0x22; 32]);
     hub.query
@@ -270,13 +265,11 @@ fn bq_rehydrate_no_tip_keeps_height_zero() {
         st.height_to_hash.get(&0).map(|h| h.to_byte_array()),
         Some(hash)
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn bq_rehydrate_does_not_offer_a_competing_leftover() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate-fork");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-rehydrate-fork");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let tip = mine(gen, 1_300_010_000, 1);
@@ -314,13 +307,12 @@ fn bq_rehydrate_does_not_offer_a_competing_leftover() {
         st.path_prev.get(&fork_child.block_hash()).copied(),
         Some(sib.block_hash())
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A gap height that is only pending is not marked missing.
 #[test]
 fn bq_gap_pending_only_stays_pending() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-gap-pending");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bq-gap-pending");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let time = 1_300_000_000u32;
@@ -353,13 +345,12 @@ fn bq_gap_pending_only_stays_pending() {
         st.body.is_missing(&hashes[0]),
         "an empty gap height is marked missing"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Store Class A at tip+1 is offered when the known cache does not have it.
 #[test]
 fn class_a_rehydrate_offers_store_without_known_cache() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-store-only");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-store-only");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b = mine(gen, 1_300_000_600, 1);
@@ -375,14 +366,13 @@ fn class_a_rehydrate_offers_store_without_known_cache() {
     let n = rehydrate_class_a_into_body_queue(&hub, &mut st, &feed, 32).unwrap();
     assert_eq!(n, 1, "store Class A at tip+1 is offered");
     assert!(hub.query.block_queue_has_height(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A reconstructed header whose nonce no longer matches the indexed hash
 /// is not offered. Merkle still matches the stored transactions.
 #[test]
 fn class_a_rehydrate_rejects_a_hash_mismatch() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-hash-mismatch");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-hash-mismatch");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b = mine(gen, 1_300_000_600, 1);
@@ -421,5 +411,4 @@ fn class_a_rehydrate_rejects_a_hash_mismatch() {
         !hub.query.is_block_archived(&hash.to_byte_array()).unwrap(),
         "Class A is cleared after the header check fails"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }

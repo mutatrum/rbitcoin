@@ -570,12 +570,37 @@ fn output_tail(bytes: &[u8]) -> String {
     format!("{}\n...\n{tail}", lines[i..end].join("\n"))
 }
 
+/// The book's only peer has the genesis block alone. Catch-up ends there and
+/// the node enters tip mode, Esplora included, without `--connect`.
+async fn genesis_book_peer(root: &Path, ip: Ipv4Addr) {
+    let peer_root = root.join("genesis-peer");
+    std::fs::create_dir_all(&peer_root).expect("genesis peer dir");
+    let (peer, addrs) = listen_shared(&peer_root, &[ip], &[]).await;
+    assert_eq!(peer.tip_height(), Some(0));
+    let dir = root.join("genesis-syncer");
+    let mut cfg = base_cfg(&dir);
+    cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(
+        "127.0.0.1:0".parse().expect("esplora"),
+    ));
+    write_book(&dir, &addrs);
+    let mut join = spawn_run(cfg);
+    let rpc = published_listener(&dir, "rpc", Duration::from_secs(40), &mut join).await;
+    published_listener(&dir, "esplora", Duration::from_secs(40), &mut join).await;
+    let info = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getblockchaininfo", json!([]))
+        .await
+        .expect("getblockchaininfo");
+    assert_eq!(info["result"]["blocks"], 0, "{info}");
+    assert_eq!(info["result"]["initialblockdownload"], false, "{info}");
+    stop_node(rpc, join).await;
+    peer.shutdown().await;
+}
+
 async fn journey() {
-    let (ips, _lo) = routable_locals((LEARNED_PEERS + 1) as u8);
+    let (ips, _lo) = routable_locals((LEARNED_PEERS + 2) as u8);
     let home = TestDatadir::new().expect("temp");
     let root = home.path();
     let blocks = two_blocks();
-    let (listener, addrs) = listen_shared(&root, &ips, &blocks).await;
+    let (listener, addrs) = listen_shared(&root, &ips[..=LEARNED_PEERS], &blocks).await;
     book_refill(&root, &addrs[..MAX_OUT as usize]).await;
     let others = &addrs[1..];
     assert_eq!(others.len(), LEARNED_PEERS);
@@ -587,6 +612,7 @@ async fn journey() {
     stale_rotation(&root, &addrs[..6], true).await;
     stale_rotation(&root, &addrs[..6], false).await;
     listener.shutdown().await;
+    genesis_book_peer(&root, ips[LEARNED_PEERS + 1]).await;
 }
 
 fn spawn_journey(netns: bool) -> Output {

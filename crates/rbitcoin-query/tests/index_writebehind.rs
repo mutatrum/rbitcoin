@@ -269,7 +269,7 @@ fn per_height_jobs_match_serial_window() {
     use rbitcoin_store::{InputRecord, OutputRecord};
 
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-jobs");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-jobs");
     q.set_block_filter_index(true).unwrap();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
 
@@ -384,7 +384,6 @@ fn per_height_jobs_match_serial_window() {
         !commit_window(&q, &stale, &stages).unwrap().ok,
         "a window whose confirmed tip moved must request resync"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
@@ -392,7 +391,7 @@ fn released_builder_crosses_a_full_window_and_success_does_not_resync() {
     use rbitcoin_query::testutil::FixtureChain;
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-full-window");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-full-window");
     q.set_block_filter_index(true).unwrap();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
 
@@ -487,8 +486,6 @@ fn released_builder_crosses_a_full_window_and_success_does_not_resync() {
     );
     assert_eq!(q.filter_index_next(), Some(short_tip + 1));
     assert_eq!(q.tweak_index_next(), Some(short_tip + 1));
-
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
@@ -496,7 +493,7 @@ fn filter_catchup_callback_fires_only_after_the_released_tip() {
     use rbitcoin_query::testutil::FixtureChain;
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-filter-catchup");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-filter-catchup");
     q.set_block_filter_index(true).unwrap();
     let mut prev_fk = Fk::NULL;
     let mut prev_hash = None;
@@ -574,8 +571,6 @@ fn filter_catchup_callback_fires_only_after_the_released_tip() {
             .any(|line| line.contains("blockfilter: caught up through=1;")),
         "{lines:?}"
     );
-
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// Heights `0..=through`, one coinbase each.
@@ -642,7 +637,7 @@ fn index_stage_begins_a_window_behind_and_ends_past_the_target() {
 /// counts from its own start and ends at its own total.
 #[test]
 fn released_builder_reports_each_index_from_its_start() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-released");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-released");
     q.set_block_filter_index(true).unwrap();
     let tip = WINDOW_HEIGHTS + 1;
     coinbase_chain(&q, tip);
@@ -667,12 +662,11 @@ fn released_builder_reports_each_index_from_its_start() {
             ("sp_tweaks build", 0, total - 1, total - 1),
         ]
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
 fn startup_repair_reports_only_the_indexes_it_seals() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-repair");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-repair");
     q.set_block_filter_index(true).unwrap();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let tip = WINDOW_HEIGHTS + 1;
@@ -692,7 +686,6 @@ fn startup_repair_reports_only_the_indexes_it_seals() {
     assert_eq!(q.tweak_index_next(), Some(0));
     let total = u64::from(tip) + 1;
     assert_eq!(fin, [("blockfilter build", 1, total, total)]);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The write-behind IO thread registers the stage from the watermark
@@ -700,7 +693,7 @@ fn startup_repair_reports_only_the_indexes_it_seals() {
 /// it began.
 #[test]
 fn writebehind_registers_a_stage_for_a_wide_gap() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-wb");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-progress-wb");
     q.set_block_filter_index(true).unwrap();
     let tip = WINDOW_HEIGHTS + 1;
     coinbase_chain(&q, tip);
@@ -728,7 +721,6 @@ fn writebehind_registers_a_stage_for_a_wide_gap() {
     let fin = finished_index_stages();
     progress::capture_finished(false);
     assert_eq!(fin, [("blockfilter build", 0, 0, u64::from(tip) + 1)]);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 fn header_rec(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> rbitcoin_store::HeaderRecord {

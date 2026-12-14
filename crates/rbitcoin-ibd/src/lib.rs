@@ -33,3 +33,22 @@ pub async fn sync_cancellable(
     )
     .await
 }
+
+/// [`sync_cancellable`], answering how IBD ended ([`ibd::IbdOutcome`]).
+pub async fn sync_outcome_cancellable(
+    node: &rbitcoin_net::P2PNode,
+    peers: &[rbitcoin_net::NetAddr],
+    cfg: ibd::IbdConfig,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<ibd::IbdOutcome, rbitcoin_net::NetError> {
+    ibd::ibd_outcome_cancellable(
+        std::sync::Arc::clone(&node.hub),
+        node.magic,
+        node.local_addr,
+        peers,
+        cfg,
+        cancel,
+        Some(std::sync::Arc::clone(&node.peers)),
+    )
+    .await
+}

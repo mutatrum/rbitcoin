@@ -49,7 +49,6 @@ fn query_open_clears_strong_above_tip() {
         !q.store().strong_tx.is_strong(leftover).unwrap(),
         "open must clear leftover strong above the fence"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -119,7 +118,7 @@ fn held_pread_fault_string_exhausts_lookup_recover_at_same_tip() {
 
 #[test]
 fn published_tip_is_in_the_height_index() {
-    let (dir, q) = temp_query("pub-tip-index");
+    let (_dir, q) = temp_query("pub-tip-index");
     q.store()
         .confirmed
         .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
@@ -131,12 +130,115 @@ fn published_tip_is_in_the_height_index() {
         Some(Height(0)),
         "a published tip with no stored header is served from the height index"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty index only absorbs a single height-0 row. Two rows, or height 1,
+/// wait for catch-up.
+#[test]
+fn genesis_publish_indexes_only_a_single_height_zero_row() {
+    let (_dir, q) = temp_query("pub-genesis-and");
+    q.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
+        .unwrap();
+    q.publish_confirmed_rows(&[([0x11; 32], 0), ([0x22; 32], 0)]);
+    q.read_height_index(|index| {
+        assert!(index.tip.is_none());
+        assert!(index.map.is_empty());
+    });
+    q.publish_confirmed_rows(&[([0x33; 32], 1)]);
+    q.read_height_index(|index| {
+        assert!(index.tip.is_none());
+        assert!(!index.map.contains_key(&[0x33; 32]));
+    });
+    q.publish_confirmed_tip(0, [0xab; 32]);
+    assert_eq!(q.height_of_hash(&[0xab; 32]).unwrap(), Some(Height(0)));
+}
+
+/// Compact copies the tail only when the dropped prefix is at least as long.
+/// A short prefix stays in place.
+#[test]
+fn milestone_path_compact_skips_a_short_prefix() {
+    let mut p = rbitcoin_query::MilestonePath::default();
+    p.compact();
+    assert_eq!(p.live_start(), 0);
+    p.note(0, [1; 32]);
+    p.note(1, [2; 32]);
+    p.note(2, [3; 32]);
+    p.drop_through(0);
+    let start = p.live_start();
+    assert!(start > 0);
+    assert!(start < p.logical_len());
+    p.compact();
+    assert_eq!(p.live_start(), start, "a short prefix is not copied");
+    assert_eq!(p.hash_at(1), Some([2; 32]));
+    assert_eq!(p.hash_at(2), Some([3; 32]));
+}
+
+/// A dropped prefix as long as the live tail is copied to the front.
+#[test]
+fn milestone_path_copies_an_equal_prefix() {
+    let mut p = rbitcoin_query::MilestonePath::default();
+    p.note(0, [1; 32]);
+    p.note(1, [2; 32]);
+    p.note(2, [3; 32]);
+    p.note(3, [4; 32]);
+    p.drop_through(1);
+    assert_eq!(p.live_start(), 0, "an equal prefix is copied");
+    assert_eq!(p.hash_at(2), Some([3; 32]));
+    assert_eq!(p.hash_at(3), Some([4; 32]));
+    assert_eq!(p.hash_at(0), None);
+    assert_eq!(p.hash_at(1), None);
+}
+
+/// Empty wants do not read a missing height. An unretained height does not
+/// open the keep file.
+#[test]
+fn read_spill_rows_skips_empty_or_unretained() {
+    let (_dir, q) = temp_query("spill-or");
+    assert!(
+        q.read_spill_rows(0, &[]).unwrap().is_empty(),
+        "empty wants must not require a block at that height"
+    );
+    let (h0, ta) = coinbase_block(0, Fk::NULL, None);
+    let _ = q.connect_block(Height(0), &h0, &[ta]).unwrap();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    // No keep file exists: a missing file also yields an empty map. The
+    // trace is what shows the retention guard never opened it.
+    #[cfg(debug_assertions)]
+    rbitcoin_query::arm_spill_read_trace();
+    assert!(
+        q.read_spill_rows(0, &[(fk, 1)]).unwrap().is_empty(),
+        "a pruned unpinned height is not read"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        rbitcoin_query::take_spill_reads(),
+        0,
+        "a pruned unpinned height must not open the keep file"
+    );
+}
+
+/// Prune off, or an empty fk list, does not stage RAM. Deleting either
+/// return would look up a missing block or write a keep file.
+#[cfg(debug_assertions)]
+#[test]
+fn note_seqsigwit_ram_at_skips_when_prune_off_or_empty() {
+    let (_dir, q) = temp_query("ssw-ram-or");
+    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[Fk(1)])
+        .unwrap();
+    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
+    q.set_prune_seqsigwit(true).unwrap();
+    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[]).unwrap();
+    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
+    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").is_file());
 }
 
 #[test]
 fn extend_refuses_a_height_the_store_already_left() {
-    let (dir, q) = temp_query("idx-left-height");
+    let (_dir, q) = temp_query("idx-left-height");
     q.store()
         .confirmed
         .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
@@ -154,12 +256,11 @@ fn extend_refuses_a_height_the_store_already_left() {
         .unwrap();
     assert!(q.extend_height_index(&[(stale, 1)], 1, Some(0), false));
     assert_eq!(q.height_of_hash(&stale).unwrap(), Some(Height(1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn published_height_answers_below_the_store_tip_before_the_index_shrinks() {
-    let (dir, q) = temp_query("pub-h-shrink");
+    let (_dir, q) = temp_query("pub-h-shrink");
     let hashes = h2h_pad_0_4(&q);
     assert_eq!(q.published_height_of_hash(&hashes[4]), Some(Height(4)));
     // A disconnect lowers the store tip before it shrinks the index.
@@ -178,7 +279,6 @@ fn published_height_answers_below_the_store_tip_before_the_index_shrinks() {
         None,
         "the height the store left is not connected"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -201,7 +301,7 @@ fn published_height_does_not_fill_a_lagging_index() {
 
 #[test]
 fn height_index_catchup_does_not_hold_the_lock_across_header_reads() {
-    let (dir, q) = temp_query("h2h-lock");
+    let (_dir, q) = temp_query("h2h-lock");
     let hashes = h2h_pad_0_4(&q);
     q.leave_height_index_gap_for_test(1);
     rbitcoin_query::chain_view::reset_index_io_under_lock();
@@ -213,12 +313,54 @@ fn height_index_catchup_does_not_hold_the_lock_across_header_reads() {
         "catch-up reads headers before taking height_by_hash"
     );
     assert_height(&q, &hashes[4], 4);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disconnect_clears_published_tip_when_the_replacement_header_is_missing() {
+    let (_dir, q) = temp_query("disconnect-missing-header");
+    let hashes = h2h_pad_0_4(&q);
+    assert_eq!(q.published_tip().unwrap().hash, hashes[4]);
+    q.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(3), 0)
+        .unwrap();
+
+    let err = q.disconnect_tip().unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Corrupt("disconnect left a tip with no header")
+    ));
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    assert!(q.published_tip().is_none(), "removed tip still published");
+}
+
+#[test]
+fn disconnect_clears_published_tip_when_the_replacement_header_read_fails() {
+    let (_dir, q) = temp_query("disconnect-header-io");
+    let hashes = h2h_pad_0_4(&q);
+    q.disconnect_tip().unwrap();
+    let tip = q.published_tip().unwrap();
+    assert_eq!((tip.height, tip.hash), (3, hashes[3]));
+
+    Query::fail_header_reads_at_height(Some(2));
+    let result = q.disconnect_tip();
+    Query::fail_header_reads_at_height(None);
+    let err = result.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            StoreError::Io { path, source }
+                if path == &q.store().path().join("header.body") && source.to_string() == "header read"
+        ),
+        "{err}"
+    );
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert!(q.published_tip().is_none(), "removed tip still published");
 }
 
 #[test]
 fn seed_published_tip_refuses_a_tip_with_no_header() {
-    let (dir, q) = temp_query("seed-no-header");
+    let (_dir, q) = temp_query("seed-no-header");
     q.store()
         .confirmed
         .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 0)
@@ -230,7 +372,6 @@ fn seed_published_tip_refuses_a_tip_with_no_header() {
         "{err}"
     );
     assert!(q.published_tip().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn temp_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
@@ -239,33 +380,44 @@ fn temp_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
 
 #[test]
 fn lookup_started_hi_none_until_set() {
-    let (dir, q) = temp_query("started-hi");
+    let (_dir, q) = temp_query("started-hi");
     assert!(q.lookup_started_hi().is_none());
     assert!(q.class_a_hi().is_none());
-    q.set_lookup_started_hi(Some(4));
+    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(4));
     q.set_class_a_hi(Some(2));
     assert_eq!(q.lookup_started_hi(), Some(4));
     assert_eq!(q.class_a_hi(), Some(2));
-    q.set_lookup_started_hi(None);
+    q.set_lookup_started_hi(q.lookup_taken_gen(), None);
     assert!(q.lookup_started_hi().is_none());
-    q.note_lookup_tiponly_start(12);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 12);
     assert_eq!(q.lookup_started_hi(), Some(12));
-    q.note_lookup_tiponly_start(7);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 7);
     assert_eq!(
         q.lookup_started_hi(),
         Some(12),
         "TipOnly start must never rewind"
     );
-    q.note_lookup_tiponly_start(40);
+    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 40);
     assert_eq!(q.lookup_started_hi(), Some(40));
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_older_rearm_does_not_replace_a_newer_started_rewind() {
+    let (_dir, q) = temp_query("started-rearm-order");
+    let older = q.set_lookup_taken_hi(Some(8));
+    let newer = q.set_lookup_taken_hi(Some(3));
+    q.set_lookup_started_hi(newer, Some(3));
+    q.set_lookup_started_hi(older, Some(8));
+    assert_eq!(q.lookup_started_hi(), Some(3));
+    q.note_lookup_tiponly_start(older, 9);
+    assert_eq!(q.lookup_started_hi(), Some(3));
 }
 
 #[test]
 fn lookup_taken_word_keeps_generation_above_height() {
     assert_eq!(lookup_taken_word(1, 7), (1u64 << 32) + 7);
     assert_eq!(lookup_taken_word(0, u32::MAX), u64::from(u32::MAX));
-    let (dir, q) = temp_query("lookup-taken-word");
+    let (_dir, q) = temp_query("lookup-taken-word");
     q.set_lookup_taken_hi(Some(7));
     let gen = q.lookup_taken_gen();
     assert_ne!(gen, 0);
@@ -275,7 +427,6 @@ fn lookup_taken_word_keeps_generation_above_height() {
     assert_eq!(q.lookup_taken_gen(), gen);
     assert!(!q.advance_lookup_taken_hi(gen.wrapping_sub(1), 3));
     assert_eq!(q.lookup_taken_hi(), Some(9));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Write-gate-safe: non-null `prev` requires `parent_hash` committed in header hash.
@@ -409,7 +560,7 @@ fn spend_op_true(
 /// eight weeks is refused before its spend-slot read.
 #[test]
 fn history_window_wider_than_eight_weeks_is_refused() {
-    let (dir, q) = temp_query("history-window-width");
+    let (_dir, q) = temp_query("history-window-width");
     q.set_spend_index(true);
     let (h0, ta0) = funded_op_true_coinbase(0, Fk::NULL, None);
     let create_txid = ta0.tx.txid;
@@ -436,7 +587,6 @@ fn history_window_wider_than_eight_weeks_is_refused() {
         matches!(err, StoreError::Rejected("history window too wide")),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A newest page whose creates sit more than eight weeks under the tip reads
@@ -448,7 +598,7 @@ fn history_window_wider_than_eight_weeks_is_refused() {
 fn newest_page_wide_gap_uses_spend_slots() {
     let sh = rbitcoin_store::script_hash(&[0x51]);
     let page = rbitcoin_query::HistoryFilter::esplora_chain_page(None);
-    let (dir, q) = temp_query("newest-page-wide");
+    let (_dir, q) = temp_query("newest-page-wide");
     q.set_spend_index(true);
     let mut prev = Fk::NULL;
     let mut parent = None;
@@ -512,14 +662,13 @@ fn newest_page_wide_gap_uses_spend_slots() {
             "page drops a create newer than the spend's slot"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Disconnect of one block that holds a whole scripthash extent ends with an
 /// empty head and no tip. The empty head is published only after the tip shrink.
 #[test]
 fn disconnect_one_block_megakey_clears_the_head() {
-    let (dir, q) = temp_query("disconnect-megakey");
+    let (_dir, q) = temp_query("disconnect-megakey");
     let sh = rbitcoin_store::script_hash(&[0x51]);
     let (header, base) = coinbase_block(0, Fk::NULL, None);
     let mut txs = Vec::with_capacity(257);
@@ -546,7 +695,6 @@ fn disconnect_one_block_megakey_clears_the_head() {
         .map(rbitcoin_store::ShHeadValue::is_empty)
         .unwrap_or(true));
     assert!(!q.store().scripthash.deferred_empty(&sh));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn prepared_at(q: &Query, height: Height, header_fk: Fk) -> ConfirmPrepared {
@@ -598,7 +746,7 @@ fn h2h_pad_0_4(q: &Query) -> Vec<[u8; 32]> {
 /// window so a multi-minute restart is not a silent gap before spend replay.
 #[test]
 fn full_height_index_logs_the_walk() {
-    let (dir, q) = temp_query("h2h-log");
+    let (_dir, q) = temp_query("h2h-log");
     let hashes = h2h_pad_0_4(&q);
     q.invalidate_height_by_hash_index();
     rbitcoin_log::capture_logs(true);
@@ -620,7 +768,6 @@ fn full_height_index_logs_the_walk() {
         "{text}"
     );
     assert_height(&q, &hashes[4], 4);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A concurrent disconnect can shrink `confirmed[]` between a reader's tip
@@ -628,7 +775,7 @@ fn full_height_index_logs_the_walk() {
 /// so the stale-snapshot retry and the empty-chain arms stay a unit.
 #[test]
 fn height_of_hash_stale_snapshot_after_confirmed_shrink_is_none() {
-    let (dir, q) = temp_query("h2h-stale");
+    let (_dir, q) = temp_query("h2h-stale");
     let hashes = h2h_pad_0_4(&q);
     q.invalidate_height_by_hash_index();
     q.store
@@ -662,12 +809,11 @@ fn height_of_hash_stale_snapshot_after_confirmed_shrink_is_none() {
         empty_fill.to_string().contains("height_by_hash"),
         "{empty_fill}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn sh_writebehind_does_not_seed_until_release() {
-    let (dir, q) = temp_query("sh-no-seed-until-release");
+    let (_dir, q) = temp_query("sh-no-seed-until-release");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     q.commit_class_a_only(&h0, &[t0]).unwrap();
     q.confirm_block(Height(0), &h0.hash).unwrap();
@@ -700,8 +846,6 @@ fn sh_writebehind_does_not_seed_until_release() {
         written1 >= written0,
         "release+apply must be allowed to write durable SH"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Write-behind syncs the scripthash tables before `include_hwm` claims their
@@ -709,7 +853,7 @@ fn sh_writebehind_does_not_seed_until_release() {
 /// once for a burst of queued catch-up jobs, once for a released tip job.
 #[test]
 fn sh_writebehind_syncs_tables_before_include_hwm() {
-    let (dir, q) = temp_query("sh-sync-before-hwm");
+    let (_dir, q) = temp_query("sh-sync-before-hwm");
     let mut prev = Fk::NULL;
     let mut parent = None;
     let mut connect = |h: u32| {
@@ -721,6 +865,12 @@ fn sh_writebehind_syncs_tables_before_include_hwm() {
     for h in 0..=2 {
         connect(h);
     }
+    // A queued job also syncs once a second has passed since the last
+    // advance, and a loaded machine can take that long from the open to the
+    // first apply. Date the last advance an hour ahead: `elapsed` is zero
+    // until then, so only the end of the burst syncs.
+    *q.sh.last_durable.lock().unwrap() =
+        std::time::Instant::now() + std::time::Duration::from_secs(3600);
     let _ = q.confirm_stats().take_window();
     q.apply_sh_pending().unwrap();
     let burst = q.confirm_stats().take_window();
@@ -735,13 +885,11 @@ fn sh_writebehind_syncs_tables_before_include_hwm() {
     let tip = q.confirm_stats().take_window();
     assert!(q.store().scripthash.include_hwm() > hwm_burst);
     assert_eq!(tip.sh_sync_n, 1, "a released tip job syncs before its HWM");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ram_sh_head_lookup_is_per_scripthash() {
-    let (dir, q) = temp_query("ram-sh-head");
+    let (_dir, q) = temp_query("ram-sh-head");
     let (h0, mut t0) = coinbase_block(0, Fk::NULL, None);
     t0.tx.output_count = 2;
     t0.outputs = vec![
@@ -765,13 +913,11 @@ fn ram_sh_head_lookup_is_per_scripthash() {
     );
     assert_eq!(q.scripthash_history(&sha).unwrap().len(), 1);
     assert_eq!(q.scripthash_history(&shb).unwrap().len(), 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn apply_sh_pending_writes_creates_and_advances_watermark() {
-    let (dir, q) = temp_query("apply-sh-pending");
+    let (_dir, q) = temp_query("apply-sh-pending");
     assert!(q.index_mode().expect("index mode cell").is_tip());
 
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
@@ -786,8 +932,6 @@ fn apply_sh_pending_writes_creates_and_advances_watermark() {
     let hist = q.scripthash_history(&sh).unwrap();
     assert_eq!(hist.len(), 1);
     assert_eq!(hist[0].height, 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Tip mode: block 1's locator header write fails. The append fails and
@@ -796,7 +940,7 @@ fn apply_sh_pending_writes_creates_and_advances_watermark() {
 #[cfg(debug_assertions)]
 #[test]
 fn write_behind_does_not_name_a_create_whose_header_write_failed() {
-    let (dir, q) = temp_query("sh-wb-failed-header");
+    let (_dir, q) = temp_query("sh-wb-failed-header");
     assert!(q.index_mode().expect("index mode cell").is_tip());
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -820,14 +964,13 @@ fn write_behind_does_not_name_a_create_whose_header_write_failed() {
         connected.is_err(),
         "block 1 connected after its append failed"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `apply_sh_pending` must wait out an in-flight job (worker vs generate drain).
 #[test]
 fn apply_sh_pending_waits_for_in_flight_job() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("apply-sh-wait-inflight");
+    let (_dir, q) = temp_query("apply-sh-wait-inflight");
     let q = Arc::new(q);
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     q.commit_class_a_only(&h0, &[t0]).unwrap();
@@ -852,14 +995,12 @@ fn apply_sh_pending_waits_for_in_flight_job() {
     done.join().unwrap();
     let sh = script_hash(&[0x51]);
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn apply_sh_pending_two_drainers_cover_both_heights() {
     use std::sync::Arc;
-    let (dir, q) = temp_query("apply-sh-two-drainers");
+    let (_dir, q) = temp_query("apply-sh-two-drainers");
     let q = Arc::new(q);
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash0 = h0.hash;
@@ -883,8 +1024,6 @@ fn apply_sh_pending_two_drainers_cover_both_heights() {
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     let sh = script_hash(&[0x51]);
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -926,8 +1065,6 @@ fn sh_writebehind_recover_requeues_unapplied_heights() {
     q.apply_sh_pending().unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A head with no include mark and no SEAL proves nothing. Recovery must
@@ -1007,13 +1144,11 @@ fn unproven_scripthash_head_is_deleted_and_materialized() {
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert!(q.sh_is_tip_ready());
     assert!(q.store().scripthash.include_hwm() > 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn recover_sh_writebehind_fails_open_on_interior_missing_header_txs() {
-    let (dir, q) = temp_query("sh-wb-recover-corrupt");
+    let (_dir, q) = temp_query("sh-wb-recover-corrupt");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash0 = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1036,7 +1171,6 @@ fn recover_sh_writebehind_fails_open_on_interior_missing_header_txs() {
         msg.contains("invariant:") || msg.contains("missing"),
         "expected invariant/missing body, got {msg}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The clear flushes every dirty `header_txs` row, including another
@@ -1044,7 +1178,7 @@ fn recover_sh_writebehind_fails_open_on_interior_missing_header_txs() {
 /// first, like every other `header_txs` flush.
 #[test]
 fn clear_archived_body_syncs_class_a_before_header_txs() {
-    let (dir, q) = temp_query("clear-syncs-class-a");
+    let (_dir, q) = temp_query("clear-syncs-class-a");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash0 = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1059,12 +1193,11 @@ fn clear_archived_body_syncs_class_a_before_header_txs() {
         cleared.is_err(),
         "header_txs reached disk without the Class A sync"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn clear_archived_body_waits_for_the_confirm_write_channel() {
-    let (dir, q) = temp_query("clear-on-write-channel");
+    let (_dir, q) = temp_query("clear-on-write-channel");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1095,12 +1228,11 @@ fn clear_archived_body_waits_for_the_confirm_write_channel() {
     assert!(cleared);
     assert!(!q.store().header_txs.has_body(hfk).unwrap());
     q.detach_confirm_write();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn recover_sh_writebehind_skips_bodyless_structural_tip() {
-    let (dir, q) = temp_query("sh-wb-recover-tip-nobody");
+    let (_dir, q) = temp_query("sh-wb-recover-tip-nobody");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash0 = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1124,7 +1256,6 @@ fn recover_sh_writebehind_skips_bodyless_structural_tip() {
         q.sh_pending_max_height().is_none() || q.sh_pending_max_height().unwrap() < 1,
         "body-less tip must not be re-queued"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1142,7 +1273,7 @@ fn request_sh_writebehind_halt_sets_stop() {
 /// visible even though durable SH (and mempool) have already moved on.
 #[test]
 fn sh_pending_records_join_at_live_tip_before_apply() {
-    let (dir, q) = temp_query("sh-pin-watermark");
+    let (_dir, q) = temp_query("sh-pin-watermark");
     let (h0, ta0) = funded_op_true_coinbase(0, Fk::NULL, None);
     let create_txid = ta0.tx.txid;
     let hash0 = h0.hash;
@@ -1188,8 +1319,6 @@ fn sh_pending_records_join_at_live_tip_before_apply() {
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Worker / drain must not hide pending creates between pop and watermark.
@@ -1200,7 +1329,7 @@ fn sh_pending_records_join_at_live_tip_before_apply() {
 /// a spent coin looks live while Class C already spent it (orphaned).
 #[test]
 fn sh_pending_join_holds_while_job_is_in_flight() {
-    let (dir, q) = temp_query("sh-pending-inflight");
+    let (_dir, q) = temp_query("sh-pending-inflight");
     let (h0, mut ta0) = coinbase_block(0, Fk::NULL, None);
     ta0.outputs = vec![OutputRecord::unspent(10_0000_0000, vec![0x51])];
     let create_txid = ta0.tx.txid;
@@ -1269,8 +1398,6 @@ fn sh_pending_join_holds_while_job_is_in_flight() {
     q.finish_sh_job(Height(1));
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn spend_apply(tag: u8, prev_txid: [u8; 32], keep_sat: i64) -> TxApply {
@@ -1299,7 +1426,7 @@ fn spend_apply(tag: u8, prev_txid: [u8; 32], keep_sat: i64) -> TxApply {
 /// non-coinbase tx, the block hash, and cell bytes including the coinbase.
 #[test]
 fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
-    let (dir, q) = temp_query("fee-rows");
+    let (_dir, q) = temp_query("fee-rows");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
     let cb0_txid = cb0.tx.txid;
     let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
@@ -1328,8 +1455,6 @@ fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
         q.block_txstat_rows(Height(2)).unwrap().is_none(),
         "above the tip"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Block summary rows: stored txid order, stamped fee and weight, and the
@@ -1337,7 +1462,7 @@ fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
 /// the same rows from the reconstructed block, and the read writes nothing.
 #[test]
 fn block_tx_summary_rows_match_the_wire_block() {
-    let (dir, q) = temp_query("blk-summary");
+    let (_dir, q) = temp_query("blk-summary");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
     let cb0_txid = cb0.tx.txid;
     let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
@@ -1388,8 +1513,6 @@ fn block_tx_summary_rows_match_the_wire_block() {
         "the rebuild stamps the rows, so the next summary is a txstat read"
     );
     assert_eq!(rows(&q), want, "the stamped rows match the wire block");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The unstamped fallback reads the requested header's own transactions.
@@ -1397,7 +1520,7 @@ fn block_tx_summary_rows_match_the_wire_block() {
 /// the replacement's.
 #[test]
 fn block_tx_summary_from_wire_reads_the_requested_header() {
-    let (dir, q) = temp_query("blk-summary-wire");
+    let (_dir, q) = temp_query("blk-summary-wire");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
     let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let (ha, cba) = coinbase_block(1, hfk0, Some(h0.hash));
@@ -1428,8 +1551,6 @@ fn block_tx_summary_from_wire_reads_the_requested_header() {
         b.iter().map(|r| (r.txid, r.value_sat)).collect::<Vec<_>>(),
         vec![(cbb.tx.txid, a_value - 1)],
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1662,7 +1783,7 @@ fn confirm_txstat_miss_is_corrupt() {
         Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
     };
 
-    let (dir, q) = temp_query("txstat-miss-pinned");
+    let (_dir, q) = temp_query("txstat-miss-pinned");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let parent_txid = t0.tx.txid;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1738,7 +1859,6 @@ fn confirm_txstat_miss_is_corrupt() {
         "empty fee rows are corrupt; commit does not walk prevouts: {err}"
     );
     assert!(q.store().get_tx_meta_and_outputs(parent_fk).is_ok());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A plan whose fee rows do not line up with its packed txs, and an append
@@ -1753,7 +1873,7 @@ fn archive_plan_fee_rows_follow_packed_txs() {
         Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
     };
 
-    let (dir, q) = temp_query("txstat-fee-rows");
+    let (_dir, q) = temp_query("txstat-fee-rows");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let parent_txid = t0.tx.txid;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1856,12 +1976,11 @@ fn archive_plan_fee_rows_follow_packed_txs() {
     partial.append(bare);
     assert_eq!(partial.tx_fees, vec![7]);
     assert_ne!(partial.tx_fees.len(), partial.packed.len());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn txstat_row_merges_overflow_via_header_blob() {
-    let (dir, q) = temp_query("txstat-row-ovf");
+    let (_dir, q) = temp_query("txstat-row-ovf");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hfk = q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let fk = q.block_tx_fks(Height(0)).unwrap()[0];
@@ -1877,7 +1996,6 @@ fn txstat_row_merges_overflow_via_header_blob() {
     assert_eq!(q.store().txstat_row(fk).unwrap(), Some(fat));
     unstamp_txstat(&q, fk);
     assert_eq!(q.store().txstat_row(fk).unwrap(), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 include!("query_prune_journey.rs");
 include!("query_pin_journey.rs");
@@ -1889,7 +2007,7 @@ include!("query_sh_caps_journey.rs");
 /// body re-read (missing store row still succeeds via pin).
 #[test]
 fn sh_collect_write_pin_skips_store() {
-    let (dir, q) = temp_query("sh-collect-pin");
+    let (_dir, q) = temp_query("sh-collect-pin");
 
     let script = vec![0x51, 0xaa, 0xbb];
     let expected_sh = script_hash(&script);
@@ -1919,13 +2037,11 @@ fn sh_collect_write_pin_skips_store() {
         "no pin + no store must not invent records"
     );
     assert!(recs2.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn sh_collect_cold_then_disconnect_clears_tip() {
-    let (dir, q) = temp_query("sh-collect-outs-only");
+    let (_dir, q) = temp_query("sh-collect-outs-only");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let fks = q.block_tx_fks(Height(0)).unwrap();
@@ -1936,8 +2052,6 @@ fn sh_collect_cold_then_disconnect_clears_tip() {
     assert_eq!(recs[0].create_tx_fk, fks[0]);
     q.disconnect_tip().unwrap();
     assert_eq!(q.tip_height(), None, "disconnect removes the only block");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core's coins view never holds an `OP_RETURN` output or a script over
@@ -1945,7 +2059,7 @@ fn sh_collect_cold_then_disconnect_clears_tip() {
 /// transaction that paid them stays in that script's history.
 #[test]
 fn sh_views_skip_unspendable_outputs() {
-    let (dir, q) = temp_query("sh-unspendable");
+    let (_dir, q) = temp_query("sh-unspendable");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let hash0 = h0.hash;
     let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1997,7 +2111,6 @@ fn sh_views_skip_unspendable_outputs() {
     let sh = script_hash(&[0x51]);
     assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 99_0000_0000);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The genesis coinbase is not a coin and not an ordinary transaction.
@@ -2006,7 +2119,7 @@ fn sh_views_skip_unspendable_outputs() {
 /// its create is pending write-behind and after apply.
 #[test]
 fn sh_views_skip_the_genesis_coinbase() {
-    let (dir, q) = temp_query("sh-genesis-coinbase");
+    let (_dir, q) = temp_query("sh-genesis-coinbase");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let genesis_txid = t0.tx.txid;
     let hash0 = h0.hash;
@@ -2059,7 +2172,6 @@ fn sh_views_skip_the_genesis_coinbase() {
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert!(q.pending_sh_create_fks(&sh).is_empty(), "creates durable");
     check("durable");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn scripthash slab found by the write-behind apply schedules a full
@@ -2070,7 +2182,7 @@ fn sh_views_skip_the_genesis_coinbase() {
 /// cut re-applies the jobs above `include_hwm`, which are the ones that tore.
 #[test]
 fn torn_scripthash_slab_on_apply_marks_a_rebuild() {
-    let (dir, q) = temp_query("sh-torn-slab-marks-rebuild");
+    let (_dir, q) = temp_query("sh-torn-slab-marks-rebuild");
     let mut prev = Fk::NULL;
     let mut parent = None;
     for h in 0..8u32 {
@@ -2094,7 +2206,6 @@ fn torn_scripthash_slab_on_apply_marks_a_rebuild() {
         q.sh_degraded_marker_present(),
         "the next start wipes and rebuilds the index"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn apply_sh_pending_in_posting_gap(q: &Query) -> Result<(), rbitcoin_query::QueryError> {
@@ -2115,7 +2226,7 @@ fn torn_posting_read(q: &Query) -> Result<(), rbitcoin_query::QueryError> {
 /// result once. A later read of the same script does not repeat them.
 #[test]
 fn sh_history_keeps_a_create_committed_between_the_lists() {
-    let (dir, q) = temp_query("sh-posting-gap");
+    let (_dir, q) = temp_query("sh-posting-gap");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let txid0 = t0.tx.txid;
     let hash0 = h0.hash;
@@ -2174,7 +2285,6 @@ fn sh_history_keeps_a_create_committed_between_the_lists() {
     );
     let again = q.scripthash_history(&sh).unwrap();
     assert_eq!(txids(&again), want, "a later read does not duplicate them");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn sh_two_blocks(

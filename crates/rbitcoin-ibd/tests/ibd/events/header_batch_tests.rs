@@ -10,7 +10,7 @@ use std::sync::Mutex;
 /// persist every batch before it knew the batch was stray.
 #[test]
 fn stray_batch_is_not_persisted() {
-    let (dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stray-batch");
+    let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stray-batch");
     hub.ensure_genesis().unwrap();
     hub.milestone = rbitcoin_consensus::Milestone {
         height: 1,
@@ -36,7 +36,6 @@ fn stray_batch_is_not_persisted() {
     let shared = Mutex::new(st);
     run_header_batch(&shared, &hub, 0, vec![header]);
     assert_eq!(side_count(&hub), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn side_count(hub: &rbitcoin_net::chain::ChainHub) -> usize {

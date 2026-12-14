@@ -1102,7 +1102,7 @@ async fn with_sh_join_last1_clone_visible_to_overlapping_get() {
     use rbitcoin_store::script_hash;
 
     let (_a1, spk1) = regtest_p2wpkh();
-    let (dir, q) = temp_query("join-last1-clone");
+    let (_dir, q) = temp_query("join-last1-clone");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
@@ -1147,7 +1147,6 @@ async fn with_sh_join_last1_clone_visible_to_overlapping_get() {
     let _ = release.send(());
     holder.join().expect("holder");
     overlap.join().expect("overlap");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1471,7 +1470,7 @@ async fn tcp_internal_stats_path_is_404_without_sh_index() {
 
 #[tokio::test]
 async fn address_without_sh_index_is_503_disabled() {
-    let (dir, q) = temp_query("esplora-sh-off");
+    let (_dir, q) = temp_query("esplora-sh-off");
     q.set_sh_index_enabled(false);
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1517,12 +1516,11 @@ async fn address_without_sh_index_is_503_disabled() {
     let (st, body) = http_post(addr, "/scripthashes/txs", b"[]").await;
     assert_eq!(st, 503, "{body}");
     assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn http_503_chain_view_moved_omits_tip_header() {
-    let (dir, q) = temp_query("http-503-moved");
+    let (_dir, q) = temp_query("http-503-moved");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let state = AppState {
@@ -1566,23 +1564,21 @@ async fn http_503_chain_view_moved_omits_tip_header() {
         header_value(&raw, HDR_CHAIN_TIP).is_none(),
         "503 must not stamp a fork tip"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pin_or_reject_without_asof_on_an_empty_chain() {
-    let (dir, q) = temp_query("pin-empty");
+    let (_dir, q) = temp_query("pin-empty");
     match pin_or_reject(&q, rbitcoin_query::ChainViewKind::Tip, None) {
         Ok(None) => {}
         Ok(Some(_)) => panic!("empty chain pinned a view"),
         Err(r) => panic!("status {}", r.status()),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn asof_of_a_moved_view_is_404() {
-    let (dir, q) = temp_query("asof-moved");
+    let (_dir, q) = temp_query("asof-moved");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     let hash = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1628,7 +1624,6 @@ async fn asof_of_a_moved_view_is_404() {
     .await;
     assert_eq!(st, 404, "{body}");
     assert!(!body.contains("chain view moved"), "{body}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The bulk outspends reply carries the view its slots were read on, so the
@@ -1636,7 +1631,7 @@ async fn asof_of_a_moved_view_is_404() {
 /// built.
 #[test]
 fn bulk_outspends_reply_carries_its_view() {
-    let (dir, q) = temp_query("outspends-view");
+    let (_dir, q) = temp_query("outspends-view");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let q = Arc::new(q);
@@ -1648,7 +1643,6 @@ fn bulk_outspends_reply_carries_its_view() {
         resp.extensions().get::<rbitcoin_query::ChainView>(),
         Some(&tip)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1726,8 +1720,18 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     );
     codes(
         "post_tx_package",
-        handlers::post_tx_package(State(state(0, true)), at.clone()).await,
-        handlers::post_tx_package(State(state(0, true)), over.clone()).await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            at.clone(),
+        )
+        .await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            over.clone(),
+        )
+        .await,
     );
     #[cfg(unix)]
     {
@@ -1766,7 +1770,6 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
         handlers::post_block_height_outs(State(state(slots.len(), false)), AsOf(None), slots).await;
     assert_ne!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1836,7 +1839,7 @@ fn asof_query_is_gated_to_documented_routes() {
 /// Live `esplora_broadcast` always has a hub.
 #[tokio::test]
 async fn remaining_routes_fixture() {
-    let (dir, q) = temp_query("remain");
+    let (_dir, q) = temp_query("remain");
     let (header, ta) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &header, &[ta]).unwrap();
     let q = Arc::new(q);
@@ -1895,7 +1898,6 @@ async fn remaining_routes_fixture() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Reconstruct meters + no-hub empty mempool lists (HTTP JSON/raw/status ride
@@ -1907,7 +1909,7 @@ async fn block_raw_summary_status_and_mempool_routes() {
     use bitcoin::hashes::Hash;
     use bitcoin::{Block, MerkleBlock};
 
-    let (dir, q) = temp_query("p0-block");
+    let (_dir, q) = temp_query("p0-block");
     let mut prev = Fk::NULL;
     let mut parent_hash: Option<[u8; 32]> = None;
     let mut hashes = Vec::new();
@@ -2031,7 +2033,6 @@ async fn block_raw_summary_status_and_mempool_routes() {
     assert_eq!(st_json["block_height"], 0);
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Regtest P2WPKH address + scriptPubKey.
@@ -2059,7 +2060,7 @@ fn display_txid(txid: bitcoin::Txid) -> String {
 /// electrs: a start index at or past the last tx is 404, not an empty page.
 #[tokio::test]
 async fn block_txs_past_end_is_not_found() {
-    let (dir, q) = temp_query("txs-range");
+    let (_dir, q) = temp_query("txs-range");
     let (header, ta) = coinbase(0, Fk::NULL, None);
     let hash = header.hash;
     q.connect_block(Height(0), &header, &[ta]).unwrap();
@@ -2076,7 +2077,6 @@ async fn block_txs_past_end_is_not_found() {
     let (st, body) = http_get(handle.local_addr, &format!("/block/{h}/txs/1")).await;
     assert_eq!(st, 400, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Spend of `prev:vout` with the given outputs; `wit` adds a witness stack.
@@ -2131,7 +2131,7 @@ async fn assert_block_routes_not_found(addr: SocketAddr, hash: &str, reason: &st
 /// the same archive eligibility as `/txids`, including current-process reorgs.
 #[tokio::test]
 async fn block_txs_summary_rows_and_misses() {
-    let (dir, q) = temp_query("blk-txs-summary");
+    let (_dir, q) = temp_query("blk-txs-summary");
     let mut prev = Fk::NULL;
     let mut parent_hash = None;
     let mut cbs = Vec::new();
@@ -2262,7 +2262,6 @@ async fn block_txs_summary_rows_and_misses() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 struct ScriptHold {
@@ -2415,7 +2414,7 @@ fn a_waiter_that_locks_first_wakes_when_the_flag_is_stored() {
 /// Releasing it lets the handler finish. The route uses `spawn_join`.
 #[tokio::test]
 async fn esplora_blocks_waits_on_the_store_budget() {
-    let (dir, q) = temp_query("esplora-budget");
+    let (_dir, q) = temp_query("esplora-budget");
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
@@ -2440,7 +2439,6 @@ async fn esplora_blocks_waits_on_the_store_budget() {
         .expect("join");
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Esplora reads count against Esplora's ceiling of the store budget. With
@@ -2450,7 +2448,7 @@ async fn esplora_blocks_waits_on_the_store_budget() {
 /// permit is free.
 #[tokio::test]
 async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
-    let (dir, q) = temp_query("esplora-share");
+    let (_dir, q) = temp_query("esplora-share");
     q.set_api_read_budget(2);
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
@@ -2479,7 +2477,6 @@ async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
         .expect("join");
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `getblocktemplate` reuse: on the same tip, a template at least 5 s
@@ -2530,7 +2527,6 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
         2,
         "a 6 s old template after a pool change"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The 15s cache mutex is not held while `template_prev` waits on connect.
@@ -2601,7 +2597,6 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
     assert_eq!(response.status(), 200);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     holder.join().unwrap();
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A heavy (`>= 4 KiB`) `/block-template` encodes on `rbtc-scripts-*` once on
@@ -2690,7 +2685,6 @@ async fn block_template_caches_encoded_bytes_without_reencoding_on_hit() {
     block_template_cancel_during_run_cpu_keeps_holds(&st.query, &pad).await;
     block_template_publish_unpinned_when_waiter_queued(&st.query, &pad).await;
     block_template_cache_age_starts_at_selection(&st.query, &pad).await;
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 fn gbt_test_state(
@@ -3163,14 +3157,13 @@ async fn body_read_before_admission_keeps_the_size_limit() {
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         MAX + 1
     );
+    // Unread request bytes at close make the kernel send RST, and the client
+    // reads ECONNRESET instead of the answer. So the client sends no byte
+    // the server stops before: no declared body, and a chunk that ends at
+    // the byte past the limit.
     let reply = post_raw(addr, &declared, b"").await;
-    assert!(
-        reply.starts_with("HTTP/1.1 413"),
-        "declared, unsent: {reply}"
-    );
-    let reply = post_raw(addr, &declared, &[b'0'; MAX + 1]).await;
-    assert!(reply.starts_with("HTTP/1.1 413"), "declared, sent: {reply}");
-    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", MAX + 1, "0".repeat(MAX + 1));
+    assert!(reply.starts_with("HTTP/1.1 413"), "declared: {reply}");
+    let chunk = format!("{:x}\r\n{}", MAX + 1, "0".repeat(MAX + 1));
     let reply = post_raw(
         addr,
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -4435,3 +4428,71 @@ async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
 include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
+
+/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
+#[test]
+fn package_maxfeerate_keeps_sat_per_kvb_precision() {
+    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_package_maxfeerate(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
+/// `POST /txs/test` reads `maxfeerate` as bitcoind `testmempoolaccept` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000. A value
+/// bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400.
+#[test]
+fn txs_test_maxfeerate_keeps_sat_per_kvb_precision() {
+    let parse = |s: Option<&str>| {
+        handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
+            maxfeerate: s.map(str::to_string),
+        })
+    };
+    let ok = |s: Option<&str>| parse(s).ok();
+    let status = |s: &str| parse(Some(s)).err().map(|r| r.status());
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.99999999")), Some(99_999_999));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
+/// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
+/// at satoshi precision: a fraction of a satoshi is refused, not rounded.
+#[test]
+fn package_maxburnamount_keeps_satoshi_precision() {
+    let ok = |s: Option<&str>| handlers::parse_maxburnamount_btc(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_maxburnamount_btc(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(None), Some(0));
+    assert_eq!(ok(Some("")), Some(0));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.5")), Some(50_000_000));
+    assert_eq!(status("0.000000006"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}

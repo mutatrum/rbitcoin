@@ -3,6 +3,7 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::hashhead::HeadScale;
+use rbitcoin_store::scripthash::unlink::new_extent_n;
 use rbitcoin_store::scripthash::*;
 use rbitcoin_store::scripthash_head::prefix_shard_of;
 use rbitcoin_store::scripthash_layout::{
@@ -154,7 +155,6 @@ fn sh_body_create_grows_64k_not_slab() {
             ovf_len < 128 * 1024,
             "ovf body {ovf_len} must stay under 128 KiB"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -212,8 +212,6 @@ fn sh_bodies_are_split() {
             Ok(_) => panic!("Shared file body must refuse ScriptHashTable::open"),
             Err(other) => panic!("expected INDEX_REFUSE_SHARED_SH_BODY, got {other}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&file_dir);
     }
 }
 
@@ -274,11 +272,6 @@ fn sh_body_orientation() {
     assert!(created.join("scripthash.body").is_dir());
     assert!(created.join("scripthash.body").join("00").is_file());
     assert!(created.join("scripthash.ovf").join("body").is_file());
-    let _ = std::fs::remove_dir_all(&file_dir);
-    let _ = std::fs::remove_dir_all(&dir_dir);
-    let _ = std::fs::remove_dir_all(&mixed);
-    let _ = std::fs::remove_dir_all(&no_ovf);
-    let _ = std::fs::remove_dir_all(&created);
 }
 
 fn rec(sh: [u8; 32], tx: u64, _vout: u32) -> ScriptHashRecord {
@@ -308,7 +301,6 @@ fn ingest_syncs_the_body_before_the_alloc_header() {
     let live = read_alloc_header(t.ovf_file()).unwrap().0.live_count;
     assert_eq!(live, before, "alloc header moved before the body sync");
     assert!(t.head_value(&sh).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -329,7 +321,6 @@ fn ingest_syncs_the_alloc_header_before_the_head() {
         t.head_value(&sh).unwrap().is_none(),
         "ingest head must wait for the alloc-header sync"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn slab_at(v: &ShHeadValue) -> u64 {
@@ -402,7 +393,6 @@ fn ingest_frees_a_replaced_slab_after_the_ingest_head_sync() {
     );
     let state = read_alloc_header(t.ovf_file()).unwrap().0;
     assert!(!state.free_head.contains(&off), "header names the old slab");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The free-list link is synced before the header that names it.
@@ -426,7 +416,6 @@ fn ingest_syncs_a_freed_link_before_the_header_names_it() {
     );
     assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
     assert_eq!(create_fks(&t, &sh), vec![1, 2, 3, 4]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The header written after a free is synced before the mark drops. The
@@ -453,7 +442,6 @@ fn a_freed_slab_syncs_its_alloc_header_before_the_mark_drops() {
         dir.join(SH_DIRTY_NAME).exists(),
         "the mark dropped before the freed slab's header synced"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Same on a packed main key: the main head is a bare pwrite, so the free
@@ -486,7 +474,6 @@ fn ingest_frees_a_main_slab_after_the_main_head_sync() {
     assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
     let state = read_alloc_header(body).unwrap().0;
     assert!(!state.free_head.contains(&off), "header names the old slab");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A same-class update still syncs the main head before the mark drops.
@@ -518,7 +505,6 @@ fn a_same_class_append_syncs_the_main_head_before_the_mark_drops() {
         dir.join(SH_DIRTY_NAME).exists(),
         "a same-class append dropped the mark before the main head synced"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A slab key on a sealed overflow file (L0, or L1 after compaction) is freed
@@ -580,7 +566,6 @@ fn ingest_frees_a_sealed_ovf_slab_after_the_sealed_head_sync() {
             matches!(out, Err(StoreError::Io { .. })),
             "l1={l1}: {out:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -618,7 +603,6 @@ fn ingest_frees_a_replaced_slab_when_the_batch_seals_ingest() {
     assert_eq!(create_fks(&t, &b), vec![9000]);
     let free = read_alloc_header(t.ovf_file()).unwrap().0.free_head;
     assert_eq!(free[0], old, "the replaced slab was not freed");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A popped free slab is written only after a durable header stops naming it.
@@ -678,7 +662,6 @@ fn last_create_fk_on_rejects_a_slab_whose_used_lies() {
         StoreError::Corrupt(msg) => assert!(msg.contains("used"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -752,7 +735,6 @@ fn script_hash_record_helpers_and_table_flush_open() {
     assert_eq!(n, 1);
     assert!(t.entries(&[0u8; 32]).unwrap().is_empty());
     assert!(t.head_value(&[0u8; 32]).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -774,7 +756,6 @@ fn scripthash_thin_roundtrip() {
     assert!(!t.unlink_create(&sh, Fk(99), 0).unwrap());
     assert!(t.unlink_create(&sh, Fk(3), 0).unwrap());
     assert!(t.entries(&sh).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -804,7 +785,6 @@ fn incremental_absent_lands_on_ingest() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&sh).unwrap().len(), 1);
     assert!(!dir.join("scripthash.head").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -850,7 +830,6 @@ fn put_create_uses_slabs_then_pages() {
     assert_eq!(t.entries(&sh).unwrap().len(), 257);
     assert!(t.create_fks(&sh).unwrap().contains(&Fk(257)));
     assert!(!t.create_fks(&sh).unwrap().contains(&Fk(258)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -872,7 +851,6 @@ fn promote_ladder_inline_to_paged() {
         other => panic!("expected slab, got {other:?}"),
     }
     assert_eq!(t.entry_count(), 5);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -893,7 +871,6 @@ fn put_create_batch_many_uses_pages() {
         other => panic!("expected slab, got {other:?}"),
     }
     assert_eq!(t.entries(&sh).unwrap().len(), 100);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -940,7 +917,6 @@ fn create_count_inline_slab_and_extent_stamp() {
         301,
         "append after a zero stamp must recount and restamp"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -955,7 +931,6 @@ fn put_create_batch_chains() {
     let n2 = put_create_batch(&t, &recs);
     assert_eq!(n2, 0);
     assert_eq!(t.entries(&sh).unwrap().len(), 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Re-queued lower/equal FKs are skipped; only higher append. Multi-page max
@@ -996,7 +971,6 @@ fn put_create_batch_skips_leq_max_appends_higher() {
         assert_eq!(e.create_tx_fk.0, (i as u64) + 1);
     }
     assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1015,7 +989,6 @@ fn append_second_batch_locates_head_from_disk() {
         .map(|(_, r)| r.create_tx_fk)
         .collect();
     assert_eq!(fks, vec![Fk(1), Fk(2)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1045,7 +1018,6 @@ fn append_after_zero_live_count_keeps_sealed_home() {
         fks.contains(&Fk(1)) && fks.contains(&Fk(2)),
         "append must not dual-home ingest over sealed rows: {fks:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1090,7 +1062,6 @@ fn page_append_preserves_prefix_and_order() {
         other => panic!("expected extent megakey, got {other:?}"),
     }
     assert_eq!(t.entries(&sh2).unwrap().len(), 600);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1118,7 +1089,6 @@ fn extent_span_over_cap_still_unlinks() {
     assert_eq!(t.entries(&sh).unwrap().len(), 600);
     assert!(t.unlink_create(&sh, Fk(600), 600).unwrap());
     assert_eq!(t.entries(&sh).unwrap().len(), 599);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1138,7 +1108,6 @@ fn unlink_demotes_paged_to_inline() {
         ShHeadValue::Slab { used, .. } => assert_eq!(used, 2),
         other => panic!("expected 2-fk slab, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1165,7 +1134,6 @@ fn create_does_not_write_oa_stub() {
         "open must unlink leftover oa_stub"
     );
     assert_eq!(t.head_shard_count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1180,7 +1148,6 @@ fn leftover_live_oa_main_open_discards_head() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&sh).unwrap().len(), 1);
     assert!(!dir.join("scripthash.head").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1197,7 +1164,6 @@ fn leftover_oa_overflow_seg_open_discards_seg() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&sh).unwrap().len(), 1);
     assert!(!ovf.join("000000").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sealed segment this open cannot read stays on disk. Open fails.
@@ -1219,7 +1185,6 @@ fn leftover_oa_unreadable_shsr_segment_stays() {
     }
     std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(std::fs::read(&seg).unwrap(), b"SHSR");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Deleting a lower non-`SHSR` name must not make the next seal reuse the
@@ -1249,7 +1214,6 @@ fn leftover_oa_hole_does_not_reuse_sealed_segment_id() {
     );
     let next = std::fs::read(ovf.join("000002")).unwrap();
     assert_eq!(&next[..4], b"SHSR");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1277,7 +1241,6 @@ fn ingest_batch_update_and_new_keys() {
     let mut n = 0u64;
     t.for_each_live_create(|_| n += 1).unwrap();
     assert_eq!(n, 22);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1293,7 +1256,6 @@ fn ingest_many_unique_keys_reopen() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&sh0).unwrap().len(), 2);
     assert!(!dir.join("scripthash.head").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Empty SHAL v1 (schema-13 body) opens and is rewritten to the current alloc version.
@@ -1336,7 +1298,6 @@ fn open_empty_alloc_v1_upgrades_to_v2() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     put_create(&t, rec(script_hash(&[0x42]), 1, 0));
     assert_eq!(t.entries(&script_hash(&[0x42])).unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Durable SH with alloc v1 is refused (slab body incompatible with page chains).
@@ -1377,7 +1338,6 @@ fn open_durable_alloc_v1_refused() {
         }
         Err(e) => panic!("expected Corrupt, got {e}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Legacy full-size ovf.head is wiped on open; table remains usable.
@@ -1404,7 +1364,6 @@ fn open_wipes_legacy_fullsize_ovf_head() {
         .join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD)
         .exists());
     assert_eq!(t.entries(&script_hash(&[0x01])).unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1441,7 +1400,6 @@ fn freelist_reuses_page() {
         off2 == off1 || off2 == off1 + step,
         "slab freelist should reuse a freed offset (first {off1}, next {off2})"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1494,7 +1452,6 @@ fn cold_install_sorted_main_and_global_ingest() {
     assert_eq!(t.entries(&sh_new).unwrap().len(), 2);
     assert!(matches!(t.key_home(&sh_main).unwrap(), KeyHome::Main));
     assert!(matches!(t.key_home(&sh_new).unwrap(), KeyHome::Ingest));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1539,7 +1496,6 @@ fn reopen_after_ingest_seal_and_unlink_homes() {
             t.key_home(&first_new).unwrap(),
             KeyHome::SealedOvf
         ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1622,7 +1578,6 @@ fn compact_merges_two_sealed_global_ovf_files() {
         t.compact_sealed_ovf().unwrap();
         assert_eq!(t.sealed_ovf.lock().unwrap().len(), 1, "L1 frozen: L0 stays");
         assert_eq!(t.entries(&first_new).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1688,7 +1643,6 @@ fn bulk_session_packs_exact_class_from_count() {
         payload <= 2 * tight,
         "cold body {payload} must stay within 2× packed {tight}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1722,7 +1676,6 @@ fn bulk_session_put_chain_roundtrip() {
     let t2 = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t2.entry_count(), creates);
     assert_eq!(t2.entries(&sh0).unwrap().len(), 8);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1764,7 +1717,6 @@ fn bulk_session_stream_megakey_caps_buf_at_page() {
         }
         other => panic!("expected extent, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1791,7 +1743,6 @@ fn pack_one_shard() {
         assert_eq!(t.entries(&k0).unwrap().len(), 1);
         assert_eq!(t.entries(&k1).unwrap().len(), 1);
         assert!(t.head_value(&key(1, 0)).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1908,7 +1859,6 @@ fn pack_shard_session_inline_one_fk_does_not_grow_body() {
             ShHeadValue::Inline { used: 1, .. }
         ));
         assert_eq!(t.entries(&shard0_key(1)).unwrap()[0].0, Fk(7));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1942,7 +1892,6 @@ fn pack_shard_session_slab_flush_times_body_and_roundtrips() {
             assert_eq!(ents[0].0, Fk(base));
             assert_eq!(ents[1].0, Fk(base + 1));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1991,7 +1940,6 @@ fn create_fks_matches_entries() {
                 .map(|(fk, _)| fk)
                 .collect::<Vec<_>>()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2164,7 +2112,6 @@ fn bulk_dense_five_fks_use_class0_slab() {
             other => panic!("expected class-0 slab, got {other:?}"),
         }
         assert_eq!(t.entries(&k).unwrap().len(), 5);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2192,7 +2139,6 @@ fn bulk_dense_over_cap_stays_slab_until_deltas_fill() {
             other => panic!("expected slab, got {other:?}"),
         }
         assert_eq!(t.entries(&k).unwrap().len(), n as usize);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2238,7 +2184,6 @@ fn bulk_reuses_page_align_gap_for_later_slab() {
         assert_eq!(t.entries(&small_a).unwrap().len(), 5);
         assert_eq!(t.entries(&mega).unwrap().len(), 2100);
         assert_eq!(t.entries(&small_b).unwrap().len(), 5);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2282,7 +2227,6 @@ fn bulk_session_stream_small_key_still_slab() {
         other => panic!("expected slab, got {other:?}"),
     }
     assert_eq!(t.entries(&sh).unwrap().len(), 8);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Delta stream in 4073..=4088 B fits `ver=1` but not `ver=2` last-page header.
@@ -2316,7 +2260,6 @@ fn bulk_session_extent_last_page_splits_when_ver2_header_eats_stream() {
         }
         other => panic!("expected extent, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Streamed megakey: last remainder can sit in 4073..=4088 B after `ver=1` flushes.
@@ -2345,7 +2288,6 @@ fn bulk_session_streamed_last_remainder_fits_ver2() {
         }
         other => panic!("expected extent, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cold bulk megakey: multi-page chain is contiguous at bump (single-pass pack
@@ -2425,7 +2367,6 @@ fn bulk_session_megakey_page_chain_contiguous_once() {
         }
         other => panic!("expected extent, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn extent_meta(t: &ScriptHashTable, sh: &[u8; 32]) -> (u64, u64, u32) {
@@ -2479,7 +2420,6 @@ fn extent_append_links_tail_when_bump_moved() {
     assert_eq!(n2, 2);
     assert_ne!(last2, last1, "second overflow adds another linked page");
     assert_eq!(t.entries(&sh).unwrap().len(), n + 1 + extra2.len());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2500,7 +2440,6 @@ fn extent_append_glued_bumps_extent_n() {
     assert_eq!(n1, 3, "glued HWM grows extent_n in place");
     assert_eq!(last, base + 2 * SH_PAGE_SIZE as u64);
     assert_eq!(t.entries(&sh).unwrap().len(), n + 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A tip disconnect removes the highest creates. That must rewrite the tail
@@ -2532,7 +2471,6 @@ fn extent_suffix_unlink_does_not_copy_the_chain() {
     let after = t.body().logical_len();
     assert!(!t.unlink_create(&sh, Fk(n), 0).unwrap());
     assert_eq!(t.body().logical_len(), after, "absent unlink must not grow");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dropping more than one tail page still must not copy the prefix.
@@ -2562,7 +2500,6 @@ fn extent_suffix_batch_unlink_stays_within_two_pages() {
     assert!(!t.unlink_creates(&sh, &fks).unwrap());
     let again = t.entries(&sh).unwrap();
     assert_eq!(again.len(), got.len());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn tail on the ingest home restores the page and the ingest head word.
@@ -2583,7 +2520,6 @@ fn extent_ingest_torn_tail_restores_on_open() {
     assert_eq!(got.len(), n as usize);
     assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn page_freelist_is_acyclic(t: &ScriptHashTable, sh: &[u8; 32]) -> bool {
@@ -2638,7 +2574,6 @@ fn extent_drop_all_retry_and_failed_free_release_once() {
     );
     put_create(&t, rec(sh, n + 1, 0));
     assert_eq!(t.entries(&sh).unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A free error leaves the old chain queued. A later full drop of a new
@@ -2667,7 +2602,6 @@ fn extent_drop_all_after_a_synced_job_frees_the_new_chain() {
         "the rebuilt chain stayed on disk after its full unlink"
     );
     assert!(page_freelist_is_acyclic(&t, &sh));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One key's free error must not keep the other keys in the batch from
@@ -2703,7 +2637,6 @@ fn extent_drop_all_one_free_error_still_commits_the_other_key() {
     assert!(!t.deferred_empty(&stuck));
     assert!(t.entries(&stuck).unwrap().is_empty());
     assert!(page_freelist_is_acyclic(&t, &sh_a));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A one-key unlink is refused while any empty head is still queued.
@@ -2742,7 +2675,6 @@ fn single_key_unlink_refuses_while_an_empty_head_is_queued() {
     assert!(!t.deferred_empty(&a));
     assert!(t.entries(&a).unwrap().is_empty());
     assert_eq!(t.entries(&b).unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A whole-extent unlink that has not reached the tip flush leaves the
@@ -2775,7 +2707,6 @@ fn extent_drop_all_before_tip_flush_keeps_creates() {
     assert_eq!(got.len(), n as usize);
     assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn tail on a sealed overflow file, and again after L1 promote.
@@ -2818,7 +2749,6 @@ fn extent_sealed_ovf_torn_tail_restores_on_open() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), n as usize);
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dropping a linked tail page finds the previous page by walking `next`.
@@ -2847,7 +2777,6 @@ fn extent_linked_tail_unlink_walks_to_the_extent() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), n);
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n as u64)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn tail write rolls back to the pre-unlink page on open.
@@ -2877,7 +2806,6 @@ fn extent_torn_tail_restores_on_open() {
         ),
         "open restores the head word, not the empty word written after the tear"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Removing a create that is not the tail still leaves a readable key.
@@ -2903,7 +2831,6 @@ fn extent_middle_unlink_roundtrips() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), (n - 1) as usize);
     assert!(got.iter().all(|e| e.0 != Fk(10)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2931,7 +2858,6 @@ fn append_rejects_extent_page_that_is_not_ver2() {
         msg.contains("scripthash extent last page not ver=2"),
         "{msg}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dropping a whole tail page must not break a history read that still
@@ -2957,7 +2883,6 @@ fn extent_whole_page_drop_stays_readable() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), (n - 1) as usize);
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n - 1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `extent_n` past the real chain is a hint. The ver=2 page is still the tail.
@@ -2985,7 +2910,6 @@ fn append_accepts_inflated_extent_tail() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), n as usize + 1);
     assert_eq!(got.last().map(|e| e.0), Some(Fk(u64::from(n) + 1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A linked tail popped from the page freelist may sit below the extent.
@@ -3026,7 +2950,6 @@ fn append_accepts_linked_tail_below_the_extent() {
     );
     put_create(&t, rec(sh, n as u64 + 2, 0));
     assert_eq!(t.entries(&sh).unwrap().len(), n + 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn zero_n_fks(body: &rbitcoin_store::file::TableFile, off: u64) {
@@ -3060,7 +2983,6 @@ fn extent_empty_head_unlink_walks_to_the_predecessor() {
     assert_eq!(got.len(), before.len() - 1);
     assert!(got.iter().all(|e| e.0 != drop_fk));
     assert_eq!(got.last().map(|e| e.0), Some(Fk(drop_fk.0 - 1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tail's creates are gone and the only earlier page is empty, so the key goes.
@@ -3085,7 +3007,6 @@ fn extent_empty_predecessor_drops_the_key() {
     remove.push(Fk(1));
     assert!(t.unlink_creates(&sh, &remove).unwrap());
     assert!(t.entries(&sh).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An empty one-page extent has no create to drop.
@@ -3106,7 +3027,6 @@ fn extent_empty_only_page_unlink_is_absent() {
     zero_n_fks(t.body(), last);
     assert!(!t.unlink_create(&sh, Fk(1), 0).unwrap());
     assert!(t.entries(&sh).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A page that still names a successor is not the tail.
@@ -3135,7 +3055,6 @@ fn append_rejects_a_page_that_still_has_a_successor() {
             .contains("scripthash extent last page is not the extent tail"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A zero creates counter is recounted from the pages before the new create lands.
@@ -3162,7 +3081,6 @@ fn append_recounts_when_the_creates_counter_is_zero() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), n as usize + 1);
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n + 1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An empty tail whose creates counter is also zero still accepts one create.
@@ -3190,7 +3108,6 @@ fn append_accepts_an_empty_tail_with_a_zero_creates_counter() {
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, Fk(n + 1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two slab unlinks publish both heads, then free. Reopen sees both.
@@ -3215,7 +3132,6 @@ fn unlink_batch_publishes_both_heads() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&a).unwrap().len(), 2);
     assert_eq!(t.entries(&b).unwrap().len(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A batch that names one scripthash twice removes every fk it names.
@@ -3236,7 +3152,6 @@ fn unlink_batch_merges_a_repeated_scripthash() {
     drop(t);
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(fks(&t), vec![Fk(3)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two frees on one body take one device barrier, then one alloc header.
@@ -3265,7 +3180,6 @@ fn unlink_batch_syncs_one_body_once() {
         .unwrap();
     assert_eq!(t.entries(&a).unwrap().len(), 2);
     assert_eq!(t.entries(&b).unwrap().len(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two ingest-head rewrites share one page image. The batch syncs the head
@@ -3302,7 +3216,6 @@ fn unlink_batch_syncs_the_ingest_head_once() {
     assert_eq!(t.entries(&a).unwrap().len(), 2);
     assert_eq!(t.entries(&b).unwrap().len(), 2);
     assert!(!ahead.exists(), "ingest ahead sidecar still present");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Covered ingest rows share one head barrier. A second sync is the per-key clear.
@@ -3359,7 +3272,6 @@ fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
         .unwrap()
         .is_none());
     assert!(!ahead.exists(), "ingest ahead sidecar still present");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sealed-overflow unlink does not sync ingest, so it must leave an
@@ -3403,7 +3315,6 @@ fn sealed_unlink_keeps_an_outstanding_ingest_ahead() {
         ahead.is_file(),
         "sealed unlink removed the ingest ahead image"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3423,7 +3334,6 @@ fn reinit_clears_head_when_live_count_already_zero() {
     t.reinit_empty_for_cold_materialize().unwrap();
     assert!(t.head_is_empty());
     assert_eq!(t.entry_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A key first seen after the pack lives in the ingest head, which is looked
@@ -3445,7 +3355,6 @@ fn reinit_drops_a_key_first_seen_after_the_pack() {
     assert!(t.head_is_empty());
     assert!(t.entries(&late).unwrap().is_empty(), "late key is gone");
     assert!(t.entries(&packed).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3467,7 +3376,6 @@ fn open_discards_legacy_head_and_keeps_runs() {
             std::fs::read(runs_dir.join("000001.run")).unwrap(),
             b"leftover"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3481,7 +3389,6 @@ fn open_discards_legacy_head_without_runs() {
         std::fs::write(dir.join("scripthash.head").join("00"), b"leftover-oa").unwrap();
         ScriptHashTable::open_tiny(&dir).unwrap();
         assert!(!dir.join("scripthash.head").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3497,7 +3404,6 @@ fn for_each_live_create_skips_unlinked() {
     t.for_each_live_create(|c| seen.push(c.0)).unwrap();
     seen.sort_unstable();
     assert_eq!(seen, vec![1, 3]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn script_for_prefix_shard(shard: usize, n_shards: usize) -> Vec<u8> {
@@ -3655,7 +3561,6 @@ fn unsorted_collect_unique_keys_per_shard() {
                 "keys unlinked after head + fuse"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3696,7 +3601,6 @@ fn keys_merge_seals_head_and_multi_fuse_without_keys_file() {
                 .unwrap(),
             ShHeadValue::inline_one(Fk(3))
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3730,7 +3634,6 @@ fn leftover_shunsrt3_has_no_done_keys_and_recollects() {
         );
         let base = sorted_main_shard_path(s.path(), 0, n_shards);
         assert!(MphfHead::exists(&base));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3789,7 +3692,6 @@ fn mphf_from_keys_unlinks_key_file_and_hits() {
             !unsorted_multi_fuse_path(&udir, si).is_file(),
             "single key is not a fuse8"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3832,7 +3734,6 @@ fn mphf_from_keys_multi_is_empty_and_existing_head_does_not_skip_pack() {
         let h = MphfHead::open(&base).unwrap();
         assert!(h.get(&key).unwrap().unwrap().is_empty());
         assert!(s.scripthash.unsealed_main_shards().contains(&si));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3886,7 +3787,6 @@ fn postings_collect_fuse_hits_skip_singles_and_logs_workers() {
             n_single <= 1,
             "single is fuse-miss or at most an FP, got {n_single}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3926,7 +3826,6 @@ fn pack_slot_stream_leaves_recs_empty_and_roundtrips() {
     };
     assert_eq!(fks(&sh_lo), vec![2, 5]);
     assert_eq!(fks(&sh_hi), vec![4, 8]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3989,7 +3888,6 @@ fn unsorted_pack_sorts_numeric_fk_and_keeps_all_creates() {
             vec![2, 256],
             "fk 256 must sort after 2 after reconstruct from two segments"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4077,7 +3975,6 @@ fn unsorted_pack_skips_one_fk_fuse_fp_and_rewrites_multi() {
         let val = h.get(&k_multi).unwrap().unwrap();
         assert!(!val.is_empty(), "2+ fks rewrite Empty → body");
         assert!(mat.creates >= 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4111,7 +4008,6 @@ fn unsorted_combined_skips_collect_when_done_and_resumes_unsealed() {
         for k in &keys {
             assert_eq!(table.entries(k).unwrap().len(), 1);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4135,7 +4031,6 @@ fn unsorted_cancel_before_collect_is_cancelled() {
             "cancel must not write DONE.keys"
         );
         assert!(!udir.join("DONE.keys").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4179,7 +4074,6 @@ fn pass1_mphf_is_not_a_durable_head_on_reopen() {
     assert!(shard_pack_mark_path(&base).is_file());
     let again = rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
     assert_eq!(again.keys, 0, "packed head must not collect again");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4209,7 +4103,6 @@ fn pass1_lying_include_hwm_still_resumes_pass2() {
         .collect();
     fks.sort_unstable();
     assert_eq!(fks, vec![1, 2]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4236,7 +4129,6 @@ fn pass1_ingest_append_does_not_hide_packed_history() {
         .collect();
     fks.sort_unstable();
     assert_eq!(fks, vec![1, 2]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4273,7 +4165,6 @@ fn legacy_unmarked_head_soft_migrates_without_rescan() {
         .collect();
     fks.sort_unstable();
     assert_eq!(fks, vec![1, 2]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4314,7 +4205,6 @@ fn partial_post_spills_without_done_post_are_recollected() {
             .collect::<Vec<_>>(),
         vec![3]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4356,7 +4246,6 @@ fn packed_subset_reopen_packs_the_rest_once() {
     for k in &keys {
         assert_eq!(table.entries(k).unwrap().len(), 1);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4376,7 +4265,6 @@ fn unsorted_done_records_class_a_last_fk() {
             rbitcoin_store::unsorted_done_last_fk(&udir, n_shards),
             Some(s.txs.count())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4405,7 +4293,6 @@ fn unsorted_materialize_appends_when_done_lags_and_no_shards() {
             1,
             "Class A grown after DONE.keys must be recollected before pack"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4448,7 +4335,6 @@ fn unsorted_build_reports_each_pass_to_progress() {
             .all(|&(_, done, total)| total > 0 && done == total),
         "{mine:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Parallel merge and pack workers report each shard: four head shards, two
@@ -4485,7 +4371,6 @@ fn unsorted_parallel_passes_count_every_shard() {
             .all(|&(_, done, total)| total > 0 && done == total),
         "{mine:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A resumed pack starts at the shards already published, so `/progress`
@@ -4520,7 +4405,6 @@ fn unsorted_pack_resume_starts_at_published_shards() {
     let mine = finished_here();
     assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
     assert_eq!(mine, [("scripthash pack", 1, 4)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The keys merge from surviving key files counts in the fresh merge's frame:
@@ -4542,7 +4426,6 @@ fn keys_merge_resume_starts_at_shards_needing_no_merge() {
     seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
     let mine = finished_here();
     assert_eq!(mine, [("scripthash keys merge", 4, 4)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4575,7 +4458,6 @@ fn pack_shard_unlinks_only_that_post_file() {
                 "post/{shard:02x} unlinked after seal"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4620,7 +4502,6 @@ fn pack_one_shard_unlinks_only_its_postings() {
         for k in &keys {
             assert_eq!(table.entries(k).unwrap().len(), 1);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4804,7 +4685,6 @@ fn reopen_keeps_the_creates_a_collect_names() {
     drop(s);
     let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
     assert_eq!(s.txs.count(), 8, "open cut creates DONE.post names");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An append publishes its bodies and locator before it writes `txid.body`,
@@ -4862,7 +4742,6 @@ fn collect_does_not_name_an_unfinished_append() {
     drop(s);
     let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
     assert_eq!(s.txs.count(), 4);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A scripthash collect syncs the Class A creates it scans before it names
@@ -4910,7 +4789,6 @@ fn collect_syncs_the_scanned_creates_first() {
         .is_err(),
         "posts collect named creates whose archive did not sync"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A finished append has synced the bodies and heads it wrote, so the dirty
@@ -4939,7 +4817,6 @@ fn a_published_append_drops_the_dirty_mark() {
         .unwrap();
     assert_eq!(n, 0, "replay of a published append wrote again");
     assert!(!marker.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed publish holds the mark, so a flush once that call has returned
@@ -4969,7 +4846,6 @@ fn a_flush_after_a_failed_publish_leaves_the_mark() {
         dir.join(SH_DIRTY_NAME).exists(),
         "a flush after a failed publish unlinked the mark"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The first keys into an empty ingest are one bulk fill. That fill has no
@@ -4997,7 +4873,6 @@ fn a_first_append_syncs_the_new_ingest_head_before_the_mark_drops() {
         dir.join(SH_DIRTY_NAME).exists(),
         "a failed ingest sync dropped the mark"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sorting and seeding read the old index. A failed read writes nothing, so
@@ -5026,7 +4901,6 @@ fn a_failed_seed_does_not_mark_the_index() {
         "a failed seed marked an index it did not write"
     );
     assert_eq!(create_fks(&t, &sh), vec![1]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Packing one more foreign key adds it to `live_count` before the slab
@@ -5062,7 +4936,6 @@ fn a_failed_stage_that_moved_the_allocator_holds_the_mark() {
         marker.exists(),
         "a later append and flush cleared a mark a failed stage left"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The mark goes only after the index directories are synced, so a seal's
@@ -5092,7 +4965,6 @@ fn a_published_append_syncs_the_index_directories() {
             "scripthash.head not synced before the mark dropped: {synced:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An unlink still leaves the mark until `flush`. A mark found at open stays
@@ -5124,7 +4996,6 @@ fn an_unlink_keeps_the_dirty_mark_until_flush() {
     assert!(marker.exists(), "a mark found at open is held until a wipe");
     t.clear_dirty_after_wipe().unwrap();
     assert!(!marker.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An unlink's alloc header is not synced. The next append must not remove
@@ -5154,7 +5025,6 @@ fn an_append_after_an_unlink_keeps_the_dirty_mark() {
     );
     t.flush().unwrap();
     assert!(!marker.exists(), "a full flush clears the unlink mark");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A published batch drops the mark. A later key in the same append that
@@ -5198,7 +5068,6 @@ fn a_read_after_a_published_batch_does_not_hold_the_mark() {
     );
     assert_eq!(create_fks(&t, &fillers[0]), vec![1]);
     assert_eq!(create_fks(&t, &victim), vec![1, 2]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The marker rename can land and its directory sync still fail. The
@@ -5229,7 +5098,6 @@ fn a_failed_marker_sync_holds_the_mark_for_the_next_append() {
         marker.exists(),
         "a flush cleared a mark a failed commit left"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Both tries to create the marker fail. The allocator moved in memory and
@@ -5264,7 +5132,6 @@ fn a_marker_that_cannot_be_written_restores_the_allocator() {
         "a flush published an allocator whose commit never started"
     );
     assert_eq!(after.bump, before.bump);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A flush that runs after the allocator moves and before the commit must
@@ -5324,7 +5191,6 @@ fn a_flush_during_stage_waits_for_the_commit() {
         .0;
     assert_eq!(after.live_count, before.live_count + 1);
     assert_eq!(create_fks(&t, &key), vec![2]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(debug_assertions)]
@@ -5383,7 +5249,6 @@ fn a_failed_marker_unlink_keeps_the_published_allocator() {
         "a failed marker unlink rolled the allocator back over a published commit"
     );
     assert_eq!(after.bump, published.bump);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A same-class update of one sealed file syncs that file. An older sealed
@@ -5430,7 +5295,6 @@ fn a_sealed_append_does_not_sync_an_untouched_overflow_file() {
         !marker.exists(),
         "the mark stayed after a commit that did not write the armed file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A write that returns an error partway may have left half its bytes. Its
@@ -5454,7 +5318,6 @@ fn a_failed_write_holds_the_dirty_mark() {
     t.commit_deferred_empty_heads().unwrap();
     t.flush().unwrap();
     assert!(marker.exists(), "held after a failed write");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A wipe drops `scripthash.dirty` only once the wipe itself is durable: the
@@ -5478,7 +5341,6 @@ fn the_wipe_clear_syncs_the_index_directories_first() {
         }
     }
     assert!(!dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// If removing `scripthash.dirty` succeeds but syncing the directory fails,
@@ -5511,7 +5373,6 @@ fn a_removed_mark_whose_dir_sync_failed_is_written_again() {
     assert!(!marker.exists(), "the unlink itself landed");
     drop(t.begin_dirty_write().unwrap());
     assert!(marker.exists(), "the next write marks again");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A large ingest with no `.occ` opens with unknown occupancy and no room.
@@ -5764,6 +5625,9 @@ fn persist_all_allocs_writes_live_count() {
 fn flush_all_bodies_surfaces_fail_flush() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    // Create syncs every body. Republish a length so the flush has a sync to fail.
+    let body = t.shard_body(0);
+    body.set_logical_len(body.logical_len()).unwrap();
     rbitcoin_store::io_handle::arm_fail_flush(t.shard_body(0).io_handle(), 1);
     let handle = t.shard_body(0).io_handle();
     struct Disarm(rbitcoin_store::io_handle::IoHandle);
@@ -5955,4 +5819,17 @@ fn materialize_zero_workers_still_packs() {
         s.scripthash.entries(&script_hash(&[0x51])).unwrap().len(),
         1
     );
+}
+
+/// The count is the boundary's page index plus one when that page still
+/// sits inside the extent. A zero base keeps the old count. A boundary
+/// past the last page keeps the old count.
+#[test]
+fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
+    let page = SH_PAGE_SIZE as u64;
+    assert_eq!(new_extent_n(page, 4, page * 2), 2);
+    assert_eq!(new_extent_n(0, 4, page), 4);
+    // Base 1 keeps the page distance on the grid and takes the sum off it.
+    assert_eq!(new_extent_n(1, 4, 1 + page), 2);
+    assert_eq!(new_extent_n(page, 1, page * 2), 1);
 }

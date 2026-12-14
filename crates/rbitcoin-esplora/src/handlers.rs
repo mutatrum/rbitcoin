@@ -3141,12 +3141,24 @@ pub struct MaxFeeQuery {
     pub maxfeerate: Option<String>,
 }
 
-/// BTC/kvB → sat/kvB, rounded up to a whole sat/vB (at least 1).
-#[allow(clippy::result_large_err)] // public error enum
+/// `maxfeerate` (BTC/kvB) → sat/kvB for `POST /txs/test`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `testmempoolaccept`, which
+/// reads it at satoshi precision: `0.000015` is 1500 sat/kvB. A value bitcoind
+/// refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 with its RPC
+/// error, as electrs relays it. Omitted is Core's default, `0` is unlimited.
+#[allow(clippy::result_large_err)] // axum `Response`
 #[doc(hidden)]
 pub fn parse_maxfeerate_btc_kvb(q: MaxFeeQuery) -> Result<u64, Response> {
-    let Some(s) = q.maxfeerate.filter(|s| !s.is_empty()) else {
-        return Ok(10_000_000);
+    maxfeerate_sat_kvb(q.maxfeerate, "testmempoolaccept")
+}
+
+/// `maxfeerate` (BTC/kvB) as the bitcoind RPC `rpc` reads it. Text that is
+/// not a non-negative number is the route's own plain-text 400, as in
+/// mempool/electrs; what bitcoind refuses is 400 `{rpc} RPC error: {…}`.
+#[allow(clippy::result_large_err)] // axum `Response`
+fn maxfeerate_sat_kvb(s: Option<String>, rpc: &str) -> Result<u64, Response> {
+    let Some(s) = s.filter(|s| !s.is_empty()) else {
+        return Ok(rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB);
     };
     let v: f64 = s
         .parse()
@@ -3154,11 +3166,9 @@ pub fn parse_maxfeerate_btc_kvb(q: MaxFeeQuery) -> Result<u64, Response> {
     if !v.is_finite() || v < 0.0 {
         return Err((StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response());
     }
-    if v == 0.0 {
-        return Ok(0);
-    }
-    let sat_vb = (v * 100_000.0).ceil() as u64;
-    Ok(sat_vb.max(1).saturating_mul(1000))
+    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, json!(v)]);
+    rbitcoin_rpc::methods::mempool::opt_maxfeerate_sat_kvb(&params, 1)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{rpc} RPC error: {e}")).into_response())
 }
 
 /// mempool/electrs `MempoolAcceptResult`, as bitcoind `testmempoolaccept`
@@ -3218,19 +3228,10 @@ pub async fn post_txs_test(
         return (StatusCode::SERVICE_UNAVAILABLE, "mempool not available").into_response();
     };
     {
-        let hexes: Vec<String> = match serde_json::from_slice(&body) {
+        let hexes = match package_hexes(&body) {
             Ok(v) => v,
-            Err(e) => {
-                return (StatusCode::BAD_REQUEST, format!("invalid json: {e}")).into_response();
-            }
+            Err(r) => return r,
         };
-        if hexes.len() > 25 {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Exceeded maximum of 25 transactions",
-            )
-                .into_response();
-        }
         if hexes.is_empty() {
             // mempool/electrs leaves this to bitcoind and relays its error.
             let max = rbitcoin_net::MempoolHub::max_package_count();
@@ -3241,15 +3242,6 @@ pub async fn post_txs_test(
                 ),
             )
                 .into_response();
-        }
-        for (i, hex) in hexes.iter().enumerate() {
-            if !(120..800_000).contains(&hex.len()) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("Invalid transaction size for item {i}"),
-                )
-                    .into_response();
-            }
         }
         let mut decoded = Vec::with_capacity(hexes.len());
         for (i, hex) in hexes.iter().enumerate() {
@@ -3274,79 +3266,131 @@ pub async fn post_txs_test(
     }
 }
 
-/// `POST /txs/package` — JSON array of hex txs → `MempoolHub::accept_package`.
-pub async fn post_tx_package(State(st): State<AppState>, body: Bytes) -> Response {
-    let Some(mp) = st.mempool.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "mempool not available").into_response();
+/// mempool/electrs's checks on a `POST /txs/test` or `POST /txs/package`
+/// body before it calls bitcoind: a JSON array of at most 25 hex strings,
+/// each of a plausible transaction length.
+#[allow(clippy::result_large_err)] // axum `Response`
+fn package_hexes(body: &Bytes) -> Result<Vec<String>, Response> {
+    let hexes: Vec<String> = serde_json::from_slice(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid json: {e}")).into_response())?;
+    if hexes.len() > 25 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Exceeded maximum of 25 transactions",
+        )
+            .into_response());
+    }
+    for (i, hex) in hexes.iter().enumerate() {
+        if !(120..800_000).contains(&hex.len()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Invalid transaction size for item {i}"),
+            )
+                .into_response());
+        }
+    }
+    Ok(hexes)
+}
+
+#[derive(Deserialize, Default)]
+pub struct PackageQuery {
+    pub maxfeerate: Option<String>,
+    pub maxburnamount: Option<String>,
+}
+
+/// `maxfeerate` (BTC/kvB) → sat/kvB for `POST /txs/package`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `submitpackage`, which reads
+/// it at satoshi precision: `0.000015` is 1500 sat/kvB. A value bitcoind
+/// refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 with its RPC
+/// error, as electrs relays it. Omitted is Core's default, `0` is unlimited.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)] // axum `Response`
+pub fn parse_package_maxfeerate(s: Option<String>) -> Result<u64, Response> {
+    maxfeerate_sat_kvb(s, "submitpackage")
+}
+
+/// `maxburnamount` (BTC) → sat for `POST /txs/package`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `submitpackage`, which reads
+/// it at satoshi precision: a fraction of a satoshi is 400 with its RPC error,
+/// as electrs relays it. Omitted is 0.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)] // axum `Response`
+pub fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
+    let Some(s) = s.filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let v: f64 = s
+        .parse()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid maxburnamount").into_response())?;
+    if !(0.0..f64::INFINITY).contains(&v) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid maxburnamount").into_response());
+    }
+    let params =
+        rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, Value::Null, json!(v)]);
+    rbitcoin_rpc::methods::mempool::opt_maxburn_sat(&params, 2).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("submitpackage RPC error: {e}"),
+        )
+            .into_response()
+    })
+}
+
+/// `POST /txs/package`. mempool/electrs relays bitcoind `submitpackage`, so
+/// this answers RPC `submitpackage`'s object with 200 once the package is
+/// evaluated, a member that failed included. A request bitcoind refuses
+/// before evaluation is 400 with its RPC error, as electrs relays it.
+pub async fn post_tx_package(
+    State(st): State<AppState>,
+    AxumQuery(q): AxumQuery<PackageQuery>,
+    body: Bytes,
+) -> Response {
+    let max_sat_kvb = match parse_package_maxfeerate(q.maxfeerate) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let max_burn = match parse_maxburnamount_btc(q.maxburnamount) {
+        Ok(v) => v,
+        Err(r) => return r,
     };
     if body.len() > st.max_body {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
-    let parsed: Value = match serde_json::from_slice(&body) {
+    let Some(mp) = st.mempool.as_ref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "mempool not available").into_response();
+    };
+    let hexes = match package_hexes(&body) {
         Ok(v) => v,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("invalid json: {e}")).into_response();
-        }
+        Err(r) => return r,
     };
-    let Some(arr) = parsed.as_array() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "body must be a JSON array of tx hex strings",
-        )
-            .into_response();
-    };
-    // Soft cap before mempool internal limits (DoS).
-    if arr.len() > 25 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "package too large (max 25 transactions)",
-        )
-            .into_response();
-    }
-    let mut txs = Vec::with_capacity(arr.len());
-    for (i, v) in arr.iter().enumerate() {
-        let Some(hex) = v.as_str() else {
+    for (i, hex) in hexes.iter().enumerate() {
+        if rbitcoin_primitives::hex_decode(hex).is_err() {
             return (
                 StatusCode::BAD_REQUEST,
-                format!("package[{i}] must be a hex string"),
+                format!("Invalid transaction hex for item {i}"),
             )
                 .into_response();
-        };
-        let raw = match rbitcoin_primitives::hex_decode(hex.trim()) {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("package[{i}] invalid hex: {e}"),
-                )
-                    .into_response();
-            }
-        };
-        match deserialize::<bitcoin::Transaction>(&raw) {
-            Ok(t) => txs.push(t),
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("package[{i}] invalid tx: {e}"),
-                )
-                    .into_response();
-            }
         }
     }
+    let hexes: Vec<Value> = hexes.into_iter().map(Value::String).collect();
     match rbitcoin_net::with_store_budget(
         st.query.api_read_budget(),
         rbitcoin_query::ApiSurface::Esplora,
-        mp.accept_package_async(txs),
+        rbitcoin_rpc::methods::mempool::submitpackage_hex_async(
+            mp,
+            &hexes,
+            max_sat_kvb,
+            max_burn,
+            false,
+        ),
     )
     .await
     {
-        Ok(results) => {
-            let txids: Vec<String> = results
-                .iter()
-                .map(|r| block_hash_hex(&r.txid.to_byte_array()))
-                .collect();
-            json_reply_here(json!({ "txids": txids }))
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Ok(v) => json_reply_here(v),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            format!("submitpackage RPC error: {e}"),
+        )
+            .into_response(),
     }
 }

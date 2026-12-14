@@ -86,7 +86,7 @@ fn flip_last_seqsigwit_byte(q: &Query, fk: Fk) {
 
 #[test]
 fn a_flipped_witness_byte_is_not_served() {
-    let (dir, q) = tiny_query_labeled("reconstruct-witness-flip");
+    let (_dir, q) = tiny_query_labeled("reconstruct-witness-flip");
     let (header, txs) = coinbase_only_block(true, true);
     let header_fk = q.commit_class_a_only(&header, &txs).expect("archive");
 
@@ -113,12 +113,11 @@ fn a_flipped_witness_byte_is_not_served() {
         format!("{err:?}").contains("commitment"),
         "rejected, but not for the witness commitment: {err:?}"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
 fn an_intact_witness_block_still_serves() {
-    let (dir, q) = tiny_query_labeled("reconstruct-witness-intact");
+    let (_dir, q) = tiny_query_labeled("reconstruct-witness-intact");
     let (header, txs) = coinbase_only_block(true, true);
     q.commit_class_a_only(&header, &txs).expect("archive");
 
@@ -127,12 +126,11 @@ fn an_intact_witness_block_still_serves() {
         .expect("reconstruct")
         .expect("archived body");
     assert!(block_has_witness(&served));
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
 fn a_block_without_witness_still_serves() {
-    let (dir, q) = tiny_query_labeled("reconstruct-no-witness");
+    let (_dir, q) = tiny_query_labeled("reconstruct-no-witness");
     let (header, txs) = coinbase_only_block(false, false);
     q.commit_class_a_only(&header, &txs).expect("archive");
 
@@ -141,12 +139,11 @@ fn a_block_without_witness_still_serves() {
         .expect("reconstruct")
         .expect("archived body");
     assert!(!block_has_witness(&served));
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
 fn a_flipped_witness_byte_is_not_served_as_block_bytes() {
-    let (dir, q) = tiny_query_labeled("reconstruct-witness-bytes");
+    let (_dir, q) = tiny_query_labeled("reconstruct-witness-bytes");
     let (header, txs) = coinbase_only_block(true, true);
     let header_fk = q.commit_class_a_only(&header, &txs).expect("archive");
     assert!(q
@@ -166,7 +163,6 @@ fn a_flipped_witness_byte_is_not_served_as_block_bytes() {
             .is_none(),
         "encoded block bytes are not served when the witness no longer matches"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// Two transactions: a coinbase carrying the commitment, and a second one with
@@ -216,7 +212,7 @@ fn block_with_a_witness_tx() -> (HeaderRecord, Vec<TxApply>) {
 
 #[test]
 fn a_flipped_non_coinbase_witness_byte_is_not_served() {
-    let (dir, q) = tiny_query_labeled("reconstruct-witness-tx");
+    let (_dir, q) = tiny_query_labeled("reconstruct-witness-tx");
     let (header, txs) = block_with_a_witness_tx();
     let header_fk = q.commit_class_a_only(&header, &txs).expect("archive");
 
@@ -242,12 +238,11 @@ fn a_flipped_non_coinbase_witness_byte_is_not_served() {
         .reconstruct_archived_block(&header.hash)
         .expect_err("the rebuilt block is refused");
     assert!(format!("{err:?}").contains("commitment"), "{err:?}");
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
 fn a_commitment_without_a_reserved_value_still_serves() {
-    let (dir, q) = tiny_query_labeled("reconstruct-commitment-no-reserved");
+    let (_dir, q) = tiny_query_labeled("reconstruct-commitment-no-reserved");
     let (header, txs) = coinbase_only_block(false, true);
     q.commit_class_a_only(&header, &txs).expect("archive");
 
@@ -256,5 +251,4 @@ fn a_commitment_without_a_reserved_value_still_serves() {
         .expect("reconstruct")
         .expect("archived body");
     assert!(!block_has_witness(&served));
-    let _ = std::fs::remove_dir_all(dir.path());
 }

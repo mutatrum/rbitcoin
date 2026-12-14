@@ -46,3 +46,43 @@ impl Mine for std::sync::Arc<rbitcoin_net::chain::ChainHub> {
         rx.recv().expect("mine task")
     }
 }
+
+fn send_incomplete_batch(query: &rbitcoin_query::Query, hash: bitcoin::BlockHash, epoch: u64) {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::{Prepared, ScriptOkBatch};
+
+    // One prepared height without its wire block fails wire_headers in the writer.
+    let batch = ScriptOkBatch {
+        epoch,
+        prepared: vec![Prepared {
+            height: Height(1),
+            header_fk: Fk(1),
+            tx_fks: vec![],
+            jobs: vec![],
+            spends: vec![],
+            fees: 0,
+            check_scripts: false,
+            time: 0,
+            bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+            hash: hash.to_byte_array(),
+            txids: vec![],
+            prev_mtp: 0,
+        }],
+        wire_bytes: 0,
+        wire_blocks: vec![],
+        batch_parents: rbitcoin_query::BatchParents::new(),
+        archive_plan: None,
+        index_seal: Default::default(),
+        trust_script_warns: vec![],
+        holds: vec![],
+    };
+    query
+        .confirm_write
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send(rbitcoin_query::ConfirmWriteMsg::Batch(batch))
+        .expect("writer attached");
+}

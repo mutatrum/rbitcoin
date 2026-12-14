@@ -945,11 +945,14 @@ paths:
         transactions are tested as a package, as bitcoind
         `testmempoolaccept` does for mempool/electrs, so a child may spend a
         parent from the same request. Nothing is admitted. A package-wide
-        failure gives every row `package-error` and no `allowed`.
+        failure gives every row `package-error` and no `allowed`. A
+        `maxfeerate` that is not a non-negative number is plain-text 400
+        `Invalid maxfeerate`; one bitcoind refuses is 400 with body
+        `testmempoolaccept RPC error: {"code":…,"message":…}`.
       parameters:
         - name: maxfeerate
           in: query
-          description: BTC/kvB. `0` means unlimited; omitted means 0.1.
+          description: BTC/kvB at satoshi precision, as bitcoind reads it. `0` means unlimited; omitted means 0.1. 1 or more, or more than 8 decimals, is 400.
           schema: { type: number, minimum: 0 }
       requestBody:
         required: true
@@ -969,23 +972,73 @@ paths:
   /txs/package:
     post:
       tags: [broadcast]
-      summary: Submit a package (atomic `accept_package`, not the RPC `submitpackage` path)
+      summary: Submit a package, as bitcoind `submitpackage` for mempool/electrs
+      description: |
+        Members are admitted as RPC `submitpackage` admits them, so a member
+        that passes stays in the pool when another fails. 200 carries
+        `submitpackage`'s object once the package is evaluated, a failed
+        member included. What bitcoind refuses before evaluation (empty
+        array, undecodable member, a `maxfeerate` or `maxburnamount` it does
+        not accept, a burn over `maxburnamount`, members out of
+        topological order) is 400 with body
+        `submitpackage RPC error: {"code":…,"message":…}`. The route's own
+        checks answer plain-text 400: `invalid json: …`, more than 25
+        members, a member of the wrong length or not hex, and
+        `Invalid maxfeerate` / `Invalid maxburnamount` for a value that is
+        not a non-negative number. A body over the limit is 413.
+      parameters:
+        - name: maxfeerate
+          in: query
+          description: BTC/kvB at satoshi precision, as bitcoind reads it. `0` means unlimited; omitted means 0.1. 1 or more, or more than 8 decimals, is 400.
+          schema: { type: number, minimum: 0 }
+        - name: maxburnamount
+          in: query
+          description: BTC at satoshi precision, as bitcoind reads it. Omitted means 0. More than 8 decimals is 400.
+          schema: { type: number, minimum: 0 }
       requestBody:
         required: true
         content:
           application/json:
-            schema: { type: array, maxItems: 25, items: { type: string, description: raw tx hex } }
+            schema: { type: array, minItems: 1, maxItems: 25, items: { type: string, description: raw tx hex } }
       responses:
         "200":
-          description: Accepted txids
+          description: Core `submitpackage` result
           headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
           content:
             application/json:
               schema:
                 type: object
-                required: [txids]
+                required: [package_msg, tx-results, replaced-transactions]
                 properties:
-                  txids: { type: array, items: { $ref: "#/components/schemas/Hash" } }
+                  package_msg: { type: string, description: "`success`, or the reason the package failed" }
+                  tx-results:
+                    type: object
+                    description: One row per member, keyed by wtxid
+                    additionalProperties:
+                      type: object
+                      required: [txid]
+                      properties:
+                        txid: { $ref: "#/components/schemas/Hash" }
+                        other-wtxid: { $ref: "#/components/schemas/Hash" }
+                        vsize:
+                          type: integer
+                          description: Present on an admitted member. The sigop-adjusted weight divided by 4, rounded up.
+                        vsize_adjusted:
+                          type: integer
+                          description: Present with `vsize`, same value.
+                        vsize_bip141:
+                          type: integer
+                          description: Present with `vsize`. The BIP141 virtual size, without the sigop adjustment.
+                        fees:
+                          type: object
+                          description: Present with `vsize`. A member that was already in the mempool carries only `base`.
+                          required: [base]
+                          properties:
+                            base: { type: number, description: BTC }
+                            effective-feerate: { type: number, description: BTC/kvB }
+                            effective-includes: { type: array, items: { $ref: "#/components/schemas/Hash" }, description: wtxids the effective feerate was computed over }
+                        error: { type: string, description: Present when this member was not admitted }
+                  replaced-transactions: { type: array, items: { $ref: "#/components/schemas/Hash" } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "413": { $ref: "#/components/responses/TooLarge" }
         "503": { $ref: "#/components/responses/Unavailable" }

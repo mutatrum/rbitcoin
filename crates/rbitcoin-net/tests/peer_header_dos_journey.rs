@@ -3186,7 +3186,7 @@ fn getaddr_reply_omits_own_addresses() {
 /// reason on the same chain.
 #[tokio::test]
 async fn peer_header_dos_and_self_announce() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("hdr-dos");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("hdr-dos");
     let mut params = ChainParams::regtest();
     params.apply_test_activation_height("cltv", 111).unwrap();
     let hub = Arc::new(ChainHub::new(q, params, Milestone::NONE));
@@ -3198,7 +3198,7 @@ async fn peer_header_dos_and_self_announce() {
     unknown_parent_bodies(&hub, &peers).await;
     header_flood_and_pending_walk(&hub, &peers).await;
 
-    let (src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-dos-src");
+    let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-dos-src");
     src.ensure_genesis().unwrap();
     src.confirm_empty_regtest(50).unwrap();
     minchainwork_while_tip_is_short(&hub, &src, &peers).await;
@@ -3232,8 +3232,6 @@ async fn peer_header_dos_and_self_announce() {
     ancient_weaker_fork_disconnects(&hub, &peers).await;
     empty_locator_needs_a_body(&hub);
 
-    let _ = std::fs::remove_dir_all(src_dir);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// During IBD, a headers batch that ends the peer's chain and sits under
@@ -3245,7 +3243,7 @@ async fn outbound_low_work_headers_disconnect_during_ibd() {
     use rbitcoin_net::peers::PeerConnType;
     use std::sync::atomic::Ordering;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-low-work");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-low-work");
     let hub = std::sync::Arc::new(hub);
     let mut floor = [0u8; 32];
     floor[30] = 0x10;
@@ -3372,7 +3370,6 @@ async fn outbound_low_work_headers_disconnect_during_ibd() {
         "outbound peer headers chain has insufficient work"
     ));
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core keeps `pindexBestKnownBlock` at the higher-work header. A later
@@ -3382,7 +3379,7 @@ async fn known_good_chain_survives_a_later_low_work_fork() {
     use rbitcoin_net::peers::PeerConnType;
     use std::sync::atomic::Ordering;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known");
     let hub = std::sync::Arc::new(hub);
     let mut floor = [0u8; 32];
     floor[30] = 0x10;
@@ -3443,7 +3440,6 @@ async fn known_good_chain_survives_a_later_low_work_fork() {
         "outbound peer headers chain has insufficient work"
     ));
     assert_eq!(peer.best_known(), Some(hub.tip_hash().unwrap()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Inv, block, and compact must not replace a best-known header that has
@@ -3455,7 +3451,7 @@ async fn earlier_block_does_not_replace_best_known() {
     use rbitcoin_net::peers::PeerConnType;
     use std::sync::atomic::Ordering;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known-inv");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known-inv");
     let hub = std::sync::Arc::new(hub);
     let mut floor = [0u8; 32];
     floor[30] = 0x10;
@@ -3569,7 +3565,6 @@ async fn earlier_block_does_not_replace_best_known() {
     assert!(!logs_have(
         "outbound peer headers chain has insufficient work"
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// An equal-work fork is stored, then dropped from the pending map when the
@@ -3581,7 +3576,7 @@ async fn equal_work_fork_keeps_its_work_after_pending_drop() {
     use rbitcoin_net::peers::PeerConnType;
     use std::sync::atomic::Ordering;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-equal-work");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-equal-work");
     let hub = std::sync::Arc::new(hub);
     let mut floor = [0u8; 32];
     floor[30] = 0x10;
@@ -3677,7 +3672,6 @@ async fn equal_work_fork_keeps_its_work_after_pending_drop() {
     assert!(!logs_have(
         "outbound peer headers chain has insufficient work"
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3884,7 +3878,6 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
     assert_eq!(hub.tip_height(), Some(102));
     assert!(!mp.contains(&spend_id));
     assert_eq!(follow.ban_score, 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Next-tip compact with one short id and a nonce that fails proof of work.
@@ -3926,11 +3919,11 @@ fn bad_pow_cmpct_on_tip(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::bip152:
 /// A connecting batch under the floor is neither stored nor fetched.
 #[tokio::test]
 async fn below_floor_headers_are_not_stored_or_fetched() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor");
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let (src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("below-floor-src");
+    let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("below-floor-src");
     let src = std::sync::Arc::new(src);
     src.ensure_genesis().unwrap();
     src.mine(3, op_true(), vec![]).unwrap();
@@ -3982,8 +3975,6 @@ async fn below_floor_headers_are_not_stored_or_fetched() {
         "a noban peer stamps its accepted heavier below-floor header"
     );
     peers.set_noban(false);
-    let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(src_dir);
 }
 
 /// A header that does not connect through pending headers is still ignored
@@ -3991,7 +3982,7 @@ async fn below_floor_headers_are_not_stored_or_fetched() {
 /// A header on an earlier best-chain block does answer it.
 #[tokio::test]
 async fn below_floor_header_answers_getheaders_only_on_our_chain() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-disc");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-disc");
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
@@ -4032,7 +4023,6 @@ async fn below_floor_header_answers_getheaders_only_on_our_chain() {
         !peer.is_awaiting_headers(),
         "a header on an earlier best-chain block answers our getheaders"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Pending already holds the cap, and the next full batch still connects.
@@ -4040,7 +4030,7 @@ async fn below_floor_header_answers_getheaders_only_on_our_chain() {
 /// and still answers our getheaders.
 #[tokio::test]
 async fn full_pending_below_floor_batch_answers_getheaders() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-cap");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-cap");
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
     hub.ensure_genesis().unwrap();
     hub.set_minimum_chain_work(Some([0xff; 32]));
@@ -4071,7 +4061,6 @@ async fn full_pending_below_floor_batch_answers_getheaders() {
         !peer.is_awaiting_headers(),
         "a low-work batch that connects in RAM answers our getheaders"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Headers with real regtest proof-of-work, not accepted blocks. Accepting
@@ -4099,7 +4088,7 @@ fn regtest_header_chain(prev: BlockHash, n: u32) -> Vec<bitcoin::block::Header> 
 /// The next header, sent on its own, is stored once the path crosses the floor.
 #[tokio::test]
 async fn below_floor_full_batch_does_not_page() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-full");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-full");
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4152,14 +4141,13 @@ async fn below_floor_full_batch_does_not_page() {
         side_tips(&hub) > 0,
         "the chain is stored once pending work crosses the floor"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A side block three days behind the best header is still served. Every
 /// `+` and `/` rewrite of the 30-day limit is shorter than three days.
 #[test]
 fn three_day_side_block_is_served() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-serve");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-serve");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = 1_700_000_000u32;
@@ -4181,13 +4169,12 @@ fn three_day_side_block_is_served() {
         "a side block three days behind the tip is served"
     );
     assert_eq!(served[0].block_hash(), old_hash);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The store has no tip. `getheaders` is answered from the recent body cache.
 #[test]
 fn getheaders_serves_cached_bodies_when_the_store_has_no_tip() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cache-serve");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cache-serve");
     assert!(hub.tip_height().is_none());
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     hub.cache.push_best(0, genesis.clone());
@@ -4210,14 +4197,13 @@ fn getheaders_serves_cached_bodies_when_the_store_has_no_tip() {
     assert_eq!(served.len(), 2, "headers start after the locator and stop at the hash");
     assert_eq!(served[0].block_hash(), hashes[1]);
     assert_eq!(served[1].block_hash(), stop);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Noting a later block must not forget the earlier ask. A second peer
 /// announcing the same headers does not fetch the first body again.
 #[tokio::test]
 async fn a_later_ask_keeps_the_earlier_block() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("asked-keep");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("asked-keep");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let gen = hub.tip_hash().unwrap();
@@ -4257,7 +4243,6 @@ async fn a_later_ask_keeps_the_earlier_block() {
         !second.contains(&a.block_hash()),
         "the first body stays asked after the later one is noted, got {second:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Regtest-PoW headers on `parent`, timed after it.
@@ -4288,7 +4273,7 @@ fn regtest_headers_after(parent: &bitcoin::block::Header, n: u32) -> Vec<bitcoin
 /// does not connect reads nothing from the header store.
 #[tokio::test]
 async fn parked_headers_are_walked_once_per_message() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-once");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-once");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
@@ -4443,7 +4428,6 @@ async fn parked_headers_are_walked_once_per_message() {
         steps <= 4 * (parked + 1),
         "under the work floor a compact block scores each parked header once: {steps} steps"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A compact block for a stored body releases asks without walking the parked
@@ -4453,7 +4437,7 @@ async fn parked_headers_are_walked_once_per_message() {
 /// keeps its ask.
 #[tokio::test]
 async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stored-cmpct-asks");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stored-cmpct-asks");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
@@ -4604,7 +4588,6 @@ async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
         HashSet::from([stored]),
         "the best block before this message reaches our chain"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tip child that spends the coinbase at `height`. The mempool does not
@@ -4928,7 +4911,7 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
 /// score it once.
 #[tokio::test]
 async fn parked_chain_that_connects_becomes_best_known() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-connects");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-connects");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(2, op_true(), vec![]).unwrap();
@@ -4988,7 +4971,6 @@ async fn parked_chain_that_connects_becomes_best_known() {
         steps <= 3 * (items.len() as u64 + parked),
         "the connected chain is scored once: {steps} steps"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Header-only forks the store holds are outside the pending cap. A memo
@@ -4996,7 +4978,7 @@ async fn parked_chain_that_connects_becomes_best_known() {
 /// as a memo that keeps them all does.
 #[tokio::test]
 async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-stored-cap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-stored-cap");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5047,7 +5029,6 @@ async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
         "a capped memo keeps the parked leaves and four stored headers: {}",
         capped.entries()
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Eviction asks one memo whether a tip fails claimed proof of work and then
@@ -5055,7 +5036,7 @@ async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
 /// slots the work walk needs, or every later leaf re-walks the fork.
 #[tokio::test]
 async fn failure_walk_does_not_spend_the_work_walk_cache() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-split-cap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-split-cap");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5110,7 +5091,6 @@ async fn failure_walk_does_not_spend_the_work_walk_cache() {
         steps <= bound,
         "a stored fork that fits in the cap is scored once per walk: {steps} steps, bound {bound}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Fill `follow`'s pending map to the cap with headers whose parents are
@@ -5178,7 +5158,7 @@ async fn headers_message_does_not_copy_the_pending_map() {
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy");
     // Not `into_arc`: with no shared handle the header job runs here.
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
@@ -5229,7 +5209,6 @@ async fn headers_message_does_not_copy_the_pending_map() {
     )
     .await;
     assert_eq!(copies, 0, "compact block: a {table} B ask copied the map");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A chain of 8,000 parked headers is admitted by `headers` messages, not
@@ -5239,7 +5218,7 @@ async fn headers_message_does_not_copy_the_pending_map() {
 /// floor, with a floor this chain meets, and with a floor it does not.
 #[tokio::test]
 async fn one_header_on_a_parked_chain_does_not_walk_it() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-one");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-one");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5331,7 +5310,6 @@ async fn one_header_on_a_parked_chain_does_not_walk_it() {
             "{floor_name} / compact block: largest ask {largest} B against a {entries} B map"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Park the child before the page that connects its parent, under a work
@@ -5341,7 +5319,7 @@ async fn one_header_on_a_parked_chain_does_not_walk_it() {
 /// still reaches this node's tip and answers getheaders.
 #[tokio::test]
 async fn a_later_connecting_page_clears_parked_marks() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-join");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-join");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5384,7 +5362,6 @@ async fn a_later_connecting_page_clears_parked_marks() {
         !peer.is_awaiting_headers(),
         "a header on the parked child answers getheaders once its parent arrives"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two headers parked before their parent are marked at that parent. The
@@ -5393,7 +5370,7 @@ async fn a_later_connecting_page_clears_parked_marks() {
 /// both marks, connects, and is stored.
 #[tokio::test]
 async fn a_chain_parked_out_of_order_connects_once_its_root_is_known() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-root-chain");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-root-chain");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5436,7 +5413,6 @@ async fn a_chain_parked_out_of_order_connects_once_its_root_is_known() {
         hub.knows_header(&chain[4].block_hash()),
         "a header on the parked chain connects once its root is known"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Newest-first, each message is the parent of the headers already parked.
@@ -5445,7 +5421,7 @@ async fn a_chain_parked_out_of_order_connects_once_its_root_is_known() {
 /// and one more header on the leaf must still stop at the mark.
 #[tokio::test]
 async fn newest_first_park_does_not_copy_the_descendant_set() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-newest");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-newest");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5506,7 +5482,6 @@ async fn newest_first_park_does_not_copy_the_descendant_set() {
         largest < entries / 8,
         "newest-first leaf: largest ask {largest} B against a {entries} B map"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A connecting batch at the cap stages its evictions in the map and puts
@@ -5517,7 +5492,7 @@ async fn newest_first_park_does_not_copy_the_descendant_set() {
 /// so this pins copies by the map's exact table size.
 #[tokio::test]
 async fn refused_room_for_a_batch_restores_the_pending_map() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy-evict");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy-evict");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5556,14 +5531,13 @@ async fn refused_room_for_a_batch_restores_the_pending_map() {
     .await;
     assert_eq!(copies, 0, "a {table} B ask copied the map");
     assert!(follow.pending_headers == before, "the refused batch left the map as it was");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A connecting batch that needs room in a full pending map scores each
 /// parked fork once, however many leaves share its trunk.
 #[tokio::test]
 async fn full_pending_map_eviction_walks_each_header_once() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-evict");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-evict");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5611,7 +5585,6 @@ async fn full_pending_map_eviction_walks_each_header_once() {
         follow.pending_headers.contains_key(&trunk_tip.block_hash()),
         "a heavier connected fork is not evicted for a lighter batch"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Removing a parked header in `drain_pending_once` must also drop its
@@ -5619,7 +5592,7 @@ async fn full_pending_map_eviction_walks_each_header_once() {
 /// still needs a missing parent and stays in `pending_blocks`.
 #[tokio::test]
 async fn drain_pending_once_clears_parked_no_base_marks() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("drain-no-base-clean");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("drain-no-base-clean");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5689,14 +5662,13 @@ async fn drain_pending_once_clears_parked_no_base_marks() {
         (0, 0, 0),
         "drain_pending_once must drop no-base marks with the pending header"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Rejecting an invalid header in `on_cmpctblock` must also drop its
 /// `pending_no_base` mark and `pending_no_base_kids` entry.
 #[tokio::test]
 async fn cmpctblock_invalid_header_clears_parked_no_base_marks() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-invalid-no-base");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-invalid-no-base");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
@@ -5759,7 +5731,6 @@ async fn cmpctblock_invalid_header_clears_parked_no_base_marks() {
         (1, 1, 1),
         "invalid compact header must not leave a no-base mark behind beside parent"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A full `MAX_INV_SIZE` block `inv` must keep header-store lookups bounded
@@ -6217,7 +6188,6 @@ async fn block_inv_flood_bounds_header_store_lookups() {
         "existing hash in rollover batch must not be cleared during rollover"
     );
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Under `-minimumchainwork`, a parked `pending_no_base` chain whose root is
@@ -6226,7 +6196,7 @@ async fn block_inv_flood_bounds_header_store_lookups() {
 /// reaches the floor.
 #[tokio::test]
 async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-stored-root");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-stored-root");
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE).into_arc();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
@@ -6284,5 +6254,111 @@ async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
         Some(tip_hash),
         "best_known must advance when batch crosses minimum chain work"
     );
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn dummy_hdr(prev: bitcoin::BlockHash, n: u32) -> bitcoin::block::Header {
+    use bitcoin::block::Version;
+    use bitcoin::{CompactTarget, TxMerkleNode};
+    let mut merkle = [0u8; 32];
+    merkle[..4].copy_from_slice(&n.to_le_bytes());
+    bitcoin::block::Header {
+        version: Version::from_consensus(4),
+        prev_blockhash: prev,
+        merkle_root: TxMerkleNode::from_byte_array(merkle),
+        time: n,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        nonce: n,
+    }
+}
+
+#[test]
+fn pending_root_stops_at_a_missing_parent_or_the_walk_limit() {
+    use rbitcoin_net::peer::{pending_root, PENDING_WALK_LIMIT};
+    use std::collections::HashMap;
+    let mut pending = HashMap::new();
+    let oldest = dummy_hdr(BlockHash::from_byte_array([0x11; 32]), 1);
+    let oldest_hash = oldest.block_hash();
+    let child = dummy_hdr(oldest_hash, 2);
+    let child_hash = child.block_hash();
+    pending.insert(oldest_hash, oldest);
+    pending.insert(child_hash, child);
+    let mut root_of = HashMap::new();
+    assert_eq!(
+        pending_root(&pending, child_hash, &mut root_of),
+        oldest_hash,
+        "the walk stops on a parent that is not pending"
+    );
+
+    let mut long = HashMap::new();
+    let mut prev = BlockHash::all_zeros();
+    let mut hashes = Vec::with_capacity(PENDING_WALK_LIMIT + 1);
+    for i in 0..=PENDING_WALK_LIMIT as u32 {
+        let hdr = dummy_hdr(prev, i.saturating_add(10));
+        let hash = hdr.block_hash();
+        long.insert(hash, hdr);
+        hashes.push(hash);
+        prev = hash;
+    }
+    let tip = *hashes.last().unwrap();
+    let mut root_of = HashMap::new();
+    let root = pending_root(&long, tip, &mut root_of);
+    assert_eq!(
+        root,
+        hashes[1],
+        "a chain longer than the walk limit cuts before the true root"
+    );
+}
+
+#[test]
+fn header_path_above_cuts_at_connected_or_given() {
+    use rbitcoin_net::peer::header_path_above;
+    use std::collections::{HashMap, HashSet};
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-path-above");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let pending = HashMap::new();
+    assert!(
+        header_path_above(&hub, &pending, gen, &HashSet::new()).is_empty(),
+        "a connected tip is not above our chain"
+    );
+    let unknown = BlockHash::from_byte_array([0xab; 32]);
+    let mut given = HashSet::new();
+    given.insert(unknown);
+    assert!(
+        header_path_above(&hub, &pending, unknown, &given).is_empty(),
+        "a hash already given is cut"
+    );
+    let hdr = dummy_hdr(gen, 7);
+    let hash = hdr.block_hash();
+    let mut pending = HashMap::new();
+    pending.insert(hash, hdr);
+    assert_eq!(
+        header_path_above(&hub, &pending, hash, &HashSet::new()),
+        vec![hash],
+        "an unconnected child of genesis is the path"
+    );
+}
+
+#[test]
+fn work_of_header_path_drops_a_header_that_misses_claimed_pow() {
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-work-pow");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_header().unwrap();
+    let mut bad = dummy_hdr(gen.block_hash(), 9);
+    let start = bad.nonce;
+    loop {
+        if bad.validate_pow(bad.target()).is_err() {
+            break;
+        }
+        bad.nonce = bad.nonce.wrapping_add(1);
+        assert_ne!(bad.nonce, start, "regtest target rejected no nonce");
+    }
+    let hash = bad.block_hash();
+    let mut pending = std::collections::HashMap::new();
+    pending.insert(hash, bad);
+    let mut memo = rbitcoin_net::peer::PathWorkMemo::default();
+    assert!(
+        memo.work_of_header_path(&hub, &pending, hash).is_none(),
+        "a header that misses claimed proof of work has no path work"
+    );
 }

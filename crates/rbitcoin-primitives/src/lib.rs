@@ -27,6 +27,7 @@ pub mod script_sigops;
 pub mod script_worker;
 #[doc(hidden)]
 pub mod scriptnum;
+pub mod sha256;
 
 pub use compact::{
     read_compact_size, read_compact_size_from, read_uleb128, uleb128_len, write_compact_size,

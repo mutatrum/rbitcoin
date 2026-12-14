@@ -107,7 +107,7 @@ fn work_chain_progress_fetch_hole_requires_body_queue() {
 
     use std::collections::HashMap;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wcp");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wcp");
     hub.ensure_genesis().unwrap();
 
     // tip=0 (genesis) → path_lo=1. Heights 1..3 missing from BQ.
@@ -232,8 +232,6 @@ fn work_chain_progress_fetch_hole_requires_body_queue() {
     // Confirmed tip block is claim-ready (hub.has_block).
     let ghash = hub.tip_hash().expect("genesis tip");
     assert!(claim_ready(&hub, &mut body2, 0, &ghash));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -245,7 +243,7 @@ fn claim_ready_taken_prefix_is_not_a_fetch_hole() {
 
     use std::collections::HashMap;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("taken-hole");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("taken-hole");
     hub.ensure_genesis().unwrap();
 
     let mut h2h = HashMap::new();
@@ -264,8 +262,6 @@ fn claim_ready_taken_prefix_is_not_a_fetch_hole() {
     hub.query.set_lookup_taken_hi(None);
     assert!(!claim_ready(&hub, &mut body, 1, &h2h[&1]));
     assert_eq!(tip_fetch_hole(&hub, &h2h, &mut body), 4);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// EWMA tip-rate: warmup gate, steady ETA.
@@ -352,7 +348,7 @@ fn tip_rate_tracker_eta_surface() {
 fn progress_tick_reads_published_counters() {
     use bitcoin::hashes::Hash;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("prog-pub");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("prog-pub");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     hub.query.publish_confirmed_tip(0, gen.to_byte_array());
@@ -377,7 +373,6 @@ fn progress_tick_reads_published_counters() {
         h2h,
         "the tick reads the published sizes, not the live map"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

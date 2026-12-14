@@ -283,7 +283,7 @@ External onion rows appear regardless of discovery. An advertised onion does not
 
 ### `getnettotals`
 
-All networks. Raw TCP `totalbytesrecv` / `totalbytessent` on live sessions. `uploadtarget` is a Core-shaped stub (`target` 0).
+All networks. `totalbytesrecv` / `totalbytessent` count raw TCP bytes on every P2P socket since start, including closed ones. SOCKS5 and I2P SAM negotiation are not counted. `uploadtarget` is a Core-shaped stub (`target` 0).
 
 ### `getnodeaddresses`
 
@@ -353,7 +353,9 @@ When both decode, the witness form wins unless only the legacy form's scripts pa
 
 Every `asm` field in RPC JSON (`decodescript`, `decoderawtransaction`, verbose `getrawtransaction`, `getblock` verbosity 2 and 3, `gettxout`) is Core `ScriptToAsmStr`: a push of 4 bytes or fewer prints as a script number, a longer push as hex, a truncated push as `[error]`, and opcodes use Core `GetOpName` (`0`, `-1`, `1`..`16`, `OP_CHECKLOCKTIMEVERIFY`, `OP_UNKNOWN`). Only an input's `scriptSig.asm` names the sighash: a push that passes Core's STRICTENC signature check prints `[ALL]`, `[NONE|ANYONECANPAY]`, and so on in place of its last byte, unless the scriptSig is unspendable (a leading `OP_RETURN` or more than 10,000 bytes).
 
-Coinbase vin is Core-shaped `{coinbase, sequence}` (plus rbitcoin's `n`), with no `txid`/`vout`.
+Coinbase vin is Core-shaped `{coinbase, sequence}`, with no `txid`/`vout`. No input prints `n`.
+
+There is no top-level `hex`, as Core. `hash`, `size`, `vsize`, and `weight` come from Core's serialization, which writes the marker and flags only when some input has a witness, so a null tx is 10 bytes and its `hash` is its `txid`.
 
 ### `decodescript`
 
@@ -365,7 +367,7 @@ All networks. Core's object: `asm`, `desc`, Core-style `type`, and `address` whe
 
 ### `validateaddress`
 
-All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true.
+All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true. An unknown witness version (v2..v16 other than P2A) has no `isscript`, as Core.
 
 A base58 address may carry leading and trailing whitespace (Core `DecodeBase58`). Bech32 may not. Invalid (parse fail or wrong chain): `{isvalid: false}` only — no `error` / `error_locations`.
 
@@ -409,7 +411,7 @@ Core `GetNetworkHashPS`: `chainwork(end) − chainwork(start)` over `(maxTime �
 
 ### `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate`
 
-**Regtest, and signet whose challenge is exactly `OP_TRUE`.** Mine through `ChainHub::accept_block` (same confirm as P2P). The `OP_TRUE` signet path uses signet bits and an empty BIP325 solution. First generated block includes `select_block_template`, then `remove_for_block`.
+**Regtest, and signet whose challenge is exactly `OP_TRUE`.** Mine through `ChainHub::accept_block` (same confirm as P2P). The `OP_TRUE` signet path uses signet bits and an empty BIP325 solution. First generated block includes `select_block_template`, then `remove_for_block`. The header version is Core `BlockAssembler`'s: `--block-version` when set on regtest, else `ComputeBlockVersion` at the parent, so generated blocks signal every `STARTED` or `LOCKED_IN` deployment. Unlike the template, an override does not add a `LOCKED_IN` bit. Default regtest `testdummy` therefore locks in after 288 generated blocks and is active from height 432, as in Core.
 
 `generatetodescriptor` accepts `raw(HEX)`, `addr(ADDRESS)`, or a bare address.
 
@@ -425,7 +427,7 @@ A proposal needs no rules. One without string `data` is `-3`. A mode other than 
 
 The template has Core's `rules` (`csv`, `!segwit` and `taproot` once segwit is active, `!signet`, `!consensuscleanup` on testnet5, `testdummy` once active), `vbavailable`, `vbrequired` `0`, `coinbaseaux` `{}`, and `signet_challenge` on signet. Before segwit it has the legacy sigop and size limits and no `weightlimit`. `default_witness_commitment` is always present, as in Core 32.
 
-`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set, else Core `ComputeBlockVersion`: regtest follows the `testdummy` deployment (bit 28, 144-block periods, 108 signals to lock in, state cached per period-end hash), and other networks are `VERSIONBITS_TOP_BITS`.
+`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set (regtest only), else Core `ComputeBlockVersion`: `VERSIONBITS_TOP_BITS` plus the bit of every deployment that is `STARTED` or `LOCKED_IN`, with Core's start time, timeout and `min_activation_height` (state cached per period-end hash). By default regtest has `testdummy` (bit 28, start 0, no timeout, 144-block periods, 108 signals to lock in) and other networks have it never active. `--version-bits-params` changes that on any network but mainnet.
 
 A locked-in `testdummy` sets bit 28 on an overridden version too. `longpollid` is Core's 64-hex tip followed by the mempool update counter, and waits until either changes. One whose first 64 characters are not a hash is `-8`.
 
@@ -473,7 +475,7 @@ All networks. Exclusive walks of the live cluster graph. `verbose` reuses `getme
 
 ### `getmempoolfeeratediagram`
 
-All networks. Mining chunks as `{weight, fee}` points (decreasing modified feerate). A deprioritised child is its own point and is omitted while its fee is negative.
+All networks. Core's cumulative diagram: `{weight: 0, fee: 0}`, then one point per mining chunk, each holding the running sum of sigop-adjusted weight and modified fee, so the last point is the whole pool. Chunks follow Core's chunk order: higher exact modified feerate first, then the smaller equal-feerate prefix in the cluster's linearization, then the smaller maximum txid. A chunk with a zero or negative modified fee (a deprioritised child) is included, after every chunk that pays.
 
 ### `submitpackage`
 
@@ -491,7 +493,7 @@ A 3-gen chain admits when fees/policy allow. A later member that failed missing-
 
 `package_msg` / `tx-results` / `replaced-transactions`. `package_msg` is Core's bare reason, `unspent-dust` or `too-large-cluster`, when the package evaluation fails one of those rules (a child leaves its parent's ephemeral anchor unspent, or the package exceeds the cluster cap) and no member failed alone for another reason first. Otherwise it is `transaction failed` on any failed member.
 
-Members are checked one at a time (scripts, TRUC, ephemeral, RBF, cluster cap), while Core checks the package as a whole (TRUC, feerate, package RBF, cluster cap, ephemeral, then scripts), so a package that fails several rules, or a script, may report a different reason than Core ([`COMPAT.md`](../COMPAT.md)). Esplora `POST /txs/package` and Electrum `broadcast_package` still use atomic `accept_package` (all-or-nothing; child-fail rollback).
+Members are checked one at a time (scripts, TRUC, ephemeral, RBF, cluster cap), while Core checks the package as a whole (TRUC, feerate, package RBF, cluster cap, ephemeral, then scripts), so a package that fails several rules, or a script, may report a different reason than Core ([`COMPAT.md`](../COMPAT.md)). Esplora `POST /txs/package` runs this same `submitpackage` and answers its object. Electrum `broadcast_package` uses atomic `accept_package` (all-or-nothing; child-fail rollback).
 
 ### `gettxspendingprevout`
 
@@ -517,7 +519,7 @@ A block whose parent is marked invalid is `bad-prevblk` (Core `AcceptBlockHeader
 
 All networks. Requires `--block-filter-index`. `filtertype` `basic` only (anything else is `-5`).
 
-Returns `filter` and `header` hex. A sealed best-chain height uses the index. One block whose parent filter header is already sealed (genesis uses the zero prev-header) is built from the stored body.
+Returns `filter` and `header` hex. `header` is in display (reversed) byte order, like block hashes and txids, matching Core. A sealed best-chain height uses the index. One block whose parent filter header is already sealed (genesis uses the zero prev-header) is built from the stored body.
 
 A stale branch is rebuilt back to that sealed fork point, at most 10,000 stale blocks. A longer branch is -1 “Filter not found. Stale branch is deeper than 10000 blocks.” (Core stores every connected block's filter and has no such limit).
 
@@ -575,9 +577,9 @@ A tip at or above an invalidated block or a kept connect failure is `invalid`, a
 
 ### `getdeploymentinfo`
 
-All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block).
+All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `p2mr` (the P2MR and OP_CHECKSHRINCS drafts) has a row only where it has a height: regtest (1) or a `p2mr@H` overlay. Core leaves out a deployment that is not enabled.
 
-No BIP9 / testdummy.
+A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so with default parameters only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers.
 
 ### `submitheader`
 
@@ -659,7 +661,7 @@ or /16 (IPv6) is refused.
 | Method / area | Why |
 |---------------|-----|
 | Wallet RPC | No keystore |
-| Stratum / pool | `getblocktemplate` / `getmininginfo` / `prioritisetransaction` are a cluster-chunk **selector** ([`COMPAT.md`](../COMPAT.md)). No stratum, no wallet keys. `getdeploymentinfo` does not list `testdummy` |
+| Stratum / pool | `getblocktemplate` / `getmininginfo` / `prioritisetransaction` are a cluster-chunk **selector** ([`COMPAT.md`](../COMPAT.md)). No stratum, no wallet keys. |
 | Core `generate*` as a mining product | **Regtest harness only.** `submitblock` is the same receive path as P2P |
 | `combinerawtransaction` / `createrawtransaction` / `signrawtransactionwithkey` / `createmultisig` / `deriveaddresses` | Not implemented (harness proxy only) |
 | Decode Core dialect | Node `decodescript` `segwit.desc` infers no miniscript beyond `multi` (Core prints `wsh(<miniscript>)` where rbitcoin prints `addr(...)`); `validateaddress` omits `error_locations`. Official scripts stay `rpc-dialect`. |

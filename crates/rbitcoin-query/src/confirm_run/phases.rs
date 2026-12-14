@@ -200,7 +200,11 @@ pub fn assemble_run(
         // BIP325: full signet challenge on tip confirm only.
         if height.0 > 0 {
             if let Some(challenge) = params.signet_challenge.as_ref() {
-                rbitcoin_consensus::validate_signet_block_solution(block, challenge.as_script())?;
+                rbitcoin_consensus::signet::validate_signet_block_solution_with_txids(
+                    block,
+                    challenge.as_script(),
+                    &meta.txids,
+                )?;
             }
         }
 
@@ -325,7 +329,8 @@ pub fn bip34_ancestor_for_write(
         return Some(hash);
     }
     let first = prepared.first()?;
-    if params.bip34_hash.is_none() || first.height.0 <= params.btc.bip34_height {
+    params.bip34_hash?;
+    if first.height.0 <= params.btc.bip34_height {
         return None;
     }
     query.confirmed_bip34_ancestor(params.btc.bip34_height)

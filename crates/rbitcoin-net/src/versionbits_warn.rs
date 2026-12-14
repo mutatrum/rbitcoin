@@ -4,16 +4,16 @@
 //! difficulty interval, threshold = 75% of period. Blocks below the network's
 //! `MinBIP9WarningHeight` are not counted. When a completed period has
 //! ≥threshold counted blocks signalling an unassigned bit with BIP9 top bits,
-//! the next tip reports `Unknown new rules activated (versionbit N)`.
+//! the next tip reports `Unknown new rules activated (versionbit N)`. A block
+//! does not count for a bit the node itself would set at its parent: its own
+//! STARTED or LOCKED_IN deployments (Core `ComputeBlockVersion`).
 
+use rbitcoin_consensus::versionbits::{signals, DeploymentId, DeploymentStart};
+use rbitcoin_consensus::ChainParams;
 use rbitcoin_primitives::{Height, Network};
 use rbitcoin_query::Query;
 use std::sync::Mutex;
 
-#[doc(hidden)]
-pub const VERSIONBITS_TOP_BITS: u32 = 0x2000_0000;
-#[doc(hidden)]
-pub const VERSIONBITS_TOP_MASK: u32 = 0xe000_0000;
 #[doc(hidden)]
 /// BIP 323: only bits 0–4 can warn. Bits 5–28 are reserved and stay quiet.
 pub const VERSIONBITS_NUM_BITS: i32 = 5;
@@ -69,18 +69,31 @@ impl UnknownBitsScan {
         }
     }
 
-    pub fn active_bits(&mut self, query: &Query, network: Network) -> Vec<i32> {
+    pub fn active_bits(
+        &mut self,
+        query: &Query,
+        network: Network,
+        params: &ChainParams,
+    ) -> Vec<i32> {
         let Some(tip) = query.tip_height() else {
             return Vec::new();
         };
         let (period, threshold) = warn_period_threshold(network);
-        self.advance(query, tip.0, period, threshold, warn_min_height(network))
+        self.advance(
+            query,
+            params,
+            tip.0,
+            period,
+            threshold,
+            warn_min_height(network),
+        )
     }
 
     #[doc(hidden)]
     pub fn advance(
         &mut self,
         query: &Query,
+        params: &ChainParams,
         tip: u32,
         period: u32,
         threshold: u32,
@@ -93,14 +106,25 @@ impl UnknownBitsScan {
             self.boundary = [0; 32];
             self.locked = 0;
         }
+        let own = signals_low_bits(params);
         for p in self.scanned_periods..target {
             let mut counts = [0u32; VERSIONBITS_NUM_BITS as usize];
-            for h in (p * period).max(min_height).max(1)..(p + 1) * period {
+            let first = (p * period).max(min_height).max(1);
+            let mut parent = own
+                .then(|| query.header_at_height(Height(first - 1)).ok().flatten())
+                .flatten()
+                .map(|(_, rec)| rec.hash);
+            for h in first..(p + 1) * period {
                 if let Ok(Some((_, rec))) = query.header_at_height(Height(h)) {
+                    let own_bits =
+                        parent.map_or(0, |hash| own_bits_after(query, params, h - 1, &hash));
                     for (bit, count) in counts.iter_mut().enumerate() {
-                        if signals_unknown(&rec.version, bit as i32) {
+                        if signals(rec.version, bit as u8) && (own_bits >> bit) & 1 == 0 {
                             *count += 1;
                         }
+                    }
+                    if own {
+                        parent = Some(rec.hash);
                     }
                 }
             }
@@ -133,24 +157,41 @@ impl UnknownBitsScan {
     }
 }
 
+/// Whether any deployment with a start time uses a bit that can warn. An
+/// always or never active deployment sets no bit (Core
+/// `ComputeBlockVersion`), so without one the scan reads no state.
+fn signals_low_bits(params: &ChainParams) -> bool {
+    DeploymentId::ALL.into_iter().any(|id| {
+        let dep = params.deployments.get(id);
+        i32::from(dep.bit) < VERSIONBITS_NUM_BITS && matches!(dep.start, DeploymentStart::Time(_))
+    })
+}
+
+/// Core `ComputeBlockVersion(pindex->pprev)` for the block after `parent`,
+/// as the warning bits it sets. A read error sets none, as a missing header
+/// counts nothing.
+fn own_bits_after(query: &Query, params: &ChainParams, parent: u32, hash: &[u8; 32]) -> u32 {
+    query
+        .deployment_states(params, Height(parent), hash)
+        .map_or(0, |d| rbitcoin_query::compute_block_version(&d) as u32)
+}
+
 /// Last header of a prefix of `periods` counted periods (`periods * period - 1`).
 #[doc(hidden)]
 pub fn period_boundary_height(periods: u32, period: u32) -> u32 {
     periods * period - 1
 }
 
-#[doc(hidden)]
-pub fn signals_unknown(version: &i32, bit: i32) -> bool {
-    let v = *version as u32;
-    (v & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS && ((v >> bit) & 1) != 0
-}
-
 /// Unknown-version-bit warnings. This is the list `-alertnotify` watches.
-pub fn versionbit_warning_strings(query: &Query, network: Network) -> Vec<String> {
+pub fn versionbit_warning_strings(
+    query: &Query,
+    network: Network,
+    params: &ChainParams,
+) -> Vec<String> {
     static SCAN: Mutex<UnknownBitsScan> = Mutex::new(UnknownBitsScan::new());
     SCAN.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .active_bits(query, network)
+        .active_bits(query, network, params)
         .into_iter()
         .map(unknown_rules_warning)
         .collect()

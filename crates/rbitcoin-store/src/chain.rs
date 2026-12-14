@@ -74,15 +74,15 @@ impl ConfirmedTable {
         Ok(Fk::new(v))
     }
 
-    /// `confirmed[height]`, `confirmed[height + 1]`, and the tip, from one
-    /// sample.
+    /// `confirmed` at two heights, and the tip, from one sample: both slots
+    /// are from one best chain.
     pub fn get_pair_with_tip(
         &self,
-        height: Height,
+        [a, b]: [Height; 2],
     ) -> Result<([Option<Fk>; 2], Option<Height>), StoreError> {
-        let ([at, next], n) = self.arr.get_pair_sample(u64::from(height.0))?;
+        let ([at, other], n) = self.arr.get_pair_sample([u64::from(a.0), u64::from(b.0)])?;
         let tip = (n != 0).then(|| Height((n - 1) as u32));
-        Ok(([Fk::new(at), Fk::new(next)], tip))
+        Ok(([Fk::new(at), Fk::new(other)], tip))
     }
 
     /// Batch height → header_fk (0-based height indices). Missing/unset → `None`.
@@ -997,134 +997,10 @@ impl HeaderTxsTable {
     }
 }
 
-/// Test pause inside a Class C group flush, at one armed [`class_c_pause::Point`].
-///
-/// Armed for one store directory. A flush of another directory does not wait.
-#[cfg(debug_assertions)]
-mod class_c_pause {
-    use std::path::{Path, PathBuf};
-    use std::sync::{Condvar, Mutex, OnceLock};
-    use std::time::Duration;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Point {
-        /// Before the mark lock and the failed-write check under it.
-        BeforeHold,
-        /// After the first table's page images, before the next table's.
-        Between,
-    }
-
-    struct Inner {
-        armed: Option<(PathBuf, Point)>,
-        entered: bool,
-    }
-
-    struct Pause {
-        inner: Mutex<Inner>,
-        cv: Condvar,
-    }
-
-    fn pause() -> &'static Pause {
-        static PAUSE: OnceLock<Pause> = OnceLock::new();
-        PAUSE.get_or_init(|| Pause {
-            inner: Mutex::new(Inner {
-                armed: None,
-                entered: false,
-            }),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn is_armed(inner: &Inner, dir: &Path, at: Point) -> bool {
-        inner
-            .armed
-            .as_ref()
-            .is_some_and(|(d, p)| d.as_path() == dir && *p == at)
-    }
-
-    pub(super) fn at(dir: &Path, point: Point) {
-        let pause = pause();
-        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_armed(&inner, dir, point) {
-            return;
-        }
-        inner.entered = true;
-        pause.cv.notify_all();
-        while is_armed(&inner, dir, point) {
-            inner = pause.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    pub(super) fn arm(dir: &Path, point: Point) {
-        let pause = pause();
-        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.armed = Some((dir.to_path_buf(), point));
-        inner.entered = false;
-    }
-
-    pub(super) fn wait_until_entered(limit: Duration) -> bool {
-        let pause = pause();
-        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + limit;
-        while !inner.entered {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (next, timeout) = pause
-                .cv
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            inner = next;
-            if timeout.timed_out() && !inner.entered {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(super) fn release() {
-        let pause = pause();
-        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.armed = None;
-        inner.entered = false;
-        pause.cv.notify_all();
-    }
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_class_c_group_pause(dir: &Path) {
-    class_c_pause::arm(dir, class_c_pause::Point::Between);
-}
-
-/// Pause the next group flush of `dir` before it takes the mark lock.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_class_c_hold_pause(dir: &Path) {
-    class_c_pause::arm(dir, class_c_pause::Point::BeforeHold);
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn wait_class_c_group_paused(limit: std::time::Duration) -> bool {
-    class_c_pause::wait_until_entered(limit)
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn release_class_c_group_pause() {
-    class_c_pause::release();
-}
-
 /// One `store/guard/class_c` mark for every table in the group, then those
 /// images written as the live pages, then the clear. Unstored stays set until
 /// the mark is gone so a retry re-images every column.
 pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreError> {
-    #[cfg(debug_assertions)]
-    if let Some(dir) = tables.first().and_then(|t| t.file.path().parent()) {
-        class_c_pause::at(dir, class_c_pause::Point::BeforeHold);
-    }
     let _hold = page_guard::hold_marks();
     // A barrier over a table whose fd write failed would report bytes that
     // only reopen makes whole. An fd write latches under this lock, so the
@@ -1133,8 +1009,6 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
         t.refuse_failed_class_c()?;
     }
     let mut dirty: Vec<(&ArrayTable, &str, crate::array_table::GuardSpan<'_>)> = Vec::new();
-    #[cfg(debug_assertions)]
-    let mut imaged = false;
     for t in tables {
         if !t.has_unstored() {
             t.file.flush()?;
@@ -1146,13 +1020,6 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             continue;
         };
         dirty.push((*t, name, span));
-        #[cfg(debug_assertions)]
-        if !imaged {
-            imaged = true;
-            if let Some(dir) = t.file.path().parent() {
-                class_c_pause::at(dir, class_c_pause::Point::Between);
-            }
-        }
     }
     if dirty.is_empty() {
         return Ok(());

@@ -89,24 +89,7 @@ fn make_script_path_spend_with(
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     (job, control)
@@ -118,161 +101,73 @@ fn script_path_accepts_with_valid_bip341_tweak() {
     script::verify_job_all_inputs(&job).expect("p2tr script path");
 }
 
-/// Future leaf `0xc2` and annex leaf `0x50` commit and succeed. Tapscript still runs.
-#[test]
-fn script_path_accepts_leaf_0x50_with_annex_and_0xc2() {
+/// A script-path spend of `OP_TRUE` under leaf version `leaf_ver`, with
+/// `stack` below the leaf and control block.
+fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> ScriptCheckJob {
     use bitcoin::consensus::Encodable;
     use bitcoin::key::TapTweak;
     use bitcoin::secp256k1::Parity;
 
-    fn job_for(leaf_ver: u8, annex: bool) -> ScriptCheckJob {
-        let secp = Secp256k1::new();
-        let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
-        let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
-        let (internal, _) = internal_kp.x_only_public_key();
-        let leaf = ScriptBuf::from_bytes(vec![0x51]);
-        let mut eng = TapLeafHash::engine();
-        leaf_ver.consensus_encode(&mut eng).expect("engine");
-        leaf.as_script().consensus_encode(&mut eng).expect("engine");
-        let node = TapNodeHash::from_byte_array(TapLeafHash::from_engine(eng).to_byte_array());
-        let (tweaked, parity) = internal.tap_tweak(&secp, Some(node));
-        let output_key = tweaked.to_x_only_public_key();
-        let parity_bit = match parity {
-            Parity::Even => 0u8,
-            Parity::Odd => 1,
-        };
-        let mut control = Vec::with_capacity(33);
-        control.push(leaf_ver | parity_bit);
-        control.extend_from_slice(&internal.serialize());
-        let mut wit = vec![leaf.as_bytes().to_vec(), control];
-        if annex {
-            wit.push(vec![0x50, 0x01]);
-        }
-        let refs: Vec<&[u8]> = wit.iter().map(|v| v.as_slice()).collect();
-        let prevout = TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: p2tr_spk(output_key),
-        };
-        let tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::from_slice(&refs),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        {
-            let txid = [0u8; 32];
-            let prevouts = vec![prevout];
-            let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-                bip65_active: true,
-                bip112_active: true,
-                bip66_active: true,
-                bip16_active: true,
-                taproot_active: true,
-                minimal_if: false,
-                nullfail: false,
-                low_s: false,
-                strictenc: false,
-                null_dummy: false,
-                minimal_data: false,
-                witness_pubkeytype: false,
-                witness_active: true,
-                discourage_upgradable_witness: false,
-                const_scriptcode: false,
-                cleanstack: false,
-            };
-            ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
-        }
+    let secp = Secp256k1::new();
+    let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
+    let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
+    let (internal, _) = internal_kp.x_only_public_key();
+    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let mut eng = TapLeafHash::engine();
+    leaf_ver.consensus_encode(&mut eng).expect("engine");
+    leaf.as_script().consensus_encode(&mut eng).expect("engine");
+    let node = TapNodeHash::from_byte_array(TapLeafHash::from_engine(eng).to_byte_array());
+    let (tweaked, parity) = internal.tap_tweak(&secp, Some(node));
+    let output_key = tweaked.to_x_only_public_key();
+    let parity_bit = match parity {
+        Parity::Even => 0u8,
+        Parity::Odd => 1,
+    };
+    let mut control = Vec::with_capacity(33);
+    control.push(leaf_ver | parity_bit);
+    control.extend_from_slice(&internal.serialize());
+    stack.push(leaf.as_bytes().to_vec());
+    stack.push(control);
+    if annex {
+        stack.push(vec![0x50, 0x01]);
     }
+    let refs: Vec<&[u8]> = stack.iter().map(|v| v.as_slice()).collect();
+    let prevout = TxOut {
+        value: Amount::from_sat(50_000),
+        script_pubkey: p2tr_spk(output_key),
+    };
+    let tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&refs),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    ScriptCheckJob::with_txid([0u8; 32], vec![prevout], tx, super::super::standard_flags())
+}
 
-    script::verify_job_all_inputs(&job_for(0xc2, false)).expect("leaf 0xc2");
-    script::verify_job_all_inputs(&job_for(0x50, true)).expect("leaf 0x50 with annex");
+/// Future leaf `0xc2` and annex leaf `0x50` commit and succeed. Tapscript still runs.
+#[test]
+fn script_path_accepts_leaf_0x50_with_annex_and_0xc2() {
+    script::verify_job_all_inputs(&script_path_job(0xc2, vec![], false)).expect("leaf 0xc2");
+    script::verify_job_all_inputs(&script_path_job(0x50, vec![], true))
+        .expect("leaf 0x50 with annex");
 }
 
 /// Unknown leaf versions succeed before the 520-byte and 1000-stack checks.
 #[test]
 fn unknown_leaf_succeeds_past_witness_limits() {
-    use bitcoin::consensus::Encodable;
-    use bitcoin::key::TapTweak;
-    use bitcoin::secp256k1::Parity;
-
-    fn job(stack: Vec<Vec<u8>>) -> ScriptCheckJob {
-        let secp = Secp256k1::new();
-        let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
-        let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
-        let (internal, _) = internal_kp.x_only_public_key();
-        let leaf = ScriptBuf::from_bytes(vec![0x51]);
-        let leaf_ver = 0xc2u8;
-        let mut eng = TapLeafHash::engine();
-        leaf_ver.consensus_encode(&mut eng).expect("engine");
-        leaf.as_script().consensus_encode(&mut eng).expect("engine");
-        let node = TapNodeHash::from_byte_array(TapLeafHash::from_engine(eng).to_byte_array());
-        let (tweaked, parity) = internal.tap_tweak(&secp, Some(node));
-        let output_key = tweaked.to_x_only_public_key();
-        let parity_bit = match parity {
-            Parity::Even => 0u8,
-            Parity::Odd => 1,
-        };
-        let mut control = Vec::with_capacity(33);
-        control.push(leaf_ver | parity_bit);
-        control.extend_from_slice(&internal.serialize());
-        let mut wit = stack;
-        wit.push(leaf.as_bytes().to_vec());
-        wit.push(control);
-        let refs: Vec<&[u8]> = wit.iter().map(|v| v.as_slice()).collect();
-        let prevout = TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: p2tr_spk(output_key),
-        };
-        let tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::from_slice(&refs),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        {
-            let txid = [0u8; 32];
-            let prevouts = vec![prevout];
-            let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-                bip65_active: true,
-                bip112_active: true,
-                bip66_active: true,
-                bip16_active: true,
-                taproot_active: true,
-                minimal_if: false,
-                nullfail: false,
-                low_s: false,
-                strictenc: false,
-                null_dummy: false,
-                minimal_data: false,
-                witness_pubkeytype: false,
-                witness_active: true,
-                discourage_upgradable_witness: false,
-                const_scriptcode: false,
-                cleanstack: false,
-            };
-            ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
-        }
-    }
-
     let ones: Vec<Vec<u8>> = (0..1001).map(|_| vec![0x01]).collect();
-    script::verify_job_all_inputs(&job(ones)).expect("unknown leaf ignores the 1000 stack cap");
-    script::verify_job_all_inputs(&job(vec![vec![0u8; 521]]))
+    script::verify_job_all_inputs(&script_path_job(0xc2, ones, false))
+        .expect("unknown leaf ignores the 1000 stack cap");
+    script::verify_job_all_inputs(&script_path_job(0xc2, vec![vec![0u8; 521]], false))
         .expect("unknown leaf ignores the 520-byte element cap");
 }
 
@@ -294,7 +189,7 @@ fn tapscript_sighash_single_without_output_fails() {
             TapSighashType::Single,
             &spent,
             None,
-            Some((leaf, 0xffff_ffff)),
+            Some((leaf, 0xffff_ffff, 0)),
             &single,
             spent_value,
             spent_script,
@@ -525,24 +420,7 @@ fn empty_witness_and_bad_sig_len() {
                 script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
             }],
         };
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!({
@@ -621,24 +499,7 @@ fn key_path_accepts_valid_schnorr() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("p2tr key path");
@@ -688,24 +549,7 @@ fn key_path_rejects_65_byte_sighash_byte_zero() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let err = script::verify_job_all_inputs(&job).expect_err("0x00 sighash must fail");
@@ -777,24 +621,7 @@ fn key_path_annex_must_enter_sighash() {
             let txid = [0u8; 32];
             let prevouts = vec![prevout.clone()];
             let tx = tx.clone();
-            let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-                bip65_active: true,
-                bip112_active: true,
-                bip66_active: true,
-                bip16_active: true,
-                taproot_active: true,
-                minimal_if: false,
-                nullfail: false,
-                low_s: false,
-                strictenc: false,
-                null_dummy: false,
-                minimal_data: false,
-                witness_pubkeytype: false,
-                witness_active: true,
-                discourage_upgradable_witness: false,
-                const_scriptcode: false,
-                cleanstack: false,
-            };
+            let flags = super::super::standard_flags();
             ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
         };
         let err = script::verify_job_all_inputs(&job).unwrap_err();
@@ -822,24 +649,7 @@ fn key_path_annex_must_enter_sighash() {
             let txid = [0u8; 32];
             let prevouts = vec![prevout];
             let tx = tx.clone();
-            let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-                bip65_active: true,
-                bip112_active: true,
-                bip66_active: true,
-                bip16_active: true,
-                taproot_active: true,
-                minimal_if: false,
-                nullfail: false,
-                low_s: false,
-                strictenc: false,
-                null_dummy: false,
-                minimal_data: false,
-                witness_pubkeytype: false,
-                witness_active: true,
-                discourage_upgradable_witness: false,
-                const_scriptcode: false,
-                cleanstack: false,
-            };
+            let flags = super::super::standard_flags();
             ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
         };
         script::verify_job_all_inputs(&job).expect("key path + annex");
@@ -896,24 +706,7 @@ fn key_path_empty_annex_payload() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("empty annex payload");
@@ -994,24 +787,7 @@ fn script_path_annex_checksig() {
     let job = {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("script path + annex CHECKSIG");
@@ -1284,24 +1060,7 @@ fn script_path_two_leaf_merkle_path() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("two-leaf script path");
@@ -1407,24 +1166,7 @@ fn script_path_codeseparator_checksig_chain() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     script::verify_job_all_inputs(&job).expect("CODESEPARATOR chain must verify");
@@ -1461,24 +1203,7 @@ fn key_path_rejects_bad_sig() {
         let txid = [0u8; 32];
         let prevouts = vec![prevout];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!(script::verify_job_all_inputs(&job).is_err());

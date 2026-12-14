@@ -82,6 +82,116 @@ fn non_preferred_announcer_waits_for_a_preferred_one() {
     assert!(due[0].wtxid);
 }
 
+/// Core `TxRequestTracker::GetRequestable` returns a peer's due
+/// announcements in announcement order, so a parent announced before its
+/// child is asked first. That holds within one second, across sweeps capped
+/// at [`MAX_PARENTS_PER_PARK`], and when an older row became due later than
+/// a newer one.
+#[test]
+fn due_rows_are_asked_in_announcement_order() {
+    let mut t = ParentTracker::new();
+    let n = MAX_PARENTS_PER_PARK as u32 + 20;
+    let burst: Vec<[u8; 32]> = (0..n).rev().map(shared_hash).collect();
+    for hash in &burst {
+        assert_eq!(
+            t.note_inv(InvSource::new(1, false), *hash, 1_000, true),
+            ParentNote::Deferred
+        );
+    }
+    let due = 1_000 + NONPREF_PEER_TX_DELAY_SECS;
+    let mut asked: Vec<[u8; 32]> = t
+        .take_due(1, due, |_, _| false)
+        .into_iter()
+        .map(|d| d.hash)
+        .collect();
+    assert_eq!(asked.len(), MAX_PARENTS_PER_PARK);
+    asked.extend(t.take_due(1, due, |_, _| false).into_iter().map(|d| d.hash));
+    assert_eq!(asked, burst);
+
+    let mut t = ParentTracker::new();
+    let from = InvSource {
+        wtxid_peers: true,
+        ..InvSource::new(1, false)
+    };
+    let (older, newer) = ([0xb0; 32], [0xa0; 32]);
+    assert_eq!(t.note_inv(from, older, 1_000, false), ParentNote::Deferred);
+    assert_eq!(t.note_inv(from, newer, 1_000, true), ParentNote::Deferred);
+    let both = 1_000 + NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS;
+    let order: Vec<[u8; 32]> = t
+        .take_due(1, both, |_, _| false)
+        .into_iter()
+        .map(|d| d.hash)
+        .collect();
+    assert_eq!(order, vec![older, newer]);
+}
+
+/// A new announcement is not asked at once while an older row of the same
+/// peer is already due: the next sweep asks both, oldest first.
+#[test]
+fn new_announcement_does_not_overtake_an_older_due_row() {
+    let mut t = ParentTracker::new();
+    let (older, newer) = ([0xee; 32], [0x11; 32]);
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), older, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), older, 1_000, true),
+        ParentNote::Deferred
+    );
+    t.note_not_found(2, [older]);
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), newer, 1_001, true),
+        ParentNote::Deferred
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), newer, 1_001, true),
+        ParentNote::Deferred,
+        "announcing again does not jump the queue either"
+    );
+    let order: Vec<[u8; 32]> = t
+        .take_due(1, 1_001, |_, _| false)
+        .into_iter()
+        .map(|d| d.hash)
+        .collect();
+    assert_eq!(order, vec![older, newer]);
+    assert_indexes_match_rows(&t);
+}
+
+/// Announcement order is per peer. One peer's due backlog does not hold
+/// another peer's request, and each peer is asked in its own order.
+#[test]
+fn announcement_order_is_kept_per_peer() {
+    let mut t = ParentTracker::new();
+    let from_a: Vec<[u8; 32]> = [0xa3, 0xa2, 0xa1].map(|b| [b; 32]).to_vec();
+    let from_c: Vec<[u8; 32]> = [0xc1, 0xc3, 0xc2].map(|b| [b; 32]).to_vec();
+    for (a, c) in from_a.iter().zip(&from_c) {
+        assert_eq!(
+            t.note_inv(InvSource::new(1, false), *a, 1_000, true),
+            ParentNote::Deferred
+        );
+        assert_eq!(
+            t.note_inv(InvSource::new(3, false), *c, 1_000, true),
+            ParentNote::Deferred
+        );
+    }
+    let due = 1_000 + NONPREF_PEER_TX_DELAY_SECS;
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), [0xb1; 32], due, true),
+        ParentNote::RequestNow,
+        "peer 1's due rows do not hold peer 2"
+    );
+    let asked = |t: &mut ParentTracker, peer| -> Vec<[u8; 32]> {
+        t.take_due(peer, due, |_, _| false)
+            .into_iter()
+            .map(|d| d.hash)
+            .collect()
+    };
+    assert_eq!(asked(&mut t, 3), from_c);
+    assert_eq!(asked(&mut t, 1), from_a);
+    assert_indexes_match_rows(&t);
+}
+
 /// Core `AddTxAnnouncement` adds its delays. A peer with a full request
 /// window and no relay permission that announces by txid while a
 /// wtxid-relay peer is connected waits for both, and for the
@@ -274,7 +384,7 @@ fn assert_indexes_match_rows(t: &ParentTracker) {
             rows += 1;
             match (a.requested_until, a.due_at) {
                 (Some(exp), None) => assert!(inflight.insert((a.peer, exp, *hash, a.wtxid))),
-                (None, Some(at)) => assert!(due.insert((a.peer, at, *hash, a.wtxid))),
+                (None, Some(at)) => assert!(due.insert((a.peer, at, a.seq, *hash, a.wtxid))),
                 (None, None) => assert!(a.failed, "a row waits, is asked, or failed"),
                 (Some(_), Some(_)) => panic!("a requested row is not also waiting"),
             }
@@ -290,7 +400,15 @@ fn assert_indexes_match_rows(t: &ParentTracker) {
             })
             .collect()
     };
-    assert_eq!(entries(&t.due_by_peer), due);
+    let due_entries: BTreeSet<(u64, u64, u64, [u8; 32], bool)> = t
+        .due_by_peer
+        .iter()
+        .flat_map(|(peer, rows)| {
+            rows.iter()
+                .map(move |(at, seq, h, wtxid)| (*peer, *at, *seq, *h, *wtxid))
+        })
+        .collect();
+    assert_eq!(due_entries, due);
     assert_eq!(entries(&t.inflight_by_peer), inflight);
     assert!(t.due_by_peer.values().all(|rows| !rows.is_empty()));
     assert!(t.inflight_by_peer.values().all(|rows| !rows.is_empty()));
@@ -415,7 +533,8 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     let other = [0xcd; 32];
     t.note_inv(InvSource::new(1, true), hash, 1_000, true);
     t.note_inv(InvSource::new(1, true), other, 1_000, true);
-    t.note_not_found(1, [hash]);
+    let (peer, exp, wtxid) = t.inflight_peers(&hash)[0];
+    t.fail_inflight(&hash, peer, exp, wtxid);
     assert!(t.slot_all_failed(&hash));
     assert!(!t.slot_all_failed(&other));
     assert!(!t.slot_all_failed(&[0xff; 32]));
@@ -548,4 +667,85 @@ fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
         Some(MAX_PARENT_ANN_PER_PEER)
     );
     assert_indexes_match_rows(&t);
+}
+
+/// Core `MakeCompleted` (`txrequest.cpp`): a notfound that ends the last
+/// open announcement of a hash removes every announcement of it, and its
+/// charge against the announcer's cap. A later announcement of the same
+/// hash is asked again.
+#[test]
+fn notfound_from_the_only_announcer_completes_the_hash() {
+    let mut t = ParentTracker::new();
+    let hash = [0x5a; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    t.note_not_found(1, [hash]);
+    assert!(!t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+    assert_eq!(t.announcements, 0);
+    assert!(!t.hashes_by_peer.get(&1).is_some_and(|s| s.contains(&hash)));
+
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_001, true),
+        ParentNote::RequestNow,
+        "announced again, the hash is asked again"
+    );
+
+    // A peer that answers notfound for everything it announced never
+    // reaches its cap.
+    let mut t = ParentTracker::new();
+    for i in 0..(MAX_PARENT_ANN_PER_PEER as u32 + 10) {
+        let mut h = [0x6b; 32];
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        assert_eq!(
+            t.note_inv(InvSource::new(1, true), h, 1_000, true),
+            ParentNote::RequestNow,
+            "announcement {i}"
+        );
+        t.note_not_found(1, [h]);
+    }
+    assert!(!t.peer_at_cap(1));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+}
+
+/// While another announcer of the hash is still open, the failed row stays
+/// and keeps counting against its peer's cap, as a COMPLETED announcement
+/// does in Core. The same peer announcing again is not asked again. When
+/// the second announcer fails too, the hash and both charges go, and the
+/// next announcement is asked.
+#[test]
+fn notfound_keeps_the_row_while_another_announcer_is_open() {
+    let mut t = ParentTracker::new();
+    let hash = [0x7c; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
+        ParentNote::RequestNow
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_000, true),
+        ParentNote::Deferred
+    );
+    t.note_not_found(1, [hash]);
+    assert!(t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1).copied(), Some(1));
+    assert_eq!(t.ann_per_peer.get(&2).copied(), Some(1));
+    assert_ne!(
+        t.note_inv(InvSource::new(1, true), hash, 1_001, true),
+        ParentNote::RequestNow,
+        "the peer that answered notfound is not asked again"
+    );
+
+    let asked = t.take_due(2, 1_001, |_, _| false);
+    assert_eq!(asked.len(), 1);
+    t.note_not_found(2, [hash]);
+    assert!(!t.by_hash.contains_key(&hash));
+    assert_eq!(t.ann_per_peer.get(&1), None);
+    assert_eq!(t.ann_per_peer.get(&2), None);
+    assert_eq!(
+        t.note_inv(InvSource::new(1, true), hash, 1_002, true),
+        ParentNote::RequestNow
+    );
 }

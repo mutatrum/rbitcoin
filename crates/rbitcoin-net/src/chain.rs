@@ -6,6 +6,7 @@
 
 use crate::cache::BlockCache;
 use crate::error::NetError;
+use arc_swap::ArcSwap;
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
 use bitcoin::{
@@ -818,6 +819,136 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
     }
 }
 
+#[derive(Default)]
+enum IbdTipPhase {
+    #[default]
+    Idle,
+    Active(Vec<std::sync::Weak<TipRead>>),
+    Aborted,
+}
+
+#[derive(Default)]
+struct IbdTipGate {
+    phase: ArcSwap<IbdTipPhase>,
+    requested: Notify,
+}
+
+#[derive(Default)]
+struct TipRead {
+    drained: std::sync::OnceLock<bool>,
+    ready: Notify,
+    blocking: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl TipRead {
+    fn complete(&self, drained: bool) {
+        if self.drained.set(drained).is_ok() {
+            self.ready.notify_one();
+            if let Some(tx) = &self.blocking {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn result(&self) -> Result<(), NetError> {
+        match self.drained.get() {
+            Some(true) => Ok(()),
+            Some(false) => Err(NetError::Cancelled),
+            None => Err(NetError::Timeout),
+        }
+    }
+}
+
+/// The coordinator holds only a weak reference. Disconnect and timeout
+/// retire a read without taking a lock or waiting for an ongoing scan.
+pub struct IbdTipWait {
+    gate: Arc<IbdTipGate>,
+    read: Arc<TipRead>,
+}
+
+impl IbdTipWait {
+    pub async fn wait(self, timeout: std::time::Duration) -> Result<(), NetError> {
+        self.gate.requested.notify_one();
+        // Each read has its own notification. A completion before this
+        // future starts leaves a permit for its first poll.
+        let _ = tokio::time::timeout(timeout, self.read.ready.notified()).await;
+        self.read.result()
+    }
+}
+
+/// The IBD coordinator owns this guard through confirm writer shutdown.
+pub struct IbdTipReaders {
+    gate: Arc<IbdTipGate>,
+    drained: bool,
+}
+
+impl IbdTipReaders {
+    /// Only successful teardown after the writer has joined can satisfy
+    /// reads that arrived during shutdown. All other exits cancel them.
+    pub fn finish(mut self) {
+        self.drained = true;
+    }
+
+    /// Wake the coordinator without waiting for its next housekeeping tick.
+    pub async fn requested(&self) {
+        self.gate.requested.notified().await;
+    }
+
+    /// Only readers registered before this particular scan can use it.
+    /// Registration publishes a new list without waiting for the scan.
+    pub fn release_if_idle(&self, idle: impl FnOnce() -> bool) {
+        let snapshot = self.gate.phase.load_full();
+        let IbdTipPhase::Active(readers) = &*snapshot else {
+            return;
+        };
+        let pending = || {
+            readers
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|read| read.drained.get().is_none())
+        };
+        if pending().next().is_some() && idle() {
+            for read in pending() {
+                read.complete(true);
+            }
+        }
+    }
+}
+
+impl Drop for IbdTipReaders {
+    fn drop(&mut self) {
+        let terminal = if self.drained {
+            IbdTipPhase::Idle
+        } else {
+            IbdTipPhase::Aborted
+        };
+        // The swap closes registration and includes every read that won
+        // the race with teardown, even if it has not started waiting yet.
+        let last = self.gate.phase.swap(Arc::new(terminal));
+        if let IbdTipPhase::Active(readers) = &*last {
+            for read in readers.iter().filter_map(std::sync::Weak::upgrade) {
+                read.complete(self.drained);
+            }
+        }
+    }
+}
+
+/// A one-shot test callback ([`ChainHub::set_after_inv_gate`],
+/// [`crate::tx_relay::MempoolHub::set_after_tip_txid_read`]).
+#[cfg(debug_assertions)]
+pub(crate) type TestHook = Box<dyn FnOnce() + Send>;
+
+/// Catch-up holds the chain while this lives ([`ChainHub::begin_catch_up`]).
+/// Dropping it hands block connects to tip-follow.
+#[must_use = "catch-up owns the chain only while the lease lives"]
+pub struct CatchUpLease(Arc<Query>);
+
+impl Drop for CatchUpLease {
+    fn drop(&mut self) {
+        self.0.set_ibd_mode(false);
+    }
+}
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -850,6 +981,10 @@ pub struct ChainHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub generate_commit_parked: AtomicBool,
+    /// Test hook. Runs once right after an `inv` message's tx gate is read
+    /// ([`Self::set_after_inv_gate`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_inv_gate: std::sync::Mutex<Option<TestHook>>,
     /// Optional cluster mempool (tip-mode tx relay + confirm remove).
     ///
     /// Attached once via [`Self::attach_mempool`] after the hub is in an `Arc`.
@@ -878,6 +1013,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
+    ibd_tip_readers: std::sync::OnceLock<ArcSwap<IbdTipGate>>,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1083,6 +1219,8 @@ impl ChainHub {
             pause_before_generate_commit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             generate_commit_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            after_inv_gate: std::sync::Mutex::new(None),
             mempool: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             clock: rbitcoin_consensus::NodeClock::new(),
@@ -1098,6 +1236,7 @@ impl ChainHub {
             max_tip_age_secs: AtomicU64::new(DEFAULT_MAX_TIP_AGE_SECS),
             prefill_compact: AtomicBool::new(false),
             rpc_wait_tip_idle: AtomicBool::new(false),
+            ibd_tip_readers: Default::default(),
             script_phase: AtomicBool::new(false),
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
@@ -1171,12 +1310,12 @@ impl ChainHub {
     }
 
     /// Core `BlockAssembler` version: `--block-version`, else `ComputeBlockVersion`.
-    pub fn gbt_block_version(&self, testdummy: Option<rbitcoin_query::DeploymentState>) -> i32 {
+    pub fn gbt_block_version(&self, deployments: &[rbitcoin_query::DeploymentState]) -> i32 {
         let v = self.mining.block_version.load(Ordering::Relaxed);
         if v != 0 {
             v
         } else {
-            rbitcoin_query::compute_block_version(testdummy)
+            rbitcoin_query::compute_block_version(deployments)
         }
     }
 
@@ -1208,15 +1347,104 @@ impl ChainHub {
         self.prefill_compact.load(Ordering::Relaxed)
     }
 
-    /// [`Self::wait_tip_stable_for_rpc`] waits until the tip-accept lane is
-    /// empty, not just the running job (the node's `RBITCOIN_RPC_WAIT_TIP_IDLE`;
-    /// Core functional `sync_blocks`). Off by default.
+    /// Wait for the entire tip-accept lane on tip reads. Off by default.
     pub fn set_rpc_wait_tip_idle(&self, on: bool) {
         self.rpc_wait_tip_idle.store(on, Ordering::Relaxed);
     }
 
     pub fn rpc_wait_tip_idle(&self) -> bool {
         self.rpc_wait_tip_idle.load(Ordering::Relaxed)
+    }
+
+    /// Peer-sync needs both writers. Enable before starting the coordinator.
+    pub fn enable_rpc_wait_received_blocks(&self) {
+        self.set_rpc_wait_tip_idle(true);
+        self.ibd_tip_readers.get_or_init(Default::default);
+    }
+
+    /// Received-mode tip calls can wait on the independent IBD writer.
+    pub fn rpc_wait_received_blocks(&self) -> bool {
+        self.ibd_tip_readers.get().is_some()
+    }
+
+    /// Tip-follow may resume after a clean, recoverable abort. Old readers
+    /// keep their original result even when a new session starts immediately.
+    pub fn resume_rpc_tip_reads_for_follow(&self) {
+        let Some(current) = self.ibd_tip_readers.get() else {
+            return;
+        };
+        let gate = current.load_full();
+        if matches!(**gate.phase.load(), IbdTipPhase::Aborted) {
+            current.compare_and_swap(&gate, Arc::default());
+        }
+    }
+
+    pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders> {
+        let current = self.ibd_tip_readers.get()?;
+        let gate = Arc::new(IbdTipGate {
+            phase: ArcSwap::from_pointee(IbdTipPhase::Active(Vec::new())),
+            requested: Notify::new(),
+        });
+        current.store(Arc::clone(&gate));
+        Some(IbdTipReaders {
+            gate,
+            drained: false,
+        })
+    }
+
+    /// Snapshot the current session before HTTP admission.
+    pub fn pending_ibd_tip_read(&self) -> Result<Option<IbdTipWait>, NetError> {
+        self.register_tip_read(None)
+    }
+
+    fn register_tip_read(
+        &self,
+        blocking: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Result<Option<IbdTipWait>, NetError> {
+        let Some(current) = self.ibd_tip_readers.get() else {
+            return Ok(None);
+        };
+        let gate = current.load_full();
+        let read = Arc::new(TipRead {
+            blocking,
+            ..TipRead::default()
+        });
+        loop {
+            let snapshot = gate.phase.load_full();
+            let readers = match &*snapshot {
+                IbdTipPhase::Aborted => return Err(NetError::Cancelled),
+                IbdTipPhase::Idle => return Ok(None),
+                IbdTipPhase::Active(readers) => readers,
+            };
+            // Keep only live, unacknowledged requests. A new list cannot
+            // join an idle decision already in progress on the previous one.
+            let mut next: Vec<_> = readers
+                .iter()
+                .filter(|r| r.upgrade().is_some_and(|r| r.drained.get().is_none()))
+                .cloned()
+                .collect();
+            next.push(Arc::downgrade(&read));
+            let previous = gate
+                .phase
+                .compare_and_swap(&snapshot, Arc::new(IbdTipPhase::Active(next)));
+            if Arc::ptr_eq(&previous, &snapshot) {
+                return Ok(Some(IbdTipWait { gate, read }));
+            }
+        }
+    }
+
+    /// Synchronous dispatch outside the HTTP request task.
+    pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
+        if self.rpc_wait_received_blocks() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(wait) = self.register_tip_read(Some(tx))? {
+                wait.gate.requested.notify_one();
+                let _ = rx.recv_timeout(timeout);
+                wait.read.result()?;
+            }
+        }
+        self.wait_tip_stable_for_rpc();
+        Ok(())
     }
 
     pub fn remember_cmpct_prefill(&self, hash: BlockHash, prev: BlockHash, indexes: Vec<usize>) {
@@ -1382,7 +1610,7 @@ impl ChainHub {
         let one = self.tip_header().map(|h| h.work()).unwrap_or(zero);
         let mut window = zero;
         for _ in 0..144 {
-            window = std::cmp::min(window + one, tip_work);
+            window = std::cmp::min(crate::most_work::saturating_add_work(window, one), tip_work);
         }
         let near = tip_work - window;
         match self.min_chain_work_floor() {
@@ -1464,6 +1692,32 @@ impl ChainHub {
     /// Clear a follow-session block inv once the walk has taken it.
     pub fn clear_header_inv_challenge(&self) {
         self.header_inv_challenge.store(false, Ordering::Release);
+    }
+
+    /// Hand the chain to catch-up until the lease drops. Taken under
+    /// `connect_lock`, so a tip connect already running finishes first and
+    /// none starts after. The IBD engine's own `ensure_genesis` and
+    /// `try_rewind_to_height_at` still run; every other connect returns
+    /// [`NetError::CatchUpOwnsChain`].
+    pub fn begin_catch_up(&self) -> CatchUpLease {
+        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.query.set_ibd_mode(true);
+        CatchUpLease(Arc::clone(&self.query))
+    }
+
+    /// A [`CatchUpLease`] is live. Not [`Self::in_ibd`], which is Core's relay
+    /// latch and stays true into tip-follow.
+    pub fn catch_up_owns_chain(&self) -> bool {
+        self.query.ibd_mode()
+    }
+
+    /// `connect_lock` for a tip connect, refused while catch-up owns the chain.
+    fn tip_connect_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, NetError> {
+        let guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.catch_up_owns_chain() {
+            return Err(NetError::CatchUpOwnsChain);
+        }
+        Ok(guard)
     }
 
     /// Relay-inhibited: tip too old **or** work below the min-chain-work floor.
@@ -2831,7 +3085,9 @@ impl ChainHub {
 
     /// Regtest mines at the next-work bits. An `OP_TRUE` signet uses signet
     /// bits and an empty BIP325 solution so `generatetoaddress` can extend
-    /// that challenge the way Bitcoin Core's miner does.
+    /// that challenge the way Bitcoin Core's miner does. The header version is
+    /// Core `BlockAssembler`'s: `--block-version`, else `ComputeBlockVersion`
+    /// at `prev`.
     #[doc(hidden)]
     pub fn mine_paying_block(
         &self,
@@ -2846,6 +3102,15 @@ impl ChainHub {
             .signet_challenge
             .as_ref()
             .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE]);
+        let deployments = self
+            .query
+            .deployment_states(
+                &self.params,
+                Height(height.saturating_sub(1)),
+                &prev.to_byte_array(),
+            )
+            .map_err(NetError::store)?;
+        let version = self.gbt_block_version(&deployments);
         if !op_true {
             let bits = rbitcoin_query::expected_next_bits(
                 self.query.as_ref(),
@@ -2861,6 +3126,7 @@ impl ChainHub {
                 script_pubkey,
                 extra_txs,
                 bits,
+                version,
             )
             .map_err(|e| NetError::Consensus(e.into()));
         }
@@ -2876,6 +3142,7 @@ impl ChainHub {
             bits,
             script_pubkey,
             extra_txs,
+            version,
         ))
     }
 
@@ -3172,7 +3439,7 @@ impl ChainHub {
         let mut template_hold = held_mp.as_ref().map(|mp| mp.template_hold());
         let was_ibd = on_tip.is_some() && self.in_ibd();
         if let Some(h) = on_tip {
-            let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self.tip_connect_lock()?;
             let mut path = Vec::new();
             for ht in h.0..=tip {
                 if let Some(b) = self.block_at_height(ht)? {
@@ -3366,7 +3633,7 @@ impl ChainHub {
             let branch_tip = branch[branch.len() - 1].block_hash();
             tried.insert(branch_tip);
             let attempt = {
-                let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.tip_connect_lock()?;
                 self.accept_branch_prefix(&branch)
             };
             match attempt {
@@ -3593,7 +3860,7 @@ impl ChainHub {
             ));
         }
 
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.tip_connect_lock()?;
         // Same hash already tip/confirmed (or won a concurrent accept): drop —
         // do not plan Class A or assign create fks a second time (I4).
         if self.already_have(hash) {
@@ -3741,7 +4008,7 @@ impl ChainHub {
 
     #[doc(hidden)]
     pub fn accept_branch_inner(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.tip_connect_lock()?;
         self.accept_branch_locked(blocks)
     }
 
@@ -3880,7 +4147,7 @@ impl ChainHub {
                     "invariant: no chain work at fork height {fork_height}"
                 ))
             })?;
-        Ok(base + branch)
+        Ok(crate::most_work::saturating_add_work(base, branch))
     }
 
     #[doc(hidden)]
@@ -4333,6 +4600,31 @@ impl ChainHub {
         arc
     }
 
+    /// Run `hook` once, right after the next `inv` message's tx gate (relay
+    /// and IBD) is read and before any of its items is classified.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_inv_gate(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_inv_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(crate) fn run_after_inv_gate(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_inv_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
     /// `Some` after [`Self::into_arc`]. The clone keeps the hub alive for a
     /// tip job whose session future was dropped.
     pub fn shared_arc(&self) -> Option<Arc<Self>> {
@@ -4772,7 +5064,7 @@ impl ChainHub {
             };
             let branch_tip = branch[branch.len() - 1].block_hash();
             let attempt = {
-                let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.tip_connect_lock()?;
                 self.accept_branch_prefix(&branch)
             };
             let e = match attempt {
@@ -5300,6 +5592,12 @@ impl ChainHub {
         if start == 0 {
             return Ok(end);
         }
+        // A saturated prefix lost the sum, so a difference of two is not range work.
+        if end == Work::from_be_bytes([0xff; 32]) {
+            return Err(NetError::store(rbitcoin_store::StoreError::Corrupt(
+                "saturated chain work",
+            )));
+        }
         let base = p
             .get((start - 1) as usize)
             .copied()
@@ -5325,7 +5623,7 @@ impl ChainHub {
             let w = self.header_work_at_height(h)?;
             let acc = match p.last() {
                 None => w,
-                Some(&prev) => prev + w,
+                Some(&prev) => crate::most_work::saturating_add_work(prev, w),
             };
             p.push(acc);
         }
@@ -5365,7 +5663,7 @@ impl ChainHub {
             let w = header_work_bits(nbits);
             let acc = match built.last() {
                 None => w,
-                Some(&prev) => prev + w,
+                Some(&prev) => crate::most_work::saturating_add_work(prev, w),
             };
             built.push(acc);
         }

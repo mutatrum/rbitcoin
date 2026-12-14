@@ -3,7 +3,8 @@
 
 Library tests live in each crate's `tests/suite` and link the normal rlib
 (TESTING.md). `rbitcoin-bench` is exempt because its `--lib` tests are the
-optional host client, not a production crate.
+optional host client, not a production crate. Keep those unit tests: they
+cover the helper paths its end-to-end client suite does not reach.
 
 Usage: src-test-modules.py [--root DIR]
 """

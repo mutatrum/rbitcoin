@@ -58,7 +58,6 @@ fn filter_marks_only_p2tr_need_seqsigwit() {
     assert!(wave.txs[1].need_seqsigwit, "P2TR must need seqsigwit");
     assert_eq!(wave.txs[1].rec.input_count, 1);
     assert_eq!(wave.txs[1].inputs.as_ref().map(Vec::len), Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Neighborhood of `jobs_from_ranges` empty-len skip.

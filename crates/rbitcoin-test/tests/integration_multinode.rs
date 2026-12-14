@@ -1654,7 +1654,14 @@ impl RawInbound {
 
         let stream = tokio::net::TcpStream::connect(node).await.ok()?;
         let addr = stream.local_addr().ok()?;
-        let (mut reader, mut writer, _, _) = open_v2(stream, Magic::REGTEST, false).await.ok()?;
+        let (mut reader, mut writer, _, _) = open_v2(
+            stream,
+            Magic::REGTEST,
+            false,
+            rbitcoin_net::CountersHandle::detached(),
+        )
+        .await
+        .ok()?;
         let version = VersionMessage {
             version: 70016,
             services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,

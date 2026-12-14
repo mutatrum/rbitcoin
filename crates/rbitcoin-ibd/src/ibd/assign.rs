@@ -860,6 +860,35 @@ pub fn peer_has_slot(st: &IbdWorkState, pid: usize, per_peer: usize) -> bool {
         .is_some_and(|s| peer_has_block_room(s.in_flight.len(), per_peer, estimate))
 }
 
+/// A peer the assign could fill has nothing in flight: the path has work,
+/// the request window has room, and the last assign did not leave this peer
+/// idle ([`note_unfilled`]). The main loop then assigns on
+/// [`super::cadence::ASSIGN_STARVED_PERIOD`].
+#[doc(hidden)]
+pub fn refill_starved(st: &IbdWorkState, window: usize) -> bool {
+    !st.ordered.is_empty()
+        && st.inflight.len() < window
+        && st.slots.iter().any(|s| {
+            s.takes_block_requests() && s.in_flight.is_empty() && !st.unfilled.contains(&s.id)
+        })
+}
+
+/// After an assign: the peers it left idle although the window had room. The
+/// assign has rules [`refill_starved`] does not repeat (the header peer, a
+/// peer without the blocks, a full intake budget), and such a peer must not
+/// keep the starved period on. A pass that ran into a full window tried no
+/// idle peer: it adds none, and keeps the ones an earlier pass marked.
+#[doc(hidden)]
+pub fn note_unfilled(st: &mut IbdWorkState, window: usize) {
+    let room = st.inflight.len() < window;
+    st.unfilled = st
+        .slots
+        .iter()
+        .filter(|s| s.in_flight.is_empty() && (room || st.unfilled.contains(&s.id)))
+        .map(|s| s.id)
+        .collect();
+}
+
 pub fn issue_one(
     st: &mut IbdWorkState,
     pid: usize,

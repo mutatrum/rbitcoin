@@ -405,9 +405,26 @@ impl Query {
         note_header_lookup();
         #[cfg(debug_assertions)]
         note_header_io_under_index_lock();
-        let ([at, next], tip) = self.store.confirmed.get_pair_with_tip(height)?;
+        let ([at, next], tip) = self
+            .store
+            .confirmed
+            .get_pair_with_tip([height, Height(height.0 + 1)])?;
         let next = next.map(|fk| self.store.get_header(fk)).transpose()?;
         Ok(SlotsAround { at, next, tip })
+    }
+
+    /// The best chain's headers at two heights, from one sample of
+    /// `confirmed`, so both are from one chain.
+    pub(crate) fn headers_at_heights(
+        &self,
+        heights: [Height; 2],
+    ) -> Result<[Option<HeaderRecord>; 2], QueryError> {
+        note_header_lookup();
+        let ([a, b], _) = self.store.confirmed.get_pair_with_tip(heights)?;
+        Ok([
+            a.map(|fk| self.store.get_header(fk)).transpose()?,
+            b.map(|fk| self.store.get_header(fk)).transpose()?,
+        ])
     }
 
     pub fn header_at_height(
@@ -584,9 +601,14 @@ impl Query {
                 return self.stale_or_missing(height);
             };
             rows.push((rec.hash, height));
-            if full && logged_at.elapsed().as_millis() >= Self::HEIGHT_INDEX_STATUS_MS {
-                rbitcoin_log::info!("query: height index {}/{total} height={height}", rows.len());
-                logged_at = std::time::Instant::now();
+            if full {
+                if logged_at.elapsed().as_millis() >= Self::HEIGHT_INDEX_STATUS_MS {
+                    rbitcoin_log::info!(
+                        "query: height index {}/{total} height={height}",
+                        rows.len()
+                    );
+                    logged_at = std::time::Instant::now();
+                }
             }
         }
         if self.extend_height_index(&rows, tip.0, prev, full) {

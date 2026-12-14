@@ -294,7 +294,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let merkle = [0x51; 32];
     let h0 = HeaderRecord {
         prev_fk: Fk::NULL,
@@ -401,7 +401,6 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         1,
         "an unreadable touch set counted as untouched"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A degraded or rebuilding scripthash index reads as empty history. The
@@ -409,7 +408,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
 /// index serves) instead of telling a wallet its address emptied.
 #[test]
 fn settled_restatus_holds_while_sh_index_degraded() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let sh = rbitcoin_store::script_hash(&[0x51]);
     assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
     q.mark_sh_degraded("test fault");
@@ -417,7 +416,6 @@ fn settled_restatus_holds_while_sh_index_degraded() {
         settled_restatus_notes(&q, None, &[sh], None).is_none(),
         "degraded index must not produce statuses"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A history read that finds a torn extent key answers `scripthash index
@@ -467,7 +465,7 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
 /// not keep a wallet from dropping a subscription, while the reads stay refused.
 #[tokio::test]
 async fn unsubscribe_works_while_the_index_rebuilds() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -505,13 +503,12 @@ async fn unsubscribe_works_while_the_index_rebuilds() {
         json!(false)
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With `--sh-index` off the unsubscribe still answers the disabled error.
 #[tokio::test]
 async fn unsubscribe_is_refused_when_the_sh_index_is_off() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     q.set_sh_index_enabled(false);
     let q = Arc::new(q);
     let params = ChainParams::regtest();
@@ -526,7 +523,6 @@ async fn unsubscribe_is_refused_when_the_sh_index_is_off() {
     .unwrap_err();
     assert_eq!(err, "scripthash index disabled");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read whose guard went stale answers 503 and its join cache goes with it.
@@ -534,7 +530,7 @@ async fn unsubscribe_is_refused_when_the_sh_index_is_off() {
 /// them), and a cache hit at the same tip would serve it after the rebuild.
 #[test]
 fn stale_read_discards_the_join_it_filled() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut conn = ElectrumConn::new();
     conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = q.sh_read_enter();
@@ -546,28 +542,25 @@ fn stale_read_discards_the_join_it_filled() {
     assert!(conn.sh_join.is_none(), "the short join is not cached");
 
     // A read that stayed valid keeps both its answer and its join.
-    let (dir2, healthy) = tmp_store();
+    let (_dir2, healthy) = tmp_store();
     conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = healthy.sh_read_enter();
     let out = settle_sh_dispatch(guard, &healthy, &mut conn, Ok(json!("whole")));
     assert_eq!(out.unwrap(), json!("whole"));
     assert!(conn.sh_join.is_some());
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 /// A subscriber tick while the index cannot serve schedules a full re-read for
 /// when it can, and does not read.
 #[test]
 fn sh_tick_waits_out_a_degraded_index_then_rereads_every_sub() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut rescan = false;
     assert!(!sh_tick_blocked(&q, &mut rescan), "healthy: read");
     assert!(!rescan);
     q.mark_sh_degraded("test fault");
     assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
     assert!(rescan, "every sub is read again once it serves");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -608,7 +601,7 @@ fn negotiate_protocol_intersection_and_asof_dialect() {
 /// Protocol 1.4 returns one concatenated header hex. 1.6 returns a header list.
 #[test]
 fn block_headers_use_hex_until_protocol_1_6() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
     let mut v14 = ElectrumConn::new();
@@ -657,7 +650,49 @@ fn block_headers_use_hex_until_protocol_1_6() {
     .unwrap();
     assert_eq!(cur["headers"], json!([]));
     assert!(cur.get("hex").is_none(), "{cur}");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a chain with headers, `cp_height` 0 answers exactly as an omitted
+/// `cp_height`, and a non-zero one is refused even though the header exists.
+#[test]
+fn block_header_cp_height_on_populated_chain() {
+    use rbitcoin_consensus::Milestone;
+    use rbitcoin_query::accept_and_connect_block;
+
+    let (_dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let _ = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        3,
+        0,
+    );
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut conn = ElectrumConn::new();
+    let mut call = |method: &str, args: Value| {
+        dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
+    };
+    let header = call("blockchain.block.header", json!([2])).unwrap();
+    assert_eq!(header.as_str().map(str::len), Some(160), "{header}");
+    assert_eq!(call("blockchain.block.header", json!([2, 0])), Ok(header));
+    let headers = call("blockchain.block.headers", json!([1, 3])).unwrap();
+    assert_eq!(headers["count"], 3, "{headers}");
+    assert_eq!(
+        call("blockchain.block.headers", json!([1, 3, 0])),
+        Ok(headers)
+    );
+    for (method, args) in [
+        ("blockchain.block.header", json!([2, 5])),
+        ("blockchain.block.headers", json!([1, 3, 5])),
+    ] {
+        let err = call(method, args).unwrap_err();
+        assert!(err.contains("cp_height"), "{method}: {err}");
+    }
 }
 
 /// One line, one byte at a time. A `BufReader` can pull the next server line
@@ -771,7 +806,7 @@ pub(crate) async fn electrum_tcp_batch(stream: &mut TcpStream, items: &[Value]) 
 #[allow(clippy::cognitive_complexity)] // one TCP client, every batch arm
 #[tokio::test]
 async fn batch_line_answers_every_item_in_one_array() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -931,14 +966,13 @@ async fn batch_line_answers_every_item_in_one_array() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read-only batch still completes when the node-wide budget is 1.
 /// Holding that permit stalls the batch; releasing it lets the batch finish.
 #[tokio::test]
 async fn read_only_batch_completes_when_the_store_budget_is_one() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let params = ChainParams::regtest();
@@ -985,7 +1019,6 @@ async fn read_only_batch_completes_when_the_store_budget_is_one() {
     let parsed: Value = serde_json::from_str(&late).unwrap();
     assert_eq!(parsed.as_array().expect("array").len(), 3, "{parsed}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A subscription restatus waits for the store budget on the connection task.
@@ -1552,7 +1585,7 @@ async fn batch_reply_is_written_one_slot_at_a_time() {
         }
     }
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
     cfg.banner = "b".repeat(64 * 1024);
@@ -1610,13 +1643,12 @@ async fn batch_reply_is_written_one_slot_at_a_time() {
         seen.largest_write,
         seen.bytes.len()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one TCP client, static methods + no-hub fees
 #[tokio::test]
 async fn accept_client_ping_and_shutdown() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let q = std::sync::Arc::new(q);
     let (tip_tx, _) = broadcast::channel(4);
@@ -1742,7 +1774,6 @@ async fn accept_client_ping_and_shutdown() {
         std::net::TcpListener::bind(addr).is_ok(),
         "electrum listener open after shutdown"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1767,7 +1798,6 @@ async fn electrum_fee_reports_follow_configured_and_enforced_floor() {
     assert_eq!(sats(&info["result"]["incrementalrelayfee"]), 100, "{info}");
     assert_eq!(sats(&relay["result"]), 2_600, "{relay}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// On a 1-worker runtime, ping must complete while another socket is inside
@@ -1779,7 +1809,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
     use rbitcoin_query::accept_and_connect_block;
     use std::sync::atomic::AtomicU64;
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1857,7 +1887,6 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1895,7 +1924,6 @@ async fn api_log_records_electrum_method() {
         "api log missing ping: {body}"
     );
     assert!(body.contains("\"surface\":\"electrum\""));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `get_merkle` pinned by `asof:` at the tip serves the tip's proof. A
@@ -1907,7 +1935,7 @@ async fn asof_get_merkle_serves_heights_through_the_pin() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut prev = Fk::NULL;
     let mut parent_hash: Option<[u8; 32]> = None;
     for h in 0..4u32 {
@@ -2017,7 +2045,6 @@ async fn asof_get_merkle_serves_heights_through_the_pin() {
 
     handle.shutdown().await;
     let _ = prev;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One block paying `0x51`, a pool, and a connection over a pipe that has
@@ -3195,7 +3222,7 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut hash = [0u8; 32];
     hash[0] = 0x42;
     let header = HeaderRecord {
@@ -3415,7 +3442,6 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3475,7 +3501,7 @@ async fn broadcast_client(q: &Arc<Query>, max_hex: usize) -> (ElectrumHandle, Tc
 
 #[tokio::test]
 async fn broadcast_hex_cap_enforced() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
 
     let (handle, mut stream) = broadcast_client(&q, 16).await;
@@ -3551,7 +3577,6 @@ async fn broadcast_hex_cap_enforced() {
         "{over_decode}"
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Twenty-six members is over the package count. The refusal is the package
@@ -3578,7 +3603,7 @@ async fn package_over_the_count_is_refused_before_the_fee_walk() {
     };
     let hex = rbitcoin_primitives::hex_encode(serialize(&tx));
     let members: Vec<_> = (0..26).map(|_| json!(hex.clone())).collect();
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &ChainParams::regtest());
     let (handle, mut stream) = electrum_tcp_client(&Arc::new(q), cfg, None).await;
     let err = electrum_tcp_call(
@@ -3598,7 +3623,6 @@ async fn package_over_the_count_is_refused_before_the_fee_walk() {
     .expect_err("testmempoolaccept needs a mempool");
     assert_eq!(err, "mempool not available");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `blockchain.tweaks.subscribe` stream waits for its next wave as long
@@ -3652,7 +3676,7 @@ async fn tweaks_subscribe_dones_when_the_first_wave_finishes_count() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut prev = Fk::NULL;
     let mut parent_hash: Option<[u8; 32]> = None;
     for h in 0..5u32 {
@@ -3751,14 +3775,13 @@ async fn tweaks_subscribe_dones_when_the_first_wave_finishes_count() {
     assert_eq!(done2["params"][0]["message"], "done");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Chunk already due, heights still left: `done` with no further wave, and a
 /// follow loop that was entered writes one wave and stops.
 #[tokio::test]
 async fn elapsed_tweaks_chunk_seals_while_heights_remain() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = std::sync::Arc::new(q);
     let chain = std::sync::Arc::new(ChainParams::mainnet());
     let started = Instant::now()
@@ -3846,8 +3869,6 @@ async fn elapsed_tweaks_chunk_seals_while_heights_remain() {
         0,
         "a due chunk does not write the next wave"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3856,7 +3877,7 @@ async fn tweaks_subscribe_pre_taproot_collapses_empty_heights() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut prev = Fk::NULL;
     let mut parent_hash: Option<[u8; 32]> = None;
     for h in 0..5u32 {
@@ -3944,13 +3965,12 @@ async fn tweaks_subscribe_pre_taproot_collapses_empty_heights() {
     assert_eq!(done["params"][0]["message"], "done");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one store, every method's missing/wrong-type params
 #[tokio::test]
 async fn param_type_edges_and_subscribe_cap() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -3963,6 +3983,13 @@ async fn param_type_edges_and_subscribe_cap() {
         ("blockchain.block.header", json!([]), "expected number"),
         ("blockchain.block.header", json!([true]), "expected number"),
         ("blockchain.block.headers", json!([]), "expected number"),
+        ("blockchain.block.header", json!([0, 5]), "cp_height"),
+        ("blockchain.block.headers", json!([0, 1, 5]), "cp_height"),
+        (
+            "blockchain.block.header",
+            json!([0, true]),
+            "expected number",
+        ),
         (
             "blockchain.scripthash.get_history",
             json!([]),
@@ -4129,7 +4156,6 @@ async fn param_type_edges_and_subscribe_cap() {
         .unwrap();
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5175,7 +5201,7 @@ const SP_MISS_SPEND: &str = "025cc9856d6f8375350e123978daac200c260cb5b5ae83106ca
 /// an empty history, or the client walks past the height.
 #[tokio::test]
 async fn pruned_scan_miss_is_not_an_empty_history() {
-    let (dir, q) = sp_pruned_chain_missing_height_1();
+    let (_dir, q) = sp_pruned_chain_missing_height_1();
     let cfg = sp_cfg_slots(1);
     let mut s = sp_session_with(&q, cfg.clone(), 1 << 16);
     let refused = s
@@ -5211,7 +5237,6 @@ async fn pruned_scan_miss_is_not_an_empty_history() {
     s.hang_up().await;
     next.hang_up().await;
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A history that ends below the tip reads the heights above it before the
@@ -5219,7 +5244,7 @@ async fn pruned_scan_miss_is_not_an_empty_history() {
 /// address does not go live: live, it would count height 1 as scanned.
 #[tokio::test]
 async fn sp_catch_up_miss_does_not_go_live() {
-    let (dir, q) = sp_pruned_chain_missing_height_1();
+    let (_dir, q) = sp_pruned_chain_missing_height_1();
     let mut s = sp_session_with(&q, sp_cfg(), SP_STALL_BUF);
     let features = json!({"jsonrpc":"2.0","id":2,"method":"server.features","params":[]});
     let lines = format!(
@@ -5246,14 +5271,13 @@ async fn sp_catch_up_miss_does_not_go_live() {
     s.assert_quiet(3).await;
     s.hang_up().await;
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A live subscription whose new height cannot be read gets the error
 /// note and ends. Left live, it would count height 1 as scanned.
 #[tokio::test]
 async fn sp_tip_miss_ends_the_live_subscription() {
-    let (dir, q) = sp_pruned_chain_missing_height_1();
+    let (_dir, q) = sp_pruned_chain_missing_height_1();
     let mut s = sp_session(&q);
     let reply = s
         .ask(&[sp_subscribe_line(
@@ -5277,7 +5301,6 @@ async fn sp_tip_miss_ends_the_live_subscription() {
     s.assert_quiet(2).await;
     s.hang_up().await;
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A late event for a lower height rewinds nothing. A reorg to a lower tip
@@ -5828,7 +5851,7 @@ async fn client_stop_wakes_without_the_hundred_ms_poll() {
 async fn shutdown_marks_the_listener_off() {
     use std::sync::atomic::AtomicU8;
     let state = Arc::new(AtomicU8::new(LISTEN_DOWN));
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
     cfg.listen_state = Some(Arc::clone(&state));
@@ -5846,7 +5869,6 @@ async fn shutdown_marks_the_listener_off() {
     }
     handle.shutdown().await;
     assert_eq!(state.load(Ordering::SeqCst), LISTEN_OFF);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mempool verbose fields match the encoded transaction.
@@ -5905,6 +5927,29 @@ fn mempool_verbose_tx_fields_match_the_encoded_tx() {
     assert!(verbose_vin(&bare).get("txinwitness").is_none());
 }
 
+#[test]
+fn verbose_tx_prints_tx_version_unsigned() {
+    use bitcoin::hashes::Hash;
+    let (_dir, query) = tmp_store();
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::non_standard(-1),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::null(),
+            script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x01, 0x02]),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let txid = tx.compute_txid().to_byte_array();
+    let got = verbose_tx_from_tx(&query, &tx, &txid, None, bitcoin::Network::Regtest);
+    assert_eq!(got["version"], 4294967295u32, "{got}");
+}
+
 mod surface_tests;
 
 /// Any client can open connections, so connect and disconnect log at DEBUG.
@@ -5912,7 +5957,7 @@ mod surface_tests;
 #[tokio::test]
 async fn connect_and_disconnect_log_below_info() {
     use rbitcoin_log::Level;
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -5944,7 +5989,6 @@ async fn connect_and_disconnect_log_below_info() {
         .collect();
     assert_eq!(lines.len(), 2, "{logs:?}");
     assert!(lines.iter().all(|(l, _)| *l == Level::Debug), "{lines:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A client causes any socket error by closing or resetting, so that end logs
@@ -5970,7 +6014,7 @@ async fn panicked_electrum_disconnect_logs_at_warn() {
 
 #[tokio::test]
 async fn transaction_get_unknown_txid_reports_core_not_found() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -5991,5 +6035,4 @@ async fn transaction_get_unknown_txid_reports_core_not_found() {
         "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }

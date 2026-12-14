@@ -45,6 +45,8 @@ pub struct Inflight {
     pub gen: AtomicU64,
     pub mu: Mutex<()>,
     pub cv: Condvar,
+    idle: tokio::sync::Notify,
+    finished: AtomicU64,
 }
 
 #[doc(hidden)]
@@ -55,6 +57,8 @@ pub fn inflight() -> &'static Inflight {
         gen: AtomicU64::new(0),
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        idle: tokio::sync::Notify::new(),
+        finished: AtomicU64::new(0),
     })
 }
 
@@ -68,10 +72,12 @@ pub fn begin_job() {
 #[doc(hidden)]
 pub fn end_job() {
     let i = inflight();
+    i.finished.fetch_add(1, Ordering::SeqCst);
     let prev = i.n.fetch_sub(1, Ordering::SeqCst);
     if prev == 1 {
         let _g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
         i.cv.notify_all();
+        i.idle.notify_waiters();
     }
 }
 
@@ -97,6 +103,25 @@ pub fn wait_idle() {
         #[cfg(debug_assertions)]
         note_wait_seen();
         g = i.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Sample a published value while the lane is idle. A job still running
+/// after the sample changes the count. A job that has already finished
+/// changes the completion counter before it can make the lane idle again.
+pub async fn sample_idle<T>(mut sample: impl FnMut() -> T) -> T {
+    let i = inflight();
+    loop {
+        let idle = i.idle.notified();
+        let before = i.finished.load(Ordering::SeqCst);
+        if i.n.load(Ordering::SeqCst) != 0 {
+            idle.await;
+            continue;
+        }
+        let value = sample();
+        if i.n.load(Ordering::SeqCst) == 0 && i.finished.load(Ordering::SeqCst) == before {
+            return value;
+        }
     }
 }
 
@@ -269,7 +294,10 @@ fn take_lane_exemption() -> bool {
 /// exempt (the permit holder, or release builds).
 #[cfg(debug_assertions)]
 fn lane_send_guard(exempt: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
-    if exempt || !LANE_GATE_ON.load(Ordering::Acquire) {
+    if exempt {
+        return None;
+    }
+    if !LANE_GATE_ON.load(Ordering::Acquire) {
         return None;
     }
     let mut g = LANE_EXCLUSIVE_MU.lock().unwrap_or_else(|p| p.into_inner());
@@ -295,7 +323,10 @@ enum LaneGate {
 
 #[cfg(debug_assertions)]
 fn lane_poll_gate(exempt: bool) -> LaneGate {
-    if exempt || !LANE_GATE_ON.load(Ordering::Acquire) {
+    if exempt {
+        return LaneGate::Clear(None);
+    }
+    if !LANE_GATE_ON.load(Ordering::Acquire) {
         return LaneGate::Clear(None);
     }
     // `try_lock`: `hold_lane_mutex_for_tests` keeps this mutex. `lock` here

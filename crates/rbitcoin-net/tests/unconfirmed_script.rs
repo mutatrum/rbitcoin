@@ -220,7 +220,6 @@ fn admit_rejects_codeseparator_and_legacy_sighash_work_block_connect_accepts() {
     );
     assert_eq!(rbitcoin_net::peer::tx_reject_ban_score(&err), 0);
     assert!(!mp.contains(&over.compute_txid()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Pad is executed and dropped. It sits in scriptCode and not in the spender.
@@ -349,7 +348,6 @@ fn admit_counts_scriptcode_in_the_budget_and_refuses_other_script_failures() {
         .admit(&failed)
         .expect_err("a false script is still a script failure");
     assert_eq!(rbitcoin_net::peer::tx_reject_ban_score(&err), 10, "{err}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn push_data(out: &mut Vec<u8>, data: &[u8]) {
@@ -469,5 +467,4 @@ fn admit_accepts_p2sh_multisig_spends_of_any_input_count_and_hash_types() {
         assert!(mp.contains(&tx.compute_txid()), "{n} inputs");
         first += n;
     }
-    let _ = std::fs::remove_dir_all(dir);
 }

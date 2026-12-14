@@ -101,10 +101,6 @@ impl IoHandle {
         if let Some(r) = injected_sync(self) {
             return r;
         }
-        #[cfg(debug_assertions)]
-        if take_fail_sync_on_thread() {
-            return -5;
-        }
         #[cfg(unix)]
         // SAFETY: the caller keeps the fd open; `ManuallyDrop` never closes it.
         let file = std::mem::ManuallyDrop::new(unsafe {
@@ -138,7 +134,7 @@ impl IoHandle {
             return -disk_full_errno();
         }
         #[cfg(debug_assertions)]
-        if buf.len() > 8 && (short_pwrite_armed(self) || take_short_pwrite_len(buf.len())) {
+        if buf.len() > 8 && short_pwrite_armed(self) {
             let n = self.pwrite_sys(offset, &buf[..8]);
             if n < 0 {
                 return n;
@@ -424,23 +420,6 @@ fn take_fail_pread_len(len: usize) -> bool {
     })
 }
 
-/// Make the next `n` pwrites of `len` bytes on this thread write 8 bytes and
-/// return disk-full.
-///
-/// Open restores a legacy page image through an fd the test never holds.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_short_pwrite_len(len: usize, n: u32) {
-    SHORT_PWRITE_LEN.with(|slot| slot.set((len, n)));
-}
-
-/// Fail the next `n` [`IoHandle::durable_sync_data`] calls on this thread.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_fail_sync_on_thread(n: u32) {
-    FAIL_SYNC_ON_THREAD.with(|slot| slot.set(n));
-}
-
 /// Fail the next `n` [`crate::file::fsync_parent_dir`] calls on this
 /// thread, after the rename or unlink they follow has run.
 #[cfg(debug_assertions)]
@@ -456,39 +435,17 @@ pub fn arm_fail_dir_sync_after(skip: u32, n: u32) {
     FAIL_DIR_SYNC_ON_THREAD.with(|slot| slot.set((skip, n)));
 }
 
-/// Clear [`arm_short_pwrite_len`], [`arm_fail_sync_on_thread`], and the
-/// directory-sync arm on this thread.
+/// Clear the directory-sync arm on this thread.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn disarm_thread_writes() {
-    SHORT_PWRITE_LEN.with(|slot| slot.set((0, 0)));
-    FAIL_SYNC_ON_THREAD.with(|slot| slot.set(0));
     FAIL_DIR_SYNC_ON_THREAD.with(|slot| slot.set((0, 0)));
 }
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static SHORT_PWRITE_LEN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
-    static FAIL_SYNC_ON_THREAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// `(skip, fail)` for the directory-sync arm.
     static FAIL_DIR_SYNC_ON_THREAD: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-#[cfg(debug_assertions)]
-fn take_short_pwrite_len(len: usize) -> bool {
-    SHORT_PWRITE_LEN.with(|slot| {
-        let (want, n) = slot.get();
-        if n == 0 || want != len {
-            return false;
-        }
-        slot.set((want, n - 1));
-        true
-    })
-}
-
-#[cfg(debug_assertions)]
-fn take_fail_sync_on_thread() -> bool {
-    FAIL_SYNC_ON_THREAD.with(take_one)
 }
 
 #[cfg(debug_assertions)]
@@ -505,16 +462,6 @@ pub(crate) fn take_fail_dir_sync_on_thread() -> bool {
         slot.set((0, n - 1));
         true
     })
-}
-
-#[cfg(debug_assertions)]
-fn take_one(slot: &std::cell::Cell<u32>) -> bool {
-    let n = slot.get();
-    if n == 0 {
-        return false;
-    }
-    slot.set(n - 1);
-    true
 }
 
 /// Let `skip` preads on `handle` succeed, then fail the next `n`.
@@ -841,13 +788,19 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
                 if unsafe { GetOverlappedResult(h, ovp, &mut got, 1) } == 0 {
                     // SAFETY: reads the Win32 last-error for this thread.
                     let err = unsafe { GetLastError() };
-                    if !write && err == ERROR_HANDLE_EOF {
-                        return 0;
+                    if !write {
+                        if err == ERROR_HANDLE_EOF {
+                            return 0;
+                        }
                     }
                     return -(err as i32);
                 }
-            } else if !write && err == ERROR_HANDLE_EOF {
-                return 0;
+            } else if !write {
+                if err == ERROR_HANDLE_EOF {
+                    return 0;
+                } else {
+                    return -(err as i32);
+                }
             } else {
                 return -(err as i32);
             }

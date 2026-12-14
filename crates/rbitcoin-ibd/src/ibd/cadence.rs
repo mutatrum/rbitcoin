@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Full/Critical getdata assign (densify walk, inflight prune).
 pub const ASSIGN_PERIOD: Duration = Duration::from_millis(50);
+/// Assign period while a peer has nothing in flight and confirm is short of
+/// bodies. Small blocks drain a peer's whole request in well under
+/// [`ASSIGN_PERIOD`].
+pub const ASSIGN_STARVED_PERIOD: Duration = Duration::from_millis(5);
 /// Stall + relative-slow disconnect + addr-cooldown expire.
 pub const PEER_SLOW_PERIOD: Duration = Duration::from_secs(1);
 /// Compact `ordered` ghosts and drop `height_to_hash` occupants at or below
@@ -44,10 +48,27 @@ impl IbdLoopCadence {
         last.is_none_or(|t| now.saturating_duration_since(t) >= period)
     }
 
-    /// Assign on the first turn, every [`ASSIGN_PERIOD`], or immediately when
-    /// inflight is empty (do not wait 50 ms to start getdata after headers).
-    pub fn assign_due(&self, now: Instant, inflight_empty: bool) -> bool {
-        inflight_empty || Self::due(self.last_assign, now, ASSIGN_PERIOD)
+    /// Assign on the first turn, every [`ASSIGN_PERIOD`] (every
+    /// [`ASSIGN_STARVED_PERIOD`] when `starved`), or immediately when inflight
+    /// is empty (do not wait for the period to start getdata after headers).
+    pub fn assign_due(&self, now: Instant, inflight_empty: bool, starved: bool) -> bool {
+        let period = if starved {
+            ASSIGN_STARVED_PERIOD
+        } else {
+            ASSIGN_PERIOD
+        };
+        inflight_empty || Self::due(self.last_assign, now, period)
+    }
+
+    /// Longest sleep before the next loop turn. `starved` is the state the
+    /// turn ends in, after its assign and its drains: a peer a drain left
+    /// idle gets the next turn after the short period.
+    pub fn turn_tick(starved: bool) -> Duration {
+        if starved {
+            ASSIGN_STARVED_PERIOD
+        } else {
+            ASSIGN_PERIOD
+        }
     }
 
     pub fn mark_assign(&mut self, now: Instant) {

@@ -1744,3 +1744,33 @@ fn pio_pin_abort_before_writer_spawn_aborts_reader() {
         );
     });
 }
+
+/// One assign pass queues a getdata per block. The peer must see them as one
+/// message, and a command queued between them must keep its place.
+#[test]
+fn queued_getdata_merges_and_keeps_command_order() {
+    let hash = |n: u8| BlockHash::from_byte_array([n; 32]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for cmd in [
+        PeerCmd::GetData {
+            hashes: vec![hash(2)],
+        },
+        PeerCmd::GetData {
+            hashes: vec![hash(3), hash(4)],
+        },
+        PeerCmd::GetHeaders { locator: vec![] },
+        PeerCmd::GetData {
+            hashes: vec![hash(5)],
+        },
+    ] {
+        assert!(tx.send(cmd).is_ok());
+    }
+    let mut hashes = vec![hash(1)];
+    let next = merge_queued_getdata(&mut hashes, &mut rx);
+    assert_eq!(hashes, [hash(1), hash(2), hash(3), hash(4)]);
+    assert!(
+        matches!(next, Some(PeerCmd::GetHeaders { .. })),
+        "the getheaders goes out before the getdata queued after it"
+    );
+    assert!(matches!(rx.try_recv(), Ok(PeerCmd::GetData { hashes }) if hashes == [hash(5)]));
+}

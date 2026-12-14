@@ -185,7 +185,10 @@ pub fn apply_operator_kvs(
 }
 
 fn merge_external_endpoints(endpoints: &mut Vec<ExternalEndpoint>, file_count: usize) {
-    if file_count == 0 || file_count == endpoints.len() {
+    if file_count == 0 {
+        return;
+    }
+    if file_count == endpoints.len() {
         return;
     }
     let cli = endpoints.split_off(file_count);
@@ -233,6 +236,7 @@ pub fn finish_operator_config(
     }
     config.rpc.package_dialect |= env.rpc_package_dialect;
     config.rpc.wait_tip_idle |= env.rpc_wait_tip_idle;
+    config.rpc.wait_received_blocks |= env.rpc_wait_received_blocks;
     config.resolve_listen_defaults();
     if let Err(e) = config.seal_trust_peer() {
         eprintln!("error: {e}");
@@ -382,7 +386,7 @@ pub fn operator_usage() -> String {
     [--milestone HEIGHT] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
     [--mempool-size-mb N] [--mempool-expiry HOURS] \\\n\
-    [--test-activation-height name@HEIGHT] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
+    [--test-activation-height name@HEIGHT] [--version-bits-params deployment:start:end[:min_activation_height]] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
     [--net-permission SPEC] [--net-permission-bind SPEC] [--net-permission-relay[=0|1]] [--net-permission-force-relay[=0|1]] \\\n\
     [--blocks-only] [--prefill-compact[=0|1]] [--min-relay-tx-fee BTC] \\\n\
     [--limit-cluster-count N] [--limit-cluster-size KVB] [--peer-timeout SECS] \\\n\

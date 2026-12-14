@@ -21,7 +21,6 @@ fn generate_write_load_roundtrip() {
     s.write_to_store_dir(&dir).unwrap();
     let s2 = StoreSecret::load_from_store_dir(&dir).unwrap();
     assert_eq!(s, s2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -76,6 +75,16 @@ fn mix_txid_not_identity_and_stable() {
     assert_ne!(m, m2);
 }
 
+/// `tx.head` on disk is keyed by this value: SHA256(secret || txid).
+#[test]
+fn mix_txid_is_sha256_of_secret_then_txid() {
+    use bitcoin_hashes::{sha256, Hash};
+    let s = StoreSecret::from_bytes([7u8; 32]);
+    let txid = [0x11u8; 32];
+    let want = sha256::Hash::hash(&[[7u8; 32], txid].concat()).to_byte_array();
+    assert_eq!(s.mix_txid(&txid), want);
+}
+
 #[test]
 fn load_or_create_and_missing() {
     let dir = temp_dir();
@@ -83,7 +92,6 @@ fn load_or_create_and_missing() {
     let s = StoreSecret::load_or_create(&dir).unwrap();
     let s2 = StoreSecret::load_existing(&dir).unwrap();
     assert_eq!(s, s2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -107,7 +115,6 @@ fn open_refuses_missing_store_secret() {
         !path.exists(),
         "a failed open must not write a replacement secret"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -126,7 +133,6 @@ fn load_rejects_overlong_secret_file() {
     // from_bytes keeps a zero first byte (not generate's all-zero fix)
     s = StoreSecret::from_bytes(b);
     assert_eq!(s.as_bytes()[0], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The secret is published by a synced rename: the directory entry is

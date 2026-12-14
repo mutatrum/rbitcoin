@@ -156,23 +156,48 @@ fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
     ))
 }
 
+pub(crate) const RECEIVED_TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
+    rpc_error(ERR_MISC, format!("waiting for received blocks: {e}"))
+}
+
+/// Received mode requires a published pair. A missing publication during
+/// recovery must not look like genesis or fall back to a separate store read.
+fn received_tip(ctx: &RpcContext) -> Result<Option<(String, u32)>, Value> {
+    let snap = if super::http_wait_satisfied() {
+        super::take_http_wait_snap()
+    } else {
+        let Some(chain) = &ctx.chain else {
+            return Ok(None);
+        };
+        chain
+            .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
+            .map_err(received_tip_error)?;
+        if !chain.rpc_wait_received_blocks() {
+            return Ok(None);
+        }
+        ctx.query
+            .published_tip()
+            .map(|tip| (hash_hex_display(&tip.hash), tip.height))
+    };
+    snap.map(Some)
+        .ok_or_else(|| rpc_error(ERR_MISC, "tip unavailable"))
+}
+
 pub fn getblockcount(ctx: &RpcContext) -> Result<Value, Value> {
-    wait_chain_tip(ctx);
+    if let Some((_, height)) = received_tip(ctx)? {
+        return Ok(json!(height));
+    }
     let h = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
     Ok(json!(h))
 }
 
 pub fn getbestblockhash(ctx: &RpcContext) -> Result<Value, Value> {
-    wait_chain_tip(ctx);
-    let Some(tip) = ctx.query.tip_height() else {
-        return Err(rpc_error(ERR_MISC, "no tip"));
-    };
-    let (_, rec) = ctx
-        .query
-        .header_at_height(tip)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
-    Ok(json!(hash_hex_display(&rec.hash)))
+    if let Some((hash, _)) = received_tip(ctx)? {
+        return Ok(json!(hash));
+    }
+    tip_hash_height(ctx).map(|(hash, _)| json!(hash))
 }
 
 pub fn getblockhash(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -278,7 +303,11 @@ pub fn signet_challenge_hex(ctx: &RpcContext) -> Option<String> {
 
 pub fn rpc_warnings(ctx: &RpcContext) -> Vec<String> {
     let who = ctx.peers.as_ref().and_then(|p| p.trust_peer_label());
-    let mut w = rbitcoin_net::versionbit_warning_strings(ctx.query.as_ref(), ctx.network);
+    let mut w = rbitcoin_net::versionbit_warning_strings(
+        ctx.query.as_ref(),
+        ctx.network,
+        &super::ctx_params(ctx),
+    );
     if !w.is_empty()
         && ctx
             .alert_fired
@@ -342,7 +371,10 @@ pub fn target_hex(bits: u32) -> String {
 /// Core `UniValue` `setprecision(16)` defaultfloat. Keeps the 16th significant
 /// digit (`132757073449487.52` prints `132757073449487.5`).
 pub fn format_core_double(v: f64) -> String {
-    if !v.is_finite() || v == 0.0 {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if v == 0.0 {
         return "0".to_string();
     }
     let neg = v.is_sign_negative();
@@ -523,13 +555,17 @@ pub(crate) fn median_time_past_header(
     let mut times = Vec::with_capacity(11);
     times.push(rec.timestamp);
     let mut fk = rec.prev_fk;
-    while times.len() < 11 && !fk.is_null() {
-        let parent = ctx
-            .query
-            .get_header(fk)
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-        times.push(parent.timestamp);
-        fk = parent.prev_fk;
+    while times.len() < 11 {
+        if !fk.is_null() {
+            let parent = ctx
+                .query
+                .get_header(fk)
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+            times.push(parent.timestamp);
+            fk = parent.prev_fk;
+        } else {
+            break;
+        }
     }
     Ok(median_time_past_times(
         MedianWindow::new(&times).map_err(|e| rpc_error(ERR_MISC, e))?,
@@ -696,14 +732,11 @@ pub fn off_chain_header(
             }
             fill_mtp_below(ctx, &mut times, h.0)?;
             let height = h.0.saturating_add(works.len() as u32);
-            let extra = sum_header_work(works);
-            let cw = match ctx.chain.as_ref() {
-                Some(hub) => hub
-                    .work_through_height(h.0)
-                    .map(|w| w + extra)
-                    .unwrap_or(extra),
-                None => extra,
-            };
+            let active = ctx
+                .chain
+                .as_ref()
+                .and_then(|hub| hub.work_through_height(h.0).ok());
+            let cw = sum_header_work(works.into_iter().chain(active));
             return Ok(Some(off_chain_done(
                 rec,
                 header_fk,
@@ -748,16 +781,20 @@ pub fn fill_mtp_below(
     parent_height: u32,
 ) -> Result<(), Value> {
     let mut h = parent_height;
-    while times.len() < 11 && h > 0 {
-        h -= 1;
-        let Some((_, rec)) = ctx
-            .query
-            .header_at_height(Height(h))
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        else {
+    while times.len() < 11 {
+        if h > 0 {
+            h -= 1;
+            let Some((_, rec)) = ctx
+                .query
+                .header_at_height(Height(h))
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            else {
+                break;
+            };
+            times.push(rec.timestamp);
+        } else {
             break;
-        };
-        times.push(rec.timestamp);
+        }
     }
     Ok(())
 }
@@ -778,13 +815,17 @@ pub fn median_time_from_wire(
         {
             times.push(rec.timestamp);
             let mut fk = rec.prev_fk;
-            while times.len() < 11 && !fk.is_null() {
-                let parent = ctx
-                    .query
-                    .get_header(fk)
-                    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-                times.push(parent.timestamp);
-                fk = parent.prev_fk;
+            while times.len() < 11 {
+                if !fk.is_null() {
+                    let parent = ctx
+                        .query
+                        .get_header(fk)
+                        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+                    times.push(parent.timestamp);
+                    fk = parent.prev_fk;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -806,8 +847,10 @@ pub fn work_from_bits(bits: u32) -> bitcoin::Work {
     .work()
 }
 
+/// Chainwork sum that saturates to all-ones. A corrupted stored header can
+/// carry all-ones work, and `Work`'s `+` wraps in a release build.
 #[doc(hidden)]
-pub fn sum_header_work(works: Vec<bitcoin::Work>) -> bitcoin::Work {
+pub fn sum_header_work(works: impl IntoIterator<Item = bitcoin::Work>) -> bitcoin::Work {
     rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
 }
 
@@ -1119,9 +1162,15 @@ pub fn getblock_tx_json(
                 None => None,
             };
             let Some((fee, prevouts)) = row else {
-                return Ok(tx_to_json(tx, None, None, net));
+                return Ok(tx_to_json(tx, None, None, net, TxHex::Print));
             };
-            let mut obj = tx_to_json(tx, None, Some(json!({ "fee": sat_btc_json(fee) })), net);
+            let mut obj = tx_to_json(
+                tx,
+                None,
+                Some(json!({ "fee": sat_btc_json(fee) })),
+                net,
+                TxHex::Print,
+            );
             if verbosity >= 3 {
                 insert_vin_prevouts(&mut obj, &prevouts);
             }
@@ -1533,10 +1582,9 @@ pub fn getblockfilter(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
             };
             rpc_error(ERR_INVALID_ADDRESS_OR_KEY, message)
         })?;
-    use bitcoin::hashes::Hash;
     Ok(json!({
         "filter": rbitcoin_primitives::hex_encode(&body),
-        "header": rbitcoin_primitives::hex_encode(header.as_byte_array() ),
+        "header": header.to_string(),
     }))
 }
 
@@ -1725,13 +1773,14 @@ pub(crate) fn lookup_utxos_pinned(
         };
         let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
             .map_err(UtxoLookupError::Rpc)?;
-        if view.still_current(&ctx.query).map_err(misc)?
-            && rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok()
-        {
-            return Ok(PinnedUtxoBatch {
-                view: view.chain,
-                coins,
-            });
+        let current = view.still_current(&ctx.query).map_err(misc)?;
+        if current {
+            if rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok() {
+                return Ok(PinnedUtxoBatch {
+                    view: view.chain,
+                    coins,
+                });
+            }
         }
         last_error = "chain view moved";
     }
@@ -1880,41 +1929,150 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// No BIP9 / testdummy / versionbits invention.
+/// P2MR (draft) has a row only where it has a height (regtest, or a `p2mr@H`
+/// overlay): Core leaves out a deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
-    json!({
+    let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
         "bip66": buried_row(params.btc.bip66_height, at),
         "bip65": buried_row(params.btc.bip65_height, at),
         "csv": buried_row(params.csv_height(), at),
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
-    })
+    });
+    if params.p2mr_height() != u32::MAX {
+        rows["p2mr"] = buried_row(params.p2mr_height(), at);
+    }
+    rows
 }
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
-    let cp = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.params.clone())
-        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network));
-    let (hash, height) = if let Some(hex) = params.get(0, "blockhash").and_then(Value::as_str) {
-        let want = parse_hash32_display(hex)?;
-        let h = ctx
-            .query
-            .height_of_hash(&want)
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-        (hash_hex_display(&want), h.0)
-    } else {
-        tip_hash_height(ctx)?
+    let cp = super::ctx_params(ctx);
+    let block = match params.get(0, "blockhash").and_then(Value::as_str) {
+        Some(hex) => stored_block_header(ctx, &parse_hash32_display(hex)?)?,
+        None => {
+            let h = ctx
+                .query
+                .tip_height()
+                .ok_or_else(|| rpc_error(ERR_MISC, "no tip"))?;
+            chain_header_at(ctx, h)?
+        }
     };
+    let mut deployments = buried_deployments(&cp, block.height);
+    for id in rbitcoin_consensus::versionbits::DeploymentId::ALL {
+        if let Some(row) = bip9_row(ctx, &cp, id, &block)? {
+            deployments[id.name()] = row;
+        }
+    }
     Ok(json!({
-        "hash": hash,
-        "height": height,
-        "deployments": buried_deployments(&cp, height),
+        "hash": hash_hex_display(&block.rec.hash),
+        "height": block.height,
+        "deployments": deployments,
     }))
+}
+
+fn chain_header_at(ctx: &RpcContext, height: Height) -> Result<rbitcoin_query::ChainHeader, Value> {
+    let (_, rec) = ctx
+        .query
+        .header_at_height(height)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
+    Ok(rbitcoin_query::ChainHeader {
+        height: height.0,
+        rec,
+    })
+}
+
+/// Core `LookupBlockIndex`: any stored header, on the active chain or not.
+/// The header is the one `hash` names. Its height walks `prev_fk` to the
+/// first ancestor in the active-chain index; a height never changes, so a
+/// concurrent reorg cannot make it wrong. A side branch longer than
+/// [`OFF_CHAIN_WALK_MAX`] errors.
+fn stored_block_header(
+    ctx: &RpcContext,
+    hash: &[u8; 32],
+) -> Result<rbitcoin_query::ChainHeader, Value> {
+    let misc = |e: rbitcoin_store::StoreError| rpc_error(ERR_MISC, e.to_string());
+    let (_, rec) = ctx
+        .query
+        .get_header_by_hash(hash)
+        .map_err(misc)?
+        .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+    let mut cur = rec.clone();
+    for steps in 0..=OFF_CHAIN_WALK_MAX {
+        if let Some(h) = ctx
+            .query
+            .confirmed_height_of_hash(&cur.hash)
+            .map_err(misc)?
+        {
+            return Ok(rbitcoin_query::ChainHeader {
+                height: h.0 + steps,
+                rec,
+            });
+        }
+        if cur.prev_fk.is_null() {
+            return Ok(rbitcoin_query::ChainHeader { height: steps, rec });
+        }
+        cur = ctx.query.get_header(cur.prev_fk).map_err(misc)?;
+    }
+    Err(rpc_error(ERR_MISC, "side header walk exceeded"))
+}
+
+/// Core `SoftForkDescPushBack` for a BIP9 deployment. `None` for a
+/// deployment that is never active (Core `DeploymentEnabled`).
+fn bip9_row(
+    ctx: &RpcContext,
+    cp: &rbitcoin_consensus::ChainParams,
+    id: rbitcoin_consensus::versionbits::DeploymentId,
+    block: &rbitcoin_query::ChainHeader,
+) -> Result<Option<Value>, Value> {
+    let dep = cp.deployments.get(id);
+    if dep.start == rbitcoin_consensus::versionbits::DeploymentStart::NeverActive {
+        return Ok(None);
+    }
+    let info = ctx
+        .query
+        .deployment_info(cp, id, block)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    let mut bip9 = serde_json::Map::new();
+    if info.stats.is_some() {
+        bip9.insert("bit".into(), json!(dep.bit));
+    }
+    bip9.insert("start_time".into(), json!(dep.start.start_time()));
+    bip9.insert("timeout".into(), json!(dep.timeout));
+    bip9.insert(
+        "min_activation_height".into(),
+        json!(dep.min_activation_height),
+    );
+    bip9.insert("status".into(), json!(info.current.name()));
+    bip9.insert("since".into(), json!(info.since));
+    bip9.insert("status_next".into(), json!(info.next.name()));
+    if let Some(stats) = &info.stats {
+        let mut statistics = json!({
+            "period": stats.period,
+            "elapsed": stats.elapsed,
+            "count": stats.count,
+        });
+        if stats.threshold > 0 || stats.possible {
+            statistics["threshold"] = json!(stats.threshold);
+            statistics["possible"] = json!(stats.possible);
+        }
+        bip9.insert("statistics".into(), statistics);
+        let signalling: String = stats
+            .signalling
+            .iter()
+            .map(|&s| if s { '#' } else { '-' })
+            .collect();
+        bip9.insert("signalling".into(), json!(signalling));
+    }
+    let mut row = json!({"type": "bip9"});
+    if let Some(height) = info.active_since {
+        row["height"] = json!(height);
+    }
+    row["active"] = json!(info.active_since.is_some_and(|h| h <= block.height + 1));
+    row["bip9"] = Value::Object(bip9);
+    Ok(Some(row))
 }
 
 pub fn waitforblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

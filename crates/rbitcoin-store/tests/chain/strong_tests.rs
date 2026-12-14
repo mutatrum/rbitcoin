@@ -1,18 +1,13 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::chain::*;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::hashhead::HeadScale;
 
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("strong");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
-
 /// Growing the bit image keeps one committed prefix. Earlier bits stay.
 #[test]
 fn strong_commit_is_the_used_prefix_not_a_second_image() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     let write = rbitcoin_store::ClassCWrite::for_test();
     t.set_bit(&write, 0, true).unwrap();
@@ -39,7 +34,7 @@ fn strong_commit_is_the_used_prefix_not_a_second_image() {
 #[test]
 fn strong_bit_past_the_reservation_is_corrupt() {
     use rbitcoin_store::array_table::STRONG_BIT_RESERVE_BYTES;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create(&dir).unwrap();
     let err = t
         .ensure_bits(
@@ -60,7 +55,7 @@ fn strong_bit_past_the_reservation_is_corrupt() {
 #[test]
 fn strong_bits_grow_past_the_old_256_mib_reservation() {
     use rbitcoin_store::array_table::DEFAULT_CLASS_C_INRAM_MAX_BYTES;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create(&dir).unwrap();
     let write = rbitcoin_store::ClassCWrite::for_test();
     t.set_bit(&write, 0, true).unwrap();
@@ -85,7 +80,7 @@ fn strong_bits_grow_past_the_old_256_mib_reservation() {
 fn two_strong_flushes_keep_a_store_that_returned() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    let dir = tmp();
+    let dir = tmp("strong");
     let table = Arc::new(StrongTxTable::create_tiny(&dir).unwrap());
     table
         .set_bit(&rbitcoin_store::ClassCWrite::for_test(), 0, true)
@@ -127,7 +122,7 @@ fn two_strong_flushes_keep_a_store_that_returned() {
 #[test]
 fn strong_store_before_exclude_is_in_this_flush() {
     use rbitcoin_store::array_table::FlushStep;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 16, Fk(1))
         .unwrap();
@@ -157,7 +152,7 @@ fn strong_store_before_exclude_is_in_this_flush() {
 fn strong_flush_writes_live_bytes_and_refuses_a_store() {
     use rbitcoin_store::array_table::{FlushStep, FLUSH_SCRATCH};
     use std::sync::atomic::Ordering;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     let bits = (FLUSH_SCRATCH as u32) * 8 + 64;
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), bits, Fk(1))
@@ -198,7 +193,7 @@ fn strong_flush_writes_live_bytes_and_refuses_a_store() {
 fn strong_failed_write_keeps_the_range_dirty() {
     use rbitcoin_store::array_table::FlushStep;
     use rbitcoin_store::file::FILE_HEADER_LEN;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     t.set_strong(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1))
         .unwrap();
@@ -235,7 +230,7 @@ fn strong_failed_write_keeps_the_range_dirty() {
 #[test]
 fn strong_same_length_rewrite_publishes_logical_len() {
     use rbitcoin_store::file::FILE_HEADER_LEN;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 16, Fk(1))
         .unwrap();
@@ -256,7 +251,7 @@ fn strong_same_length_rewrite_publishes_logical_len() {
 
 #[test]
 fn strong_bitset_range_and_clear() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 10, Fk(99))
         .unwrap();
@@ -282,7 +277,7 @@ fn strong_bitset_range_and_clear() {
 /// that reads it whole, including a short last chunk.
 #[test]
 fn strong_open_in_chunks_reads_every_bit() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     let write = rbitcoin_store::ClassCWrite::for_test();
     let set = [0u64, 7, 8, 63, 64, 65, 200, 511, 640, 1_001];
@@ -306,7 +301,7 @@ fn strong_open_in_chunks_reads_every_bit() {
 
 #[test]
 fn count_strong_in_fk_range_skips_zero_bytes() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     assert_eq!(t.count_strong_in_fk_range(0, 8).unwrap(), 0);
     assert_eq!(t.count_strong_in_fk_range(5, 5).unwrap(), 0);
@@ -327,7 +322,7 @@ fn count_strong_in_fk_range_skips_zero_bytes() {
 /// Count uses the L2 image. A scribbled `strong_tx.body` does not change it.
 #[test]
 fn strong_tx_count_reads_l2_not_the_file() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 20, Fk(1))
         .unwrap();
@@ -349,7 +344,7 @@ fn strong_tx_count_reads_l2_not_the_file() {
 /// `strong_tx` stays L2 even when the Class C array cap would demote it.
 #[test]
 fn strong_tx_always_l2_above_class_c_cap() {
-    let dir = tmp();
+    let dir = tmp("strong");
     // 1 MiB + 1 byte of bits → body > class_c_inram_max_bytes() (1 MiB).
     let fk = Fk(8_388_608 + 8);
     rbitcoin_store::array_table::with_class_c_inram_max_bytes(1024 * 1024, || {
@@ -379,7 +374,7 @@ fn strong_tx_always_l2_above_class_c_cap() {
 fn strong_store_on_another_thread_during_flush_is_refused() {
     use rbitcoin_store::array_table::FlushStep;
     use std::sync::Arc;
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = Arc::new(StrongTxTable::create_tiny(&dir).unwrap());
     t.set_strong(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1))
         .unwrap();
@@ -420,7 +415,7 @@ fn strong_store_on_another_thread_during_flush_is_refused() {
 
 #[test]
 fn strong_write_behind_no_flush_keeps_old() {
-    let dir = tmp();
+    let dir = tmp("strong");
     {
         let t = StrongTxTable::create_tiny(&dir).unwrap();
         t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 8, Fk(1))
@@ -442,7 +437,7 @@ fn strong_write_behind_no_flush_keeps_old() {
 /// High-fk-only dirties must write a suffix, not the full L2 image.
 #[test]
 fn strong_high_fk_flush_writes_suffix_not_full_image() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     // 80_000 bits = 10_000 payload bytes.
     t.set_strong_range(
@@ -464,7 +459,7 @@ fn strong_high_fk_flush_writes_suffix_not_full_image() {
 /// In-prefix high-bit dirties must flush without losing low bits (suffix write).
 #[test]
 fn strong_suffix_dirty_flush_preserves_prefix() {
-    let dir = tmp();
+    let dir = tmp("strong");
     {
         let s = StrongTxTable::create_tiny(&dir).unwrap();
         // Allocate a wide bit image then flush so disk_bytes covers it.
@@ -496,7 +491,7 @@ fn strong_suffix_dirty_flush_preserves_prefix() {
 
 #[test]
 fn strong_write_behind_flush_reopen() {
-    let dir = tmp();
+    let dir = tmp("strong");
     {
         let t = StrongTxTable::create_tiny(&dir).unwrap();
         t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), 16, Fk(1))
@@ -516,7 +511,7 @@ fn strong_write_behind_flush_reopen() {
 
 #[test]
 fn strong_partial_bytes_unstrong_range_and_errors() {
-    let dir = tmp();
+    let dir = tmp("strong");
     let t = StrongTxTable::create_tiny(&dir).unwrap();
     // Unaligned start so partial-first-byte path runs.
     t.set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(3), 20, Fk(1))

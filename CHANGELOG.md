@@ -12,7 +12,241 @@ before 1.0).
 ### Changed
 
 - **Workspace version 0.10.99:** in-tree toward 0.11.0.
-  Published GitHub Releases remain 0.10.1; `v0.10.x` is the patch branch.
+  Published GitHub Releases remain 0.10.2; `v0.10.x` is the patch branch.
+
+## [0.10.2] — 2026-12-07
+
+### Highlights
+
+- **serde_json is 1.0.157.** Parsing JSON `Value` from untrusted
+  input on 1.0.154 can overflow the stack (RUSTSEC-2026-0650).
+  Electrum, Esplora, and authenticated RPC parse that value. A few
+  kilobytes is enough, and the line and body caps do not stop it. The
+  process aborts. P2P does not parse JSON this way. RUSTSEC-2026-0649
+  is the `RawValue`-from-`Map` skip; this tree does not use `RawValue`.
+- **A P2P handshake is inside the per-peer message and byte rate window.**
+  Decoy floods and frames before `verack` disconnect. A `version`
+  `user_agent` longer than 256 bytes is rejected before the string is
+  allocated, on inbound, outbound, feeler, and IBD handshakes. A later
+  `version` on a live peer is ignored.
+- **Relayed `addrv2` follows Bitcoin Core's size and age gates.** A
+  message with more than 10 addresses is not relayed. A row is relayed
+  only when its sanitized time is within the last 10 minutes. Larger
+  messages and older rows still enter the address manager, up to that
+  peer's token budget.
+- **A large block `inv` or `getdata` no longer walks the header store on a network thread.**
+  Frames over 64 entries decode on the blocking pool. A block `inv`
+  probes at most 8 hashes that are not connected and not already
+  pending, newest first, and stops at the first unknown block.
+- **An empty `headers` reply no longer finishes initial block download by itself.**
+  Unsolicited, stale, and expired-probe empty replies do not retire
+  peers or count toward the end of headers. Electrum and Esplora stay
+  unbound while tip work is below `--min-chain-work`, and bind during
+  tip-follow once that floor and any `--sh-index` catch-up are met.
+  `--startup-notify` can still run before those listeners bind.
+- **A repeat orphan `inv` from a peer that already announced that orphan returns under one mempool read.**
+  Parent requests and `notfound` skip hashes that peer is not waiting
+  on, and stop once that peer's in-flight requests are done.
+- **A compact block for a body this node already has returns before parked headers are scored.**
+  A `getblocktxn` that times out does not ask again for a block another
+  peer has connected. `getpeerinfo.inflight` drops that height when the
+  partial ends.
+- **Esplora bulk history deduplicates, caps, and pins one chain view.**
+  `POST /addresses/txs`, `POST /scripthashes/txs`, and the `/summary`
+  variants cap confirmed rows at 25 and mempool rows at 50 per page
+  before they rebuild transactions. The tip headers match the rows.
+  `GET /mempool/txids` and `GET /block-template` share pre-encoded
+  bytes under a 64 MiB reply budget and answer 503 `reply budget
+  exceeded` when that budget stays taken.
+- **Hash-addressed block reads and `gettxout` stay on the block they started.**
+  `getblock`, `getblockheader`, `getblockstats`, and the REST block,
+  headers, and filter routes pin the header they resolved.
+  `getblockstats` fails with `-1` `block changed during getblockstats`
+  when that height changes. `gettxout` and REST `getutxos` sample one
+  tip and mempool settlement up to 8 times, then fail with `-1` (HTTP
+  503 on REST). A spend-annotation replay that sees the chain move
+  returns an error and leaves the pending marker set.
+- **After a reorg, mempool admission rechecks finality, BIP68, and coinbase maturity before commit.**
+  A trusted-peer transaction that becomes non-final stays in the pool
+  and stays out of templates until it is final. An Electrum session
+  whose mempool announce channel lags resubscribes and pushes
+  subscribed scripts and outpoints whose pool state changed.
+  `testmempoolaccept` and `POST /txs/test` report
+  `fees.effective-feerate` from the modified fee (`prioritisetransaction`
+  included). `maxfeerate` still checks the base fee.
+
+### Fixed
+
+
+- **Gossiped `addrv2` relay now enforces Bitcoin Core's message-size and row-age gates.**
+  `on_addrv2` now skips relay when an incoming message holds more than 10
+  addresses and only forwards rows whose sanitized timestamp is strictly
+  within the last 10 minutes (`now - 600`), matching Core `ProcessAddrs`.
+  Larger messages and older or backdated rows still enter `AddrMan` up
+  to the peer's token budget without fanning out to neighbors (#2061).
+
+
+- **`getpeerinfo.inflight` drops a compact block's height when its
+  `getblocktxn` request ends.** The height stayed listed after the partial
+  expired, failed to fill, was invalid, or was answered by a full block or a
+  complete compact block. It now leaves with the partial on every path (#2259).
+
+
+- **A compact block for a body we already have returns before the peer's
+  parked headers are scored.** The header was admitted and every parked
+  leaf's path scored before the node looked for the body, so a peer that
+  repeated such a `cmpctblock` made the node pay that each time. The node now
+  returns as soon as the early rejects pass, as Core does once it has the
+  data, and the announced header no longer takes a parked slot. Without that
+  scoring it still releases this peer's asks for bodies it has. Once an asked
+  or best header of the peer is parked, not yet connected, and reaches a
+  header it has, it also releases asks whose header has an unknown parent or
+  is neither parked nor stored.
+- **A compact block that times out waiting for `blocktxn` no longer asks for a
+  block that has connected.** The node sent a full-block `getdata` to that
+  peer even when another peer's copy had already connected. `getpeerinfo` also
+  stops listing that block in the peer's `inflight`.
+
+
+- **Electrum sessions now reconcile scripthash and outpoint subscriptions after
+  the mempool announce channel lags.** When more than 256 mempool accepts
+  arrive while a session is busy, `handle_client` previously ignored
+  `RecvError::Lagged` and missed unconfirmed payments, spends, and RBF
+  replacements until a block touched them or the client resubscribed. On lag,
+  the session now resubscribes at the current broadcast tail before reading the
+  pool, pushes subscribed outpoints whose pool spender changed and subscribed
+  scripthashes whose settled status changed, and retries either rescan on the
+  session tick if a held pool, settle refusal, or failed blocking read
+  interrupts it.
+
+
+- **Esplora bulk history pins one chain view across every script.** `POST /addresses/txs`, `POST /scripthashes/txs`, and their `/summary` variants now pin a single `ChainView` across all requested scripts, confirmed transaction reconstruction, and mempool deduplication, and attach that view to the response so `X-Bitcoin-Chain-Tip` and `X-Bitcoin-Chain-Tip-Height` always match the returned rows. A tip extension mid-request no longer mixes rows from different heights under an earlier tip stamp, and a mid-request reorg retries cleanly or fails closed.
+
+
+- **Mempool admission now re-validates locktime finality, BIP68 relative
+  locks, and coinbase maturity against the current tip before commit.** A
+  transaction whose off-lock script check overlaps a chain reorg is rejected
+  if the new tip or a parent returning to the mempool makes it non-final,
+  immature, or BIP68-locked; a trusted-peer transaction that becomes
+  non-final in that window stays in the pool but is marked so block templates
+  exclude it, and one that becomes final before commit clears the temporary
+  fault.
+
+
+- **Hash-addressed RPC, REST, and query reads no longer return a replacement
+  block across a reorg.** `Query::reconstruct_block_by_hash`,
+  `Query::reconstruct_block_at_height`, `Query::block_body_for_filter`,
+  `getblockheader`, `getblockstats`, `/rest/block/<hash>.{bin,hex}`,
+  `/rest/headers/<count>/<hash>.*`, and `/rest/blockfilter/basic/<hash>.*`
+  pin reads to the resolved `header_fk` and verify hash and slot
+  consistency across reads. `getblockheader` falls back to its off-chain
+  header object if the block leaves the active chain mid-call;
+  `/rest/block/<hash>.{bin,hex}` serves the requested hash from the
+  archive or held bodies; `/rest/headers/` verifies the starting hash and
+  chains every subsequent header by `prev_fk`; `/rest/blockfilter/` stays
+  watermark-only and verifies the sealed filter row belongs to the
+  requested hash; and `getblockstats` fails with `-1`
+  `block changed during getblockstats` if the target height changes
+  mid-call.
+
+- **`testmempoolaccept` and `POST /txs/test` now compute `fees.effective-feerate` from the modified fee.** When a transaction has a `prioritisetransaction` fee delta, `effective-feerate` reflects the modified fee while `maxfeerate` continues to check the base fee, matching Bitcoin Core.
+
+
+### Security
+
+
+- **Esplora bulk history deduplicates and caps rows before transaction reconstruction.** `POST /addresses/txs`, `POST /scripthashes/txs`, and their `/summary` variants now deduplicate, sort newest-first, apply `?after_txid=`, and cap lightweight mempool (50 per page) and confirmed (25 per page) rows before reconstructing transactions or serializing JSON. A confirmed `after_txid` outside every requested script's mempool index skips the mempool scan entirely.
+
+
+- **Esplora `/mempool/txids` and `/block-template` share pre-encoded bytes under a 64 MiB reply budget.** `GET /mempool/txids` previously copied every live entry via `list_live_meta`, built `Vec<String>` and `serde_json::Value`, and serialized a fresh `Vec<u8>` per request after dropping its store and listener permits, allowing concurrent slow readers across accepted connections to exhaust memory. `GET /mempool/txids` now encodes directly into one JSON byte buffer keyed by `mempool_sequence`, coalesces concurrent misses in singleflight, and shares the zero-copy `Bytes` buffer across hits. `GET /block-template` caches pre-encoded bytes the same way instead of re-encoding its cached `Value` on every hit. Both share a 64 MiB reply-byte budget held across 64 KiB write frames until every slice handed to hyper drops; idle cached snapshots unpin under budget pressure, and a miss whose share stays unavailable for 30 s returns **503** `reply budget exceeded` without allocating another snapshot.
+
+
+- **P2P handshake reads now enforce the per-peer message and byte rate window.**
+  `FrameRead::read_frame` forwards BIP324 decoys (and v1 bad-checksum drops)
+  into the handshake `HandshakeRate` limiter, and `read_handshake_frame`
+  charges every genuine frame across `read_peer_version`, `wait_peer_verack`,
+  and `run_feeler_inner`. Decoy floods and pre-`VERACK` frame floods disconnect
+  promptly; tracked inbound and outbound handshake sessions also record rate
+  strikes or discouragement under the same threshold and exemption rules used
+  after handshake, while sessionless feeler, IBD, and isolated-broadcast
+  handshakes disconnect without recording an address penalty in `PeerHub`.
+
+
+- **Unsolicited, stale, or single-peer empty `headers` no longer latch IBD completion.**
+  The IBD reader drops unsolicited empty `headers` frames before async decode so
+  they cannot consume a later `getheaders` ask, and the header walk ignores
+  unsolicited, expired-probe, and stale-tip empty replies rather than retiring
+  peers or counting them toward EOF. `on_empty_headers` requires every live
+  taller peer (or every live peer when none is taller) to confirm empty in
+  addition to the consecutive-empty streak (preserving the two-reply threshold
+  for a sole live peer), and `ibd_caught_up` refuses to exit via `headers_done`
+  while any unqueried live peer advertises a taller chain.
+- **Electrum and Esplora stay unbound at startup and during tip-follow while tip work is below `--min-chain-work`.**
+  Wallet listener bind checks now gate on `meets_minimum_chain_work` in addition
+  to scripthash readiness (bind-time gate; once bound, listeners follow later
+  tip changes normally). When a node enters tip-follow below the work floor,
+  both listeners defer binding and bind automatically once subsequent blocks
+  meet `--min-chain-work` (with `--sh-index` either on or off), and deferred
+  wallet I2P `STREAM FORWARD` setup cancels cleanly on shutdown.
+
+
+- **Block `inv` header-store lookups are bounded and run off the network threads.**
+  A peer could send 50,000-entry block `inv` messages (~1.8 MiB) that decoded
+  synchronously on Tokio workers and probed `header.head` on disk for every
+  item. Large `inv` and `getdata` frames (>64 entries) now decode on the
+  blocking pool, and block `inv` classification runs under the header-work
+  permit with deduplicated newest-first probing capped at 8 non-connected,
+  non-pending hashes per message (stopping at the first unknown block or
+  skipping probes when the peer cannot trigger `getheaders` or an IBD
+  challenge).
+
+
+- **Repeated `inv` announcements for a parked orphan from an existing announcer
+  return before cloning the transaction, scanning parents, hashing, or taking
+  the mempool write lock.** `Orphanage::has_announcer_for` (matching Bitcoin
+  Core's `TxOrphanage::HaveTxFromPeer`) short-circuits repeat `WTx`
+  announcements under a single mempool read lock. Genuinely new announcers
+  filter the orphan's unique input parents (`Orphanage::input_parents_of`,
+  matching Core's `GetUniqueParents`) once per lock without cloning the
+  transaction, and both `on_inv_wtxid` and `on_tx` parking record a peer as an
+  announcer only when `ParentTracker` accepts all missing parent rows under
+  `MAX_PARENT_ANN_PER_PEER` (`MaybeAddOrphanResolutionCandidate`).
+- **Duplicate and non-inflight P2P `notfound` entries no longer lock and rescan
+  `ParentTracker` per item.** `on_notfound` skips `parent_req` for block-only
+  messages, batches transaction `notfound` hashes under one mutex acquisition,
+  returns in O(1) when the peer has no in-flight requests, skips duplicate and
+  non-inflight hashes via `inflight_exp_by_peer` without scanning `by_hash`
+  slots, and stops advancing through the message as soon as the peer's last
+  in-flight request completes.
+
+
+- **`gettxout` and REST `/rest/getutxos` pin one tip view across reorgs and tip
+  advances.** Both endpoints now resolve membership, confirmed spentness,
+  creation height, the optional mempool overlay, and the reported `bestblock` /
+  `chaintipHash` against one consistent tip and mempool settlement state,
+  sampling up to 8 times before returning `-1` (HTTP `503` on REST) instead of
+  reporting an orphaned output with `tip + 1` confirmations or mixing tips
+  within a `getutxos` batch.
+
+
+- **serde_json is 1.0.157.** 1.0.154 matches RUSTSEC-2026-0649
+  (`RawValue` deserialized from a `Map` skips JSON validation) and
+  RUSTSEC-2026-0650 (parsing `Value` from untrusted input can overflow
+  the stack). `cargo deny` on master failed both.
+
+
+- **P2P `version` `user_agent` length is capped at `MAX_SUBVERSION_LENGTH` (256 bytes).**
+  Inbound `version` messages previously decoded `user_agent` up to the 4 MB
+  P2P frame cap and retained the string in `LivePeer.subver` for the session
+  lifetime, allowing persistent multi-hundred-MiB memory use across inbound
+  connections. `FramedMessage::try_decode` now rejects any `version` whose
+  wire `user_agent` compact-size exceeds `MAX_SUBVERSION_LENGTH` (256, shared
+  with `rbitcoin-primitives` and matching Bitcoin Core's `LIMITED_STRING`
+  reject) before `consensus_decode` allocates, disconnecting the peer during
+  handshake across v2, `v1@`, outbound, feeler, and IBD sessions. Redundant
+  `version` frames after the initial `version` are logged and ignored before
+  decode (matching Bitcoin Core) so live peers are not disconnected, and
+  `encode_v2_contents` applies the same outbound cap.
 
 ## [0.10.1] — 2026-12-03
 

@@ -366,6 +366,10 @@ pub struct IbdWorkState {
     /// Highest header height currently on the ordered work path.
     pub max_ordered_height: u32,
     pub headers_done: bool,
+    /// The hub's `--min-chain-work` floor, read when the walk publishes. The
+    /// genesis exit checks it, because a network with a floor and no
+    /// milestone anchor (Testnet4) proves a walk at genesis.
+    pub min_chain_work: Option<[u8; 32]>,
     pub empty_header_streak: u32,
     pub(crate) empty_header_peers: HashSet<usize>,
     pub header_req_seq: u32,
@@ -384,6 +388,10 @@ pub struct IbdWorkState {
     pub relative_slow_last_kick_ms: u64,
     /// Process-local invalid apply marks for most-work reorg (IBD run only).
     pub reorg: IbdReorgState,
+    /// Peers the last assign left with nothing in flight while the request
+    /// window had room: it cannot fill them now. They do not count as
+    /// starved until an assign has given them work again.
+    pub unfilled: HashSet<usize>,
     /// First height ≥ path_lo densify should walk (filled prefix skip).
     pub densify_scan_lo: u32,
     /// Last Full-assign `path_lo`; drop watermark when the tip shrinks.
@@ -528,6 +536,7 @@ impl IbdWorkState {
             max_ready_height: start_tip,
             max_ordered_height: start_tip,
             headers_done: false,
+            min_chain_work: None,
             empty_header_streak: 0,
             empty_header_peers: HashSet::new(),
             header_req_seq: 0,
@@ -538,6 +547,7 @@ impl IbdWorkState {
             relative_slow_suspect: None,
             relative_slow_last_kick_ms: 0,
             reorg: IbdReorgState::new(),
+            unfilled: HashSet::new(),
             densify_scan_lo: 0,
             assign_path_lo: 0,
             engine_fault_seen: HashSet::new(),

@@ -138,7 +138,7 @@ fn parent_script(parents: &rbitcoin_query::BatchParents, id: u64) -> Vec<u8> {
 #[test]
 fn pin_thin_packed_parent_matches_empty_and_same_inflight() {
     let parent = pin_script([0x21; 32], vec![0x51]);
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-same");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-same");
     let pin_once = |inflight: Option<&rbitcoin_query::InFlight>| {
         let mut plan = packed_parent_plan(&parent);
         let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
@@ -152,7 +152,6 @@ fn pin_thin_packed_parent_matches_empty_and_same_inflight() {
     let with_flight = pin_once(Some(&inflight));
     assert_eq!(alone, vec![0x51]);
     assert_eq!(with_flight, alone);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -174,7 +173,7 @@ fn pin_thin_batch_map_keeps_only_spent_parents() {
 fn pin_thin_packed_pin_beats_different_inflight() {
     let packed = pin_script([0x21; 32], vec![0x51]);
     let other = pin_script([0x99; 32], vec![0x52]);
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-order");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-order");
     let mut inflight = rbitcoin_query::InFlight::new();
     inflight.note_pins([(Fk(1), &other)], Some(1));
     let mut plan = packed_parent_plan(&packed);
@@ -186,14 +185,13 @@ fn pin_thin_packed_pin_beats_different_inflight() {
         vec![0x51],
         "a packed parent is the pin even when InFlight has that id"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn pin_thin_below_min_cold_ranges_and_inflight_id_adopts() {
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
 
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-min");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-min");
     let disk_tx = TxRecord {
         txid: [0x41; 32],
         version: 1,
@@ -245,7 +243,6 @@ fn pin_thin_below_min_cold_ranges_and_inflight_id_adopts() {
         .expect("low id cold-ranges; in-flight id is adopted");
     assert_eq!(parent_script(&parents, disk_id), disk_script);
     assert_eq!(parent_script(&parents, flight_id), vec![0xAB]);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]

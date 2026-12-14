@@ -81,6 +81,30 @@ fn header_blob_roundtrip() {
     assert_eq!(t.get_row_merged(Fk(2), 1, &blob).unwrap(), Some(fat));
 }
 
+/// Each index comes back with its tail. Fewer than three bytes after a tail
+/// is a short record. Three bytes that name a longer tail are refused.
+#[test]
+fn decode_ovf_blob_returns_each_tail_and_refuses_a_short_remainder() {
+    let mut two = encode_ovf_blob(&[(1, vec![0x11]), (2, vec![0x22])]).unwrap();
+    assert_eq!(
+        decode_ovf_blob(&two).unwrap(),
+        vec![(1, vec![0x11]), (2, vec![0x22])]
+    );
+
+    two.extend_from_slice(&[0x00, 0x00]);
+    let err = decode_ovf_blob(&two).unwrap_err();
+    assert!(format!("{err}").contains("short"), "{err}");
+
+    let mut three = encode_ovf_blob(&[(1, vec![0x11])]).unwrap();
+    three.extend_from_slice(&[0x00, 0x00, 0x01]);
+    let err = decode_ovf_blob(&three).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+    assert!(!format!("{err}").contains("short"), "{err}");
+
+    let err = decode_ovf_blob(&[0, 0, 2, 0xaa]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+}
+
 #[test]
 fn leftover_txfixed_body_unlinked_on_open() {
     let dir = TempDir::labeled("txstat-leftover").unwrap();
@@ -174,7 +198,6 @@ fn open_refuses_a_legacy_txstat_ahead_journal() {
         StoreError::Corrupt(msg) => assert!(msg.contains("txstat.body.ahead"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A journal entry open cannot stat is not proof it is absent. A dangling
@@ -192,7 +215,6 @@ fn open_refuses_a_dangling_txstat_ahead_entry() {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("txstat.body.ahead"), "{msg}"),
         Err(other) => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The IBD archive syncs `txstat.ovf` once for the batch before any slot,
@@ -216,7 +238,6 @@ fn ibd_overflows_sync_the_overflow_once_per_batch() {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
@@ -225,18 +246,9 @@ fn append_batch_relies_on_the_class_a_tail_guard() {
     let t = TxStat::create(&dir).unwrap();
     t.append_batch(0, &[tiny(1, 2, 3)]).unwrap();
     assert_eq!(t.count(), 1);
-    // The trace sees an arm that is cleared before the append returns.
-    #[cfg(debug_assertions)]
-    rbitcoin_store::page_guard::arm_store_mark_trace();
     let rows: Vec<TxStatRow> = (2..=1200u64).map(|i| tiny(i, 100, 10)).collect();
     t.append_batch(1, &rows).unwrap();
-    #[cfg(debug_assertions)]
-    assert!(
-        rbitcoin_store::page_guard::take_armed_store_marks().is_empty(),
-        "an append armed a mark"
-    );
     assert!(!dir.join("txstat.body.ahead").exists());
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The slot sync in `put_header_blob` must not publish a slot whose blob
@@ -269,17 +281,11 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     let rows: Vec<TxStatRow> = (1..=1200u64).map(|i| tiny(i, 100, 10)).collect();
     let t = TxStat::create(&dir).unwrap();
     t.append_batch(0, &rows).unwrap();
-    rbitcoin_store::page_guard::arm_store_mark_trace();
     t.write_row(Fk(600), &tiny(9, 9, 9)).unwrap();
-    assert!(
-        rbitcoin_store::page_guard::take_armed_store_marks().is_empty(),
-        "an interior stamp armed a mark"
-    );
     assert_eq!(
         t.get_cell(Fk(600)).unwrap(),
         pack_cell(&tiny(9, 9, 9)).unwrap().0
     );
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
-    let _ = std::fs::remove_dir_all(dir.path());
 }

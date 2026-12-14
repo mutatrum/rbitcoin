@@ -4,6 +4,7 @@
 //! holds rows past page 0, as a mainnet store does, so the length and the
 //! appended rows are on different pages. Open must keep the named creates
 //! without judging the unsynced tail, and must still refuse a hole below them.
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::delta_loc::DeltaLoc;
 use rbitcoin_store::file::FILE_HEADER_LEN;
@@ -13,12 +14,6 @@ use std::path::{Path, PathBuf};
 
 const PAGE: usize = 4096;
 type Create = (TxRecord, Vec<InputRecord>, Vec<OutputRecord>);
-
-fn tmp() -> PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("open-torn-tail");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 /// A coinbase whose txid holds `i` and `tag`. 256 outputs or more take a
 /// `create.loc.ovf` row.
@@ -77,7 +72,7 @@ impl Crash {
     /// `setup` builds and names the synced state; `append` runs on a reopen
     /// and is never synced.
     fn new(setup: impl FnOnce(&Path), append: impl FnOnce(&Store)) -> Self {
-        let post = tmp();
+        let post = tmp("open-torn-tail");
         setup(&post);
         let pre = PathBuf::from(format!("{}.pre", post.display()));
         rbitcoin_store::testutil::copy_store_tree(&post, &pre);
@@ -108,7 +103,7 @@ impl Crash {
             ("pre tree, target page 0 only", &self.pre, false),
             ("pre tree, page 0 of every changed file", &self.pre, true),
         ] {
-            let case = tmp();
+            let case = tmp("open-torn-tail");
             rbitcoin_store::testutil::copy_store_tree(base, &case);
             for f in &changed {
                 if !all && f != Path::new(target) {
@@ -233,7 +228,7 @@ fn append_lens(loc: &DeltaLoc, lens: &[u64]) {
 /// Witness overflow rows on the locator alone: 400 rows of 12 B pass page 0.
 #[test]
 fn seqsigwit_ovf_length_page_lands_without_its_rows() {
-    let dir = tmp();
+    let dir = tmp("open-torn-tail");
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
     append_lens(&loc, &[FAT; 400]);
     let old = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
@@ -256,7 +251,7 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
 /// The slot scan reads them and open keeps every named create.
 #[test]
 fn seqsigwit_compact_creates_past_the_last_row_open() {
-    let dir = tmp();
+    let dir = tmp("open-torn-tail");
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
     append_lens(&loc, &[FAT; 400]);
     let compact: Vec<u64> = (0..300)
@@ -281,7 +276,7 @@ fn seqsigwit_compact_creates_past_the_last_row_open() {
 /// Damage `seqsigwit.loc.ovf` of a locator whose 300 overflow creates are
 /// all named. Open refuses before it cuts either file.
 fn lost_synced_witness_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
-    let dir = tmp();
+    let dir = tmp("open-torn-tail");
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
     append_lens(&loc, &[FAT; 300]);
     drop(loc);
@@ -327,7 +322,7 @@ fn lost_last_synced_witness_rows_refuse() {
 /// still resolve.
 #[test]
 fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
-    let dir = tmp();
+    let dir = tmp("open-torn-tail");
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
     let starts: Vec<u64> = (0..1025)
         .map(|i| FILE_HEADER_LEN as u64 + i * FAT)
@@ -431,7 +426,7 @@ fn class_a_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// named: the device lost synced writes. Open refuses, and the refused open
 /// writes nothing to the stems.
 fn lost_synced_overflow_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
-    let dir = tmp();
+    let dir = tmp("open-torn-tail");
     let named: Vec<Create> = (1..=300).map(|i| create(i, 0x55, 256)).collect();
     name_all(&dir, &[&named]);
     let path = dir.join("create.loc.ovf");

@@ -24,7 +24,7 @@ fn confirm_row_is_ready_needs_every_arm() {
 fn missing_reject_parent_is_not_consensus_invalid() {
     use bitcoin::hashes::Hash;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("missing-reject-parent");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("missing-reject-parent");
     hub.ensure_genesis().unwrap();
     let hash = bitcoin::BlockHash::from_byte_array([0x9e; 32]);
     let parent = RejectParent::from_lookup(&hub, hash);
@@ -40,7 +40,6 @@ fn missing_reject_parent_is_not_consensus_invalid() {
         ConfirmRejectClass::ConsensusInvalid.trust_consensus(io, hub.tip_hash()),
         ConfirmRejectClass::Cascade
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -286,7 +285,7 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     st.pins = &METER;
     let p = test_pin(42);
     st.in_flight.note_pins([(Fk(42), &p)], Some(1));
-    st.drop_inflight_below(Some(100), &hub, &ConfirmQueueDepths::new());
+    st.drop_inflight_below(Some(100), Some(100), &hub, &ConfirmQueueDepths::new());
     let published = (
         st.in_flight.size_snapshot().2,
         st.in_flight.map_bytes_past_estimate(),
@@ -297,6 +296,105 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     st.in_flight.note_pins([(Fk(43), &test_pin(43))], Some(2));
     st.clear_all(&hub);
     assert_eq!(METER.load(), (0, 0));
+}
+
+/// Load keeps packs inside a newly grown retain window (`<= hi`), never prunes
+/// above the lookup wave's floor when `InflightRetain` shrinks, and publishes
+/// the updated retain window for subsequent lookup waves.
+#[test]
+fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("retain-publish");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    for (id, h) in [(10u64, 10u32), (50, 50), (90, 90), (120, 120)] {
+        let p = test_pin(id);
+        st.in_flight.note_pins([(Fk(id), &p)], Some(h));
+    }
+
+    // Retain grows 0 -> 64 at drain/floor 100, so packs >= 36 stay instead of
+    // being evicted prematurely while height 10 (< 36) is pruned.
+    st.drop_inflight_below(Some(100), Some(100), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(10).is_none());
+    assert!(st.in_flight.get_out(50).is_some());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "load publishes the stepped retain window for subsequent waves"
+    );
+
+    // Even when the governor shrinks `extra` (128 -> 64, desired = 208 - 64 = 144),
+    // a wave already carrying floor 80 keeps every pack >= 80 (`min(144, 80) = 80`)
+    // so queued waves stay matched to in-flight.
+    st.retain.extra = INFLIGHT_RETAIN_STEP * 2;
+    st.retain_extra
+        .store(INFLIGHT_RETAIN_STEP * 2, Ordering::Release);
+    st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT + 1;
+    st.drop_inflight_below(Some(208), Some(80), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(50).is_none());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "governor steps down for later waves without breaking queued waves"
+    );
+}
+
+/// Wave 1 with drain 1000 grows `extra` to one step (64) and prunes at 936,
+/// leaving pack 950 resident. A second under-allowance drop while drain stays
+/// at 1000 must leave `extra` at 64 (not ratchet to 128), and a later higher
+/// drain must slide the prune height up.
+#[test]
+fn second_under_allowance_drop_at_same_floor_does_not_ratchet_retain() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("retain-no-ratchet");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    for (id, h) in [(900u64, 900u32), (950, 950), (1020, 1020), (1100, 1100)] {
+        let p = test_pin(id);
+        st.in_flight.note_pins([(Fk(id), &p)], Some(h));
+    }
+
+    st.drop_inflight_below(Some(1000), Some(1000), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(900).is_none());
+    assert!(st.in_flight.get_out(950).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP
+    );
+
+    // Lookup clamps `max(1000, 1000 - 64) = 1000` while drain has not moved.
+    // `would_drop` checks `1000 - 64 = 936`, so pack 950 does not ratchet `extra`.
+    st.drop_inflight_below(Some(1000), Some(1000), &hub, &ConfirmQueueDepths::new());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "second drop at unchanged drain/floor must not ratchet extra"
+    );
+    assert!(st.in_flight.get_out(950).is_some());
+
+    // Once drain advances to 1150 (floor = 1086) at the allowance, prune slides
+    // up to 1086 and drops packs 950 and 1020 while keeping 1100.
+    st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT;
+    let queues = ConfirmQueueDepths::new();
+    let room = INFLIGHT_RETAIN_OWNED_LIMIT
+        .saturating_sub(rbitcoin_ibd::ibd::confirm::AccountedHeap::from_hub(&hub, 0, 0, 0).bytes());
+    st.in_flight.approx_bytes = room;
+    st.drop_inflight_below(Some(1150), Some(1086), &hub, &queues);
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP
+    );
+    assert!(st.in_flight.get_out(950).is_none());
+    assert!(st.in_flight.get_out(1020).is_none());
+    assert!(st.in_flight.get_out(1100).is_some());
 }
 
 /// Drain can lead fence; tip prune must still keep the unconfirmed height.
@@ -400,6 +498,7 @@ fn split_wave_into_load_batches_is_eight_by_8000() {
         items: vec![],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     }
@@ -482,26 +581,32 @@ fn last_sent_load_batch_carries_wave_drain_fence() {
     let parts = split_wave_into_load_batches_kind(&[1, 1, 1, 1, 1], &[], 2, 2);
     assert_eq!(parts, vec![2, 2, 1]);
     let empty_ids = BatchParentIds::default();
-    let batches = load_batches_from_wave(&items, &parts, 14, &empty_ids, Some(40));
+    let batches = load_batches_from_wave(&items, &parts, 14, &empty_ids, Some(40), Some(30));
     assert_eq!(batches.len(), 3);
     assert!(batches[0].drop_inflight_below.is_none());
+    assert!(batches[0].drop_inflight_floor.is_none());
     assert!(batches[1].drop_inflight_below.is_none());
+    assert!(batches[1].drop_inflight_floor.is_none());
     assert_eq!(batches[2].drop_inflight_below, Some(40));
+    assert_eq!(batches[2].drop_inflight_floor, Some(30));
     assert_eq!(batches[0].items.len(), 2);
     assert_eq!(batches[2].items.len(), 1);
     assert!(batches.iter().all(|b| b.parent_ids.is_some()));
 
-    let truncated = load_batches_from_wave(&items, &parts, 2, &empty_ids, Some(7));
+    let truncated = load_batches_from_wave(&items, &parts, 2, &empty_ids, Some(7), Some(5));
     assert_eq!(truncated.len(), 2, "remaining loadq slots cap sent batches");
     assert!(truncated[0].drop_inflight_below.is_none());
+    assert!(truncated[0].drop_inflight_floor.is_none());
     assert_eq!(
         truncated[1].drop_inflight_below,
         Some(7),
         "last sent batch of a truncated wave still carries the snapshot"
     );
+    assert_eq!(truncated[1].drop_inflight_floor, Some(5));
 
-    let unmarked = load_batches_from_wave(&items, &parts, 14, &empty_ids, None);
+    let unmarked = load_batches_from_wave(&items, &parts, 14, &empty_ids, None, None);
     assert!(unmarked.last().unwrap().drop_inflight_below.is_none());
+    assert!(unmarked.last().unwrap().drop_inflight_floor.is_none());
 }
 
 #[test]
@@ -545,6 +650,7 @@ fn load_recv_is_lookup_order() {
         items: vec![mk(1), mk(2)],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -553,6 +659,7 @@ fn load_recv_is_lookup_order() {
         items: vec![mk(3)],
         parent_ids: None,
         drop_inflight_below: Some(7),
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -585,6 +692,7 @@ fn load_stamp_items_keep_pres() {
         )],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     };
@@ -607,6 +715,7 @@ fn lookup_blocks_when_loadq_full() {
             items: vec![],
             parent_ids: None,
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         })
@@ -617,6 +726,7 @@ fn lookup_blocks_when_loadq_full() {
             items: vec![],
             parent_ids: None,
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         })
@@ -628,6 +738,7 @@ fn lookup_blocks_when_loadq_full() {
         items: vec![],
         parent_ids: None,
         drop_inflight_below: None,
+        drop_inflight_floor: None,
         epoch: 0,
         gen: 0,
     })
@@ -661,7 +772,7 @@ fn the_engine_reports_the_lookup_set_heap() {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("lookup-set-heap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("lookup-set-heap");
     hub.query.enter_direct_index_mode().unwrap();
     let hub = Arc::new(hub);
     hub.ensure_genesis().unwrap();
@@ -709,7 +820,6 @@ fn the_engine_reports_the_lookup_set_heap() {
     let _ = engine.join();
 
     assert!(reported > 0, "lookup decoded block 1 and reported its set");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Parent entry meters accumulate and drain with send/recv (no budget gate).
@@ -1113,7 +1223,7 @@ fn offer_confirm_ready_walks_height_map() {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU32;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("offer");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("offer");
     hub.ensure_genesis().unwrap();
 
     let feed = ConfirmFeed::new();
@@ -1215,8 +1325,6 @@ fn offer_confirm_ready_walks_height_map() {
         &shared,
     );
     assert_eq!(n6, 0, "pending alone must not note without body queue");
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1227,7 +1335,7 @@ fn offer_confirm_ready_requires_a_recorded_parent() {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU32;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("offer-prev");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("offer-prev");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     hub.query.set_lookup_taken_hi(Some(1));
@@ -1301,7 +1409,6 @@ fn offer_confirm_ready_requires_a_recorded_parent() {
         &shared,
     );
     assert_eq!(n_at_cap, 1, "tip+1 equal to the height cap is offered");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1432,7 +1539,7 @@ fn trust_consensus_arms() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_ibd::ibd::confirm::ConfirmRejectClass;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("trust-consensus");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("trust-consensus");
     hub.ensure_genesis().unwrap();
     let dummy = BlockHash::from_byte_array([9u8; 32]);
     let missing = RejectParent::from_lookup(&hub, dummy);
@@ -1473,7 +1580,6 @@ fn trust_consensus_arms() {
         ConfirmRejectClass::Cascade,
         "parent exists but is not the tip"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1644,6 +1750,13 @@ fn isolate_clears_only_after_original_batch_last_height() {
         u32::MAX,
         "tip through the original batch last height clears isolate"
     );
+    feed.request_single_block(120);
+    feed.release_isolate_if_tip(107);
+    assert_eq!(
+        feed.isolate_until(),
+        120,
+        "a newer request survives a release at the old last height"
+    );
 
     let feed_n1 = ConfirmFeed::new();
     emit_confirm_reject(
@@ -1792,7 +1905,7 @@ fn requeue_on_uring_recover_rearms_lookup_and_offers_the_wave_back() {
     use rbitcoin_consensus::mine_empty_regtest;
     use std::collections::HashSet;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("requeue-uring");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("requeue-uring");
     hub.ensure_genesis().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
         .header
@@ -1823,7 +1936,6 @@ fn requeue_on_uring_recover_rearms_lookup_and_offers_the_wave_back() {
         hub.query.uring_recover("again"),
         rbitcoin_query::UringRecover::Exhausted
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1936,7 +2048,7 @@ fn ibd_confirm_pin_fault() {
     use std::sync::atomic::AtomicU32;
     use std::time::{Duration, Instant};
 
-    let (dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("confirm-pin-fault");
+    let (_dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("confirm-pin-fault");
     hub0.query.enter_direct_index_mode().unwrap();
     let params = ChainParams::regtest();
     let hub = Arc::new(hub0);
@@ -2240,8 +2352,6 @@ fn ibd_confirm_pin_fault() {
     assert!(!multi);
     assert_eq!(field, spend_fk);
     assert_eq!(hub.query.block_queue_dequeue_height(t + 1).unwrap(), 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-block load wave fails, named by tip+1: pins clear, the epoch drops
@@ -2379,7 +2489,7 @@ fn reject_rearms_lookup_and_requeues_a_retried_wave() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_ibd::ibd::confirm::{rearm_after_reject, ConfirmRejectClass};
 
-    let (dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("rearm-reject");
+    let (_dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("rearm-reject");
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
@@ -2473,7 +2583,6 @@ fn reject_rearms_lookup_and_requeues_a_retried_wave() {
         hub.query.block_queue_has_height(1) && hub.query.block_queue_has_height(2),
         "engine fault: the wave is back on the queue"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Lookup has taken a lone block, then load drops it as consensus-invalid
@@ -2486,7 +2595,7 @@ fn dropped_lone_stamp_reject_is_not_a_fetch_hole() {
     use rbitcoin_ibd::ibd::confirm::{load_fail_rewind_wave, LoadAheadState};
     use rbitcoin_ibd::ibd::state::IbdWorkState;
 
-    let (dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stamp-drop-nofetch");
+    let (_dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stamp-drop-nofetch");
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
@@ -2539,7 +2648,6 @@ fn dropped_lone_stamp_reject_is_not_a_fetch_hole() {
     assert!(!feed.dropped_body(&hash), "apply releases the hold");
     assert!(st.body.is_rejected(&hash));
     assert!(need_hash_at(&mut st, &hub, 1, 1).is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Scripts drops the failing block and every batch still in flight behind
@@ -2552,7 +2660,7 @@ fn script_reject_hold_leaves_the_inflight_tail() {
     use rbitcoin_ibd::ibd::confirm::rearm_script_reject;
     use rbitcoin_ibd::ibd::state::IbdWorkState;
 
-    let (dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("script-drop-tail");
+    let (_dir, hub0) = rbitcoin_net::chain::tiny_regtest_hub_labeled("script-drop-tail");
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
@@ -2615,7 +2723,6 @@ fn script_reject_hold_leaves_the_inflight_tail() {
         holes.contains(&tail),
         "the tip walk stops on a held tail: {holes:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A cancelled write drops the load plan. A retried or engine-fault script
@@ -2627,7 +2734,7 @@ fn write_cancel_and_script_reject_requeue() {
     use rbitcoin_ibd::ibd::confirm::{apply_write_reject, rearm_script_reject};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("script-reject-requeue");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("script-reject-requeue");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
@@ -2725,7 +2832,6 @@ fn write_cancel_and_script_reject_requeue() {
         !feed.dropped_body(&b1.block_hash()),
         "a one-block cascade is not a dropped consensus verdict"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The 5s cut is the gap between two publishes on the confirm thread.
@@ -2737,7 +2843,7 @@ fn confirm_progress_publishes_on_a_five_second_boundary() {
     use rbitcoin_ibd::ibd::confirm::publish_confirm_progress_at;
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("confirm-progress");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("confirm-progress");
     hub.ensure_genesis().unwrap();
     let published = std::thread::scope(|scope| {
         scope
@@ -2766,7 +2872,6 @@ fn confirm_progress_publishes_on_a_five_second_boundary() {
             .join()
     });
     assert!(published.is_ok(), "progress clock panicked");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn cover_parent_fence(hub: &rbitcoin_net::chain::ChainHub) {
@@ -2828,7 +2933,7 @@ fn parent_check_reads_the_tip() {
     use std::time::{Duration, Instant};
 
     let _guard = ParentClockGuard;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-check-read");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-check-read");
     hub.ensure_genesis().unwrap();
     cover_parent_fence(&hub);
     let tip = hub.tip_hash().unwrap();
@@ -2910,7 +3015,6 @@ fn parent_check_reads_the_tip() {
             "a disconnect during the parent read retries the block"
         );
     });
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A stale load offers a body the node has not connected and skips one it has.
@@ -2921,7 +3025,7 @@ fn unconnected_stale_body_returns_to_the_queue() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_ibd::ibd::confirm::reoffer_blocks_to_body_queue;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-body");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-body");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
@@ -2946,7 +3050,6 @@ fn unconnected_stale_body_returns_to_the_queue() {
         hub.query.block_queue_has_height(2),
         "an unconnected body is offered back"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A lone consensus load reject drops the block. `&&` becoming `||` treats
@@ -2960,7 +3063,7 @@ fn load_consensus_rewind_drops_the_block() {
         rewind_after_load_reject, ConfirmRejectClass, LoadAheadState,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("load-rewind");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("load-rewind");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
@@ -2983,7 +3086,6 @@ fn load_consensus_rewind_drops_the_block() {
         "a one-block consensus reject drops the body"
     );
     assert!(!feed.single_block());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A stopped confirm does not wait out the parent deadline. Off-tip and
@@ -2995,7 +3097,7 @@ fn stopped_parent_check_is_off_tip() {
     use rbitcoin_ibd::ibd::confirm::{check_missing_parent, ParentCheck};
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-check-stop");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-check-stop");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
@@ -3020,7 +3122,6 @@ fn stopped_parent_check_is_off_tip() {
         ParentCheck::OffTip,
         "confirm is stopping, so a tip parent is a retry"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3252,7 +3353,7 @@ fn an_old_writer_leaves_a_newer_load_claim_in_flight() {
 fn a_pre_write_stale_batch_keeps_a_connected_heights_reservation() {
     use crate::Mine;
     use rbitcoin_ibd::ibd::confirm::{finish_pre_write_stale, take_unproven_lead};
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pre-write-stale-claim");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pre-write-stale-claim");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
@@ -3315,7 +3416,6 @@ fn a_pre_write_stale_batch_keeps_a_connected_heights_reservation() {
             .contains_key(&2),
         "an unconnected height returns its bytes at once"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A replacement body at a height that still holds a reservation may be
@@ -3359,7 +3459,7 @@ fn a_failed_write_sends_accepted_for_committed_heights_only() {
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("failed-write-settle");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("failed-write-settle");
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let missing = BlockHash::from_byte_array([0x55; 32]);
@@ -3412,7 +3512,6 @@ fn a_failed_write_sends_accepted_for_committed_heights_only() {
         g.lead_reserved.contains_key(&3),
         "the committed height keeps its reservation for Accepted"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A body in the RAM cache can be a side branch. A failed write must not call
@@ -3425,7 +3524,7 @@ fn a_failed_write_does_not_accept_a_cache_only_body() {
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("failed-write-cache-only");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("failed-write-cache-only");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
@@ -3458,7 +3557,6 @@ fn a_failed_write_does_not_accept_a_cache_only_body() {
         !feed.inner.lock().unwrap().lead_reserved.contains_key(&1),
         "an unconfirmed height gives its bytes back"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A load failure can clear the feed before Accepted is drained. Bytes for a
@@ -3641,6 +3739,122 @@ fn engine_with_blocks(
     }
 }
 
+#[test]
+fn rpc_tip_read_fails_when_a_writer_cannot_extract_its_headers() {
+    use rbitcoin_ibd::ibd::{received_tip_idle, state::IbdWorkState};
+    use std::time::{Duration, Instant};
+
+    let e = engine_with_blocks("tip-read-writer", 0, |_| (None, 0, None));
+    let mut st = IbdWorkState::new(vec![], e.hub.tip_hash(), e.hub.tip_height());
+    st.confirm_feed = Some(Arc::clone(&e.feed));
+    let hash = BlockHash::from_byte_array([1; 32]);
+    st.record_height(hash, 1);
+    e.feed.inner.lock().unwrap().inflight.insert(1);
+    crate::send_incomplete_batch(&e.hub.query, hash, e.feed.epoch());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while e.hub.query.confirm_write_attached() {
+        assert!(Instant::now() < deadline, "writer did not detach");
+        std::thread::yield_now();
+    }
+    let live = received_tip_idle(&st, &e.hub);
+    stop_confirm_engine(&e.feed, e.engine);
+    assert!(!e.feed.holds(1));
+    assert_eq!(e.hub.tip_height(), Some(0));
+    assert!(!live, "writer failed before the coordinator stopped");
+    assert!(!received_tip_idle(&st, &e.hub), "writer failed before join");
+    drop(e.hub);
+}
+
+#[test]
+fn rpc_tip_read_stays_busy_between_rewind_and_reoffer_after_pending_expires() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::{load_fail_rewind_wave, LoadAheadState};
+    use rbitcoin_ibd::ibd::{received_tip_idle, state::IbdWorkState};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-retry");
+    hub.ensure_genesis().unwrap();
+    let mut st = IbdWorkState::new(vec![], hub.tip_hash(), hub.tip_height());
+    let feed = Arc::new(ConfirmFeed::new());
+    st.confirm_feed = Some(Arc::clone(&feed));
+    let first = mine_empty_regtest(hub.tip_hash().unwrap(), 1_600_000_000, 1);
+    let second = mine_empty_regtest(first.block_hash(), 1_600_000_600, 2);
+    let wave = [
+        (1, first.block_hash(), &first, None),
+        (2, second.block_hash(), &second, None),
+    ];
+    for &(h, hash, _, _) in &wave {
+        st.record_height(hash, h);
+        st.body.mark_pending(hash);
+        feed.inner.lock().unwrap().inflight.insert(h);
+    }
+    assert_eq!(
+        st.body
+            .expire_stale_pending_if(Duration::ZERO, |_| true)
+            .len(),
+        2
+    );
+    hub.query.set_lookup_taken_hi(Some(2));
+    assert!(!received_tip_idle(&st, &hub));
+    // Pause the actual retry at its queue insert, after the lookup mark fell.
+    let idle = std::thread::scope(|scope| {
+        let queue = hub.query.block_queue.lock().unwrap();
+        scope.spawn(|| {
+            load_fail_rewind_wave(
+                &feed,
+                &hub,
+                &mut LoadAheadState::new(&hub),
+                1,
+                ConfirmRejectClass::Cascade,
+                &wave,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.query.lookup_taken_hi() != Some(0) {
+            assert!(Instant::now() < deadline, "lookup did not rewind");
+            std::thread::yield_now();
+        }
+        assert_eq!(feed.size_snap().1, 0);
+        let (tx, rx) = mpsc::channel();
+        let (st, hub) = (&st, &hub);
+        scope.spawn(move || tx.send(received_tip_idle(st, hub)).ok());
+        let idle = rx.recv_timeout(Duration::from_secs(2));
+        drop(queue);
+        idle
+    });
+    assert_eq!(idle, Ok(false), "a retry owns the bodies outside the queue");
+    assert!(!received_tip_idle(&st, &hub), "both bodies requeued");
+}
+
+#[test]
+fn rpc_tip_read_rechecks_a_reoffer_that_completed_during_the_queue_scan() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::rearm_after_reject;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-scan");
+    hub.ensure_genesis().unwrap();
+    let feed = ConfirmFeed::new();
+    let block = mine_empty_regtest(hub.tip_hash().unwrap(), 1_600_000_000, 1);
+    hub.query.set_lookup_taken_hi(Some(1));
+    // An empty scan and a later empty claim set can straddle a full retry.
+    let idle = feed.tip_read_idle(|| {
+        assert!(!hub.query.block_queue_has_height(1));
+        assert!(rearm_after_reject(
+            &hub,
+            &feed,
+            ConfirmRejectClass::Cascade,
+            &[(1, block.block_hash(), &block)],
+        ));
+        assert!(!hub.query.lookup_already_taken(1));
+        assert_eq!(feed.size_snap().1, 0);
+        true
+    });
+    assert!(hub.query.block_queue_has_height(1));
+    assert!(!idle, "the scan missed the newly queued body");
+    assert!(feed.tip_read_idle(|| true), "a fresh scan can proceed");
+}
+
 fn stop_confirm_engine(feed: &ConfirmFeed, engine: std::thread::JoinHandle<()>) {
     feed.request_stop();
     feed.notify();
@@ -3748,6 +3962,55 @@ fn confirm_engine_spends_the_byte_lead_once() {
         "a refresh does not confirm the next block on the same lead"
     );
     let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// The confirm writer seals the tip its last batches left unsealed once no
+/// batch arrives: after its receive times out, and also while a stream of
+/// control messages keeps that timeout from running out.
+#[test]
+fn confirm_writer_seals_the_tip_when_batches_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    for control_messages in [false, true] {
+        let LeadEngine {
+            dir,
+            hub,
+            feed,
+            engine,
+            rx: _events,
+            ..
+        } = engine_with_blocks("writer-idle-seal", 4, |_| (None, 0, None));
+        let tip = tip_within(&hub, |t| t == Some(4), Duration::from_secs(8));
+        assert_eq!(tip, Some(4));
+        let disk_seal = || {
+            rbitcoin_store::integrity::TipSeal::load(hub.query.store.path())
+                .ok()
+                .flatten()
+                .map(|seal| seal.tip_height)
+        };
+        let done = AtomicBool::new(!control_messages);
+        let sealed = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = hub.query.request_seqsigwit_unpin(u32::MAX);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while disk_seal() != Some(4) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done.store(true, Ordering::Relaxed);
+            disk_seal()
+        });
+        stop_confirm_engine(&feed, engine);
+        assert_eq!(
+            sealed,
+            Some(4),
+            "the idle writer sealed the last batches (control messages: {control_messages})"
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
 }
 
 #[test]
@@ -3887,7 +4150,7 @@ fn lookup_waits_only_when_the_wave_did_nothing() {
 fn write_batch_is_stale_on_height_or_epoch() {
     // Behind tip+1, or claimed before clear. Either one drops the batch.
     use rbitcoin_ibd::ibd::confirm::write_batch_is_stale_plan;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-plan");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-plan");
     hub.ensure_genesis().unwrap();
     let feed = ConfirmFeed::new();
     assert!(
@@ -3907,5 +4170,64 @@ fn write_batch_is_stale_on_height_or_epoch() {
         write_batch_is_stale_plan(&hub, &feed, 1),
         "tip+1 claimed before clear is stale"
     );
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The confirm write hands a finished batch to [`DropThread`] and moves on.
+/// Every value is freed on the other thread, and all of them are gone once
+/// the handle is dropped. One value waits behind the one being freed, and
+/// the hand-off of a third does not return until the first is freed.
+#[test]
+fn a_handed_over_value_is_freed_on_the_drop_thread() {
+    use rbitcoin_ibd::ibd::confirm::DropThread;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    struct Tell {
+        first: bool,
+        handed: Arc<AtomicUsize>,
+        seen: mpsc::Sender<(ThreadId, usize)>,
+    }
+    impl Drop for Tell {
+        fn drop(&mut self) {
+            // The first value holds the drop thread until the second
+            // hand-over returns, which the slot allows. Then it gives the
+            // sender time to hand over a third. A blocked sender cannot be
+            // seen, so that part waits for the return that must not come.
+            for (nth, wait) in [
+                (2, Duration::from_secs(10)),
+                (3, Duration::from_millis(100)),
+            ] {
+                let until = Instant::now() + wait;
+                while self.first
+                    && self.handed.load(Ordering::SeqCst) < nth
+                    && Instant::now() < until
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let handed = self.handed.load(Ordering::SeqCst);
+            let _ = self.seen.send((thread::current().id(), handed));
+        }
+    }
+    let (seen, rx) = mpsc::channel();
+    let handed = Arc::new(AtomicUsize::new(0));
+    let freed = DropThread::spawn();
+    for nth in 1..=3 {
+        freed.free(Tell {
+            first: nth == 1,
+            handed: handed.clone(),
+            seen: seen.clone(),
+        });
+        handed.store(nth, Ordering::SeqCst);
+    }
+    drop(freed);
+    let got: Vec<(ThreadId, usize)> = rx.try_iter().collect();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(id, _)| *id != thread::current().id()));
+    assert_eq!(
+        got[0].1, 2,
+        "while the first was being freed, the second hand-over returned and the third did not"
+    );
 }

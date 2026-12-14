@@ -58,7 +58,7 @@ fn plant_valid_tip_child_from_no_tip_to_connected_headers() {
         Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-tip-child");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-tip-child");
     let mut st = IbdWorkState::new(Vec::new(), None, None);
     rbitcoin_ibd::ibd::path::plant_valid_tip_child(&mut st, &hub);
     assert!(st.ordered.is_empty());
@@ -114,7 +114,6 @@ fn plant_valid_tip_child_from_no_tip_to_connected_headers() {
     assert!(st.ordered_set.contains(&ext.block_hash()));
     assert_eq!(st.height_to_hash.get(&1), Some(&child.block_hash()));
     assert_eq!(st.height_to_hash.get(&2), Some(&ext.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A sibling known only from the header store (no `path_prev` yet) is
@@ -130,7 +129,7 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
         Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-stored-prev");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-stored-prev");
     hub.ensure_genesis().unwrap();
     let mine = |prev: BlockHash, time: u32, height: u32| {
         let mut ss = rbitcoin_consensus::bip34_height_script(height);
@@ -172,7 +171,6 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
     st.hash_height.insert(child.block_hash(), 1);
     rbitcoin_ibd::ibd::path::plant_valid_tip_child(&mut st, &hub);
     assert_eq!(st.height_to_hash.get(&1), Some(&child.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -232,7 +230,7 @@ fn work_path_tips_includes_explore_tips_capped() {
 fn seed_work_path_from_empty_and_genesis_store() {
     use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed");
     // Empty store: tip_hash is None → seed returns immediately.
     let mut st = IbdWorkState::new(Vec::new(), None, None);
     seed_work_path_from_store(&mut st, &hub);
@@ -243,7 +241,6 @@ fn seed_work_path_from_empty_and_genesis_store() {
     seed_work_path_from_store(&mut st2, &hub);
     // Resume path after tip may be empty (no headers beyond tip).
     assert!(!st2.headers_done); // always left open for peer tip
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Stored headers ahead of the tip are the milestone path. A restart
@@ -256,7 +253,7 @@ fn resume_seed_notes_stored_headers_on_the_milestone_path() {
     use rbitcoin_consensus::{Milestone, MilestoneAnchor};
     use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
 
-    let (dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-milestone");
+    let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-milestone");
     hub.ensure_genesis().unwrap();
     let anchor = BlockHash::from_byte_array([0xab; 32]);
     hub.milestone = Milestone {
@@ -315,7 +312,6 @@ fn resume_seed_notes_stored_headers_on_the_milestone_path() {
         Some(anchor.to_byte_array()),
         "noting the queue keeps the restored anchor"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Archive headers ahead of tip so resume seed walks a non-empty path
@@ -332,7 +328,7 @@ fn seed_work_path_archives_ahead_of_tip() {
     use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
     use rbitcoin_query::testutil::commit_class_a_block;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-arch");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-arch");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
 
@@ -412,7 +408,6 @@ fn seed_work_path_archives_ahead_of_tip() {
     let n = st.ordered.len();
     seed_work_path_from_store(&mut st, &hub);
     assert_eq!(st.ordered.len(), n);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Tip on a short loser; heavier sibling headers in the store → rewind
@@ -428,7 +423,7 @@ fn seed_rewinds_tip_to_lca_on_heavier_sibling() {
     };
     use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-sib");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed-sib");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
 
@@ -519,7 +514,6 @@ fn seed_rewinds_tip_to_lca_on_heavier_sibling() {
         tips.contains(&ext.block_hash()) || tips.contains(&win.block_hash()),
         "locator tips must include the winning path"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn path_pin_hub(

@@ -1,3 +1,4 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::address_head::HeadLayout;
 use rbitcoin_store::error::StoreError;
@@ -6,12 +7,6 @@ use rbitcoin_store::spender_table::SpenderTable;
 use rbitcoin_store::tx_table::TxTable;
 
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
-
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("point");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn put_create(txs: &TxTable, txid: [u8; 32], n_out: u32) -> Fk {
     let outs: Vec<_> = (0..n_out)
@@ -33,7 +28,7 @@ fn put_create(txs: &TxTable, txid: [u8; 32], n_out: u32) -> Fk {
 
 #[test]
 fn spend_annotate_sole_multi_and_visit() {
-    let dir = tmp();
+    let dir = tmp("point");
     let layout = HeadLayout::new(rbitcoin_store::address_head::TINY_BITS).unwrap();
     let txs = TxTable::create_with_head_layout(&dir, layout).unwrap();
     let spenders = SpenderTable::create(&dir).unwrap();
@@ -92,7 +87,7 @@ fn spend_annotate_sole_multi_and_visit() {
 
 #[test]
 fn for_each_spender_create_cycle_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("point");
     let layout = HeadLayout::new(rbitcoin_store::address_head::TINY_BITS).unwrap();
     let txs = TxTable::create_with_head_layout(&dir, layout).unwrap();
     let spenders = SpenderTable::create(&dir).unwrap();

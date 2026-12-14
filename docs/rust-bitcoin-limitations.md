@@ -61,7 +61,7 @@ Core, **fix the engine** before commit.
 | RB-006 | PoW formula | Compact target / retarget multiply-and-clamp lives in rust-bitcoin and matches Core | `CompactTarget::from_next_work_required` via `next_work_bits`. We do not reimplement that math | `header.rs`; [consensus-tests H7](./consensus-tests.md) | delegated | The *scheduler* around the formula is RB-018, not this row |
 | RB-007 | BIP331 / package wire types | Package relay messages are not in the crate yet | No private stand-in. Track in COMPAT until upstream has types | `COMPAT.md` | open | Quality **Q-48** |
 | RB-008 | Script engine | The only verifier is `consensus::verify_script`, and it is `libbitcoinconsensus` behind the `bitcoinconsensus` feature | In-tree pure-Rust `rbitcoin-consensus::script`. Workspace must not resolve `bitcoinconsensus` | `architecture.md` | mitigated (by design) | Core corpora all-rows-pass. Not an upstream request |
-| RB-009 | txid / weight / BIP143 midstates | `compute_txid`, `compute_wtxid`, and `weight` each encode the transaction again. A `SighashCache` rewalks prevouts, sequences, and outputs | `TxPrecompute` one pass at lookup; load and script jobs reuse it. rust-bitcoin stays the unit oracle for the standard six ECDSA types | `rbitcoin-consensus/src/tx_precompute.rs`; `script::crypto::bip143_*` | mitigated | Performance. SHA-NI is already in `bitcoin_hashes` 0.14; do not add `sha2` for that. `uses_segwit_serialization` is private, so the BIP144-vs-legacy choice is copied |
+| RB-009 | txid / weight / BIP143 midstates | `compute_txid`, `compute_wtxid`, and `weight` each encode the transaction again. A `SighashCache` rewalks prevouts, sequences, and outputs | `TxPrecompute` one pass at lookup; load and script jobs reuse it. rust-bitcoin stays the unit oracle for the standard six ECDSA types | `rbitcoin-consensus/src/tx_precompute.rs`; `script::crypto::bip143_*` | mitigated | Performance. `bitcoin_hashes` 0.14 has SHA-NI on x86 and no AArch64 path (RB-024). Do not add `sha2` for that. `uses_segwit_serialization` is private, so the BIP144-vs-legacy choice is copied |
 | RB-010 | Tapscript sighash cost | `taproot_signature_hash` hashes the annex on every call, and the caller rebuilds the tapleaf. A cache per input rehashes spent amounts and scriptPubKeys, and it wants owned `TxOut`s. Digests match ours | `crypto::tap_signature_hash` encodes the BIP341 message from borrowed prevout scripts (`leaf` absent is key path, ext flag 0; `Some` is script path). `TapscriptExecData` caches tapleaf, annex, and `SIGHASH_SINGLE` once per input. `TapSpentHashes` caches spent outputs once per tx | `script/mod.rs` `crypto::tap_signature_hash`; `script/p2tr.rs` `verify_key_path`, `verify_script_path` | mitigated | Performance. Oracle `tapscript_sighash_matches_rust_bitcoin_on_every_hash_type` compares script path and key path |
 | RB-011 | Segwit flag 0 | Marker plus flag `0x00` is Core's 10-byte empty transaction (no inputs, no outputs). `Transaction::consensus_decode` returns `UnsupportedSegwitFlag(0)` | `decode_flag_zero_tx` accepts those 10 bytes, then consensus rejects the tx | `rbitcoin-consensus/src/tx_precompute.rs` `decode_flag_zero_tx`; `store/block_wire.rs` | mitigated | The tx is invalid. The block must still decode so connect can reject it the way Core does |
 | RB-012 | Merkle mutation | `merkle_tree::calculate_root` duplicates an odd tail and returns only the root. Core also returns the CVE-2012-2459 mutation bit | `merkle_root_mutated` sets the bit when a level pairs two equal hashes, before odd-padding | `rbitcoin-primitives/src/merkle.rs`; consensus `merkle_root_bytes` | mitigated | `PartialMerkleTree` is the BIP37 merkleblock, not an Electrum sibling list. That branch is `merkle_branch` |
@@ -76,6 +76,7 @@ Core, **fix the engine** before commit.
 | RB-021 | `merkleblock` bit vector | `PartialMerkleTree::consensus_decode` reads a flag-byte compact-size capped at 4_000_000, then allocates `vec![false; n * 8]` before reading those bytes. At the cap that is 32 MB of bools. This node never asks for or handles a merkle block | The command is `Unknown` before `consensus_decode`. An unrecognized command stays `Unknown` | `net/src/codec.rs` `decode_cmd_payload` | mitigated | `short_merkleblock_is_unknown_without_decoding`. Esplora still builds a `MerkleBlock` itself for `/tx/:txid/merkleblock-proof`. Fixed on `master` (`ByteVecDecoder` reserves as bytes arrive; the bit vector is built from bytes read). Not filed. 0.32.102 still allocates first |
 | RB-022 | Taproot tweak scalar | `TapTweakHash::to_scalar` panics when the 32 bytes are at or above the curve order. Core's tweak-add returns 0 | `Scalar::from_be_bytes`; out of range is a commitment failure | `script/p2tr.rs` `output_key_matches_tweak` | mitigated | `tweak_at_or_above_order_is_not_a_commitment`. 0.32.102 still `expect`s |
 | RB-023 | `version` `user_agent` length | `VersionMessage::consensus_decode` decodes `user_agent: String` via `Vec<u8>` up to `MAX_VEC_SIZE` (4_000_000) instead of Core's `LIMITED_STRING(..., MAX_SUBVERSION_LENGTH)` (256 bytes). An inbound peer could finish handshake with a multi-MiB `subver` retained for the session lifetime | Allocation-free compact-size check at wire offset 80 in `try_decode` rejects `user_agent` length past `MAX_SUBVERSION_LENGTH` (256) as `MessageTooLarge` before `consensus_decode` allocates, disconnecting during handshake; redundant `version` frames after the initial `version` are logged and ignored before decode, matching Core. `encode_v2_contents` enforces the same outbound cap | `net/src/codec.rs` `version_user_agent_too_large`; `rbitcoin-primitives/src/lib.rs` `MAX_SUBVERSION_LENGTH` | mitigated | `version_user_agent_cap_journey`, `version_user_agent_rejects_oversize_before_allocating`, and `redundant_oversize_version_is_ignored_without_disconnecting`. Not filed. 0.32.102 still leaves `VersionMessage::user_agent` uncapped |
+| RB-024 | SHA-256 on AArch64 | `bitcoin_hashes` 0.14 compresses on the CPU's SHA instructions on x86 only. An AArch64 CPU with the SHA2 extension runs the portable code | `rbitcoin_primitives::sha256` compresses on the SHA2 extension when a little-endian AArch64 CPU has it and calls `bitcoin_hashes` on every other CPU. The one-pass ids, merkle nodes, the `tx.head` key, the Signet merkle root, and the v1 checksum hash through it | `rbitcoin-primitives/src/sha256.rs` | mitigated | Performance. `sha256_matches_bitcoin_hashes_at_every_length_and_split` compares the two. Hashes inside rust-bitcoin (`block_hash`, `SighashCache`) still run the portable code on AArch64. Not checked against rust-bitcoin `master` |
 
 ## Upstream queue
 
@@ -236,6 +237,10 @@ untrusted blocks the way Core does will, if it uses the obvious helper.
   pull-based decoder (`UnsupportedSegwitFlag` at the `SegwitFlag` state).
   Block parsers then fail the block before the consensus check that
   rejects an input-less transaction.
+  rust-bitcoin encodes an empty vin with the marker and flag 1. That form
+  is 12 bytes only when vout is empty too; with outputs both encodings are
+  longer. `wire::encode_tx` writes Core's legacy encoding for RPC output,
+  which is 10 bytes only for that null tx.
   **Ask:** decode flag 0 as that 10-byte transaction. Encoding can keep
   refusing to emit flag 0. **Title:** "Decode segwit flag 0 as Core's
   empty transaction."
@@ -358,8 +363,16 @@ not hash the same transaction once per input and once per signature opcode.
   and document that one cache must be reused across inputs.
   **Title:** "taproot_signature_hash rehashes the annex on every opcode."
 
-Neither item is a reason to reimplement `sha2`. `bitcoin_hashes` 0.14
-already has SHA-NI.
+- **RB-024. No SHA-256 on the AArch64 SHA2 extension.**
+  `sha256::HashEngine` picks SHA-NI at run time on x86 and has no AArch64
+  branch, so an ARM node whose CPU has the extension hashes in portable
+  code. Compared against 0.14.101 only. Check `master` before filing.
+  **Ask:** the same run-time choice on `aarch64` behind
+  `is_aarch64_feature_detected!("sha2")`.
+  **Title:** "sha256: use the AArch64 SHA2 extension when the CPU has it."
+
+None of these is a reason to add `sha2`. `bitcoin_hashes` 0.14 already has
+SHA-NI on x86, and RB-024 covers little-endian AArch64 in tree.
 
 ### Missing API worth requesting
 

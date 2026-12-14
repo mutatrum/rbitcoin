@@ -1,14 +1,9 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::hashhead::{initial_slots_for, HashHead, HeadScale};
 use rbitcoin_store::header_table::*;
-
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("header");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn sample(hash: [u8; 32]) -> HeaderRecord {
     HeaderRecord {
@@ -30,7 +25,7 @@ fn sample(hash: [u8; 32]) -> HeaderRecord {
 /// about log2(n) generations instead of n / 56.
 #[test]
 fn each_header_head_roll_doubles_the_generation() {
-    let dir = tmp();
+    let dir = tmp("header");
     let head = HeaderHead::create(dir.join("header.head"), HeadScale::Tiny).unwrap();
     let entries: Vec<([u8; 32], Fk)> = (1..=3_000u64)
         .map(|i| {
@@ -57,7 +52,7 @@ fn each_header_head_roll_doubles_the_generation() {
 
 #[test]
 fn header_put_get_by_hash_open_flush() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let h1 = [1u8; 32];
     let h2 = [2u8; 32];
@@ -108,7 +103,7 @@ fn header_flush_holds_put_lock_until_its_flushes_finish() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    let dir = tmp();
+    let dir = tmp("header");
     let t = Arc::new(HeaderTable::create_tiny(&dir).unwrap());
     t.ensure(&sample([1u8; 32])).unwrap();
     let hold = Arc::new(TipFlushHold::new(true));
@@ -160,7 +155,7 @@ fn linked_child(parent: &HeaderRecord, parent_fk: Fk, salt: u32) -> HeaderRecord
 
 #[test]
 fn ensure_batch_linked_headers_roundtrip() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let g = sample([0x10; 32]);
     let a = linked_child(&g, Fk(1), 1);
@@ -182,7 +177,7 @@ fn ensure_batch_linked_headers_roundtrip() {
 /// finds no row, drops the flag, and takes that header again at fk 1.
 #[test]
 fn a_failed_first_append_leaves_an_empty_flag_and_no_row() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     // The header sync before the flag passes; the row data sync fails.
     rbitcoin_store::io_handle::arm_fail_sync_after(t.body.io_handle(), 1, 1);
@@ -210,7 +205,7 @@ fn a_failed_first_append_leaves_an_empty_flag_and_no_row() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn the_first_header_append_syncs_the_body_before_its_flag() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     rbitcoin_store::file::arm_fsync_dir_trace();
     t.ensure(&sample([0x97; 32])).unwrap();
@@ -224,38 +219,13 @@ fn the_first_header_append_syncs_the_body_before_its_flag() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only the first header append arms `guard/header.body`. A later append
-/// writes its rows past the end, syncs, then publishes the length, so it
-/// arms nothing.
-#[cfg(debug_assertions)]
-#[test]
-fn a_header_append_after_the_first_arms_no_mark() {
-    use rbitcoin_store::page_guard::{arm_store_mark_trace, take_armed_store_marks};
-    let mark = rbitcoin_store::page_guard::HEADER_BODY_MARK.to_string();
-    let dir = tmp();
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    arm_store_mark_trace();
-    t.ensure(&sample([0x92; 32])).unwrap();
-    let first = take_armed_store_marks();
-    assert!(
-        first.contains(&mark),
-        "the first append armed no flag: {first:?}"
-    );
-    arm_store_mark_trace();
-    t.ensure(&sample([0x93; 32])).unwrap();
-    let later = take_armed_store_marks();
-    assert!(!later.contains(&mark), "a later append armed {later:?}");
-    assert!(!dir.join(&mark).exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A failed length flush may leave the new body length durable. The table
 /// refuses later header puts until reopen with its own error, so no retry
 /// rewrites rows below that length. Reopen indexes the row the length names.
 #[cfg(debug_assertions)]
 #[test]
 fn a_failed_length_flush_refuses_header_puts_until_reopen() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0x94; 32])).unwrap();
     rbitcoin_store::io_handle::arm_fail_flush(t.body.io_handle(), 1);
@@ -287,7 +257,7 @@ fn a_failed_length_flush_refuses_header_puts_until_reopen() {
 /// the head does not name is indexed even when a higher one is.
 #[test]
 fn open_indexes_an_unnamed_row_below_a_named_one() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0xA1; 32])).unwrap();
     let (b, c) = (sample([0xA2; 32]), sample([0xA3; 32]));
@@ -322,7 +292,7 @@ fn open_indexes_an_unnamed_row_below_a_named_one() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_failure_past_the_first_chunk_keeps_that_chunk_named() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let recs: Vec<HeaderRecord> = (0..4_001u32)
         .map(|i| {
@@ -353,7 +323,7 @@ fn a_failure_past_the_first_chunk_keeps_that_chunk_named() {
 /// until reopen, which indexes the row.
 #[test]
 fn a_failed_head_insert_refuses_header_puts_until_reopen() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0xB1; 32])).unwrap();
     // A directory where the head mark goes: the head insert cannot arm.
@@ -375,7 +345,7 @@ fn a_failed_head_insert_refuses_header_puts_until_reopen() {
 
 #[test]
 fn ensure_batch_duplicate_hash_is_one_row() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let g = sample([0x21; 32]);
     let fks = t.ensure_batch(&[g.clone(), g.clone()]).unwrap();
@@ -389,7 +359,7 @@ fn ensure_batch_duplicate_hash_is_one_row() {
 
 #[test]
 fn ensure_batch_false_parent_writes_nothing() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let g = sample([0x31; 32]);
     let a = linked_child(&g, Fk(1), 1);
@@ -407,7 +377,7 @@ fn ensure_batch_false_parent_writes_nothing() {
 
 #[test]
 fn ensure_batch_parent_in_batch_assigns_prev_fk() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let g = sample([0x41; 32]);
     let a = linked_child(&g, Fk(1), 7);
@@ -423,7 +393,7 @@ fn ensure_batch_parent_in_batch_assigns_prev_fk() {
 /// false child edge that resume walks as "headers past tip".
 #[test]
 fn ensure_rejects_duplicate_hash_with_divergent_prev_and_false_parent_edge() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
 
     // G (null prev, synthetic hash) → A → B → C (real linked hashes).
@@ -479,7 +449,7 @@ fn ensure_rejects_duplicate_hash_with_divergent_prev_and_false_parent_edge() {
 
 #[test]
 fn body_scan_stops_at_the_callers_count_and_bits_match_rows() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let bits = [0x207f_ffff, 0x1e0f_ffff, 0x1d00_ffff];
     for (i, b) in bits.into_iter().enumerate() {
@@ -501,7 +471,7 @@ fn body_scan_stops_at_the_callers_count_and_bits_match_rows() {
 
 #[test]
 fn header_head_rolls_generation_when_gen0_is_full() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let mut hashes = Vec::new();
     for i in 0u32..80 {
@@ -526,7 +496,7 @@ fn header_head_rolls_generation_when_gen0_is_full() {
 
 #[test]
 fn ensure_batch_rolls_generation_when_gen0_is_full() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let recs: Vec<HeaderRecord> = (0u32..80)
         .map(|i| {
@@ -556,7 +526,7 @@ fn ensure_batch_rolls_generation_when_gen0_is_full() {
 
 #[test]
 fn header_head_open_grows_undersized_single_gen() {
-    let dir = tmp();
+    let dir = tmp("header");
     let hashes: Vec<[u8; 32]> = (0u32..5)
         .map(|i| {
             let mut h = [0u8; 32];
@@ -618,14 +588,14 @@ fn header_head_open_grows_undersized_single_gen() {
 
 #[test]
 fn header_head_empty_target_sized_gen0_with_body_is_layout_refuse() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0x44; 32])).unwrap();
     t.flush().unwrap();
     drop(t);
     std::fs::remove_file(dir.join("header.head")).unwrap();
     let slots = initial_slots_for(HeadScale::Tiny);
-    let staging = tmp();
+    let staging = tmp("header");
     let h = HashHead::create_with_slots(staging.join("header.head"), slots).unwrap();
     h.flush().unwrap();
     drop(h);
@@ -648,7 +618,7 @@ fn header_head_empty_target_sized_gen0_with_body_is_layout_refuse() {
 
 #[test]
 fn header_head_directory_is_layout_refuse() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     drop(t);
     let head = dir.join("header.head");
@@ -671,7 +641,7 @@ fn header_head_directory_is_layout_refuse() {
 
 #[test]
 fn ensure_same_hash_twice_is_idempotent() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let h = sample([7u8; 32]);
     let fk1 = t.ensure(&h).unwrap();
@@ -721,7 +691,7 @@ fn header_record_roundtrip_is_88_bytes() {
 
 #[test]
 fn rewrite_v24_header_body_strips_size_weight() {
-    let dir = tmp();
+    let dir = tmp("header");
     let rec = sample([0x11; 32]);
     {
         let body = TableFile::create(dir.join("header.body"), TableKind::Header).unwrap();
@@ -749,7 +719,7 @@ fn rewrite_v24_header_body_strips_size_weight() {
 
 #[test]
 fn header_head_occupied_sums_base_and_gen() {
-    let dir = tmp();
+    let dir = tmp("header");
     assert_eq!(header_head_occupied(&dir).unwrap(), 0);
     {
         let h = HashHead::create_with_slots(dir.join("header.head"), 64).unwrap();
@@ -771,7 +741,7 @@ fn header_head_occupied_sums_base_and_gen() {
 
 #[test]
 fn rewrite_v24_already_88_is_nop() {
-    let dir = tmp();
+    let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0x22; 32])).unwrap();
     t.flush().unwrap();
@@ -785,7 +755,7 @@ fn rewrite_v24_already_88_is_nop() {
 /// 11×96 B is the same byte length as 12×88 B. Occupied 11 must strip.
 #[test]
 fn rewrite_v24_ambiguous_96_strips_each_row() {
-    let dir = tmp();
+    let dir = tmp("header");
     let n = 11u64;
     let recs: Vec<HeaderRecord> = (0..n).map(|i| sample([0xA0 + i as u8; 32])).collect();
     {
@@ -821,7 +791,7 @@ fn rewrite_v24_ambiguous_96_strips_each_row() {
 /// 12×88 B is the same byte length as 11×96 B. Occupied 12 must not strip.
 #[test]
 fn rewrite_v24_ambiguous_88_stays() {
-    let dir = tmp();
+    let dir = tmp("header");
     let n = 12u64;
     let recs: Vec<HeaderRecord> = (0..n).map(|i| sample([0xB0 + i as u8; 32])).collect();
     {

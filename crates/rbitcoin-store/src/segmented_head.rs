@@ -92,6 +92,13 @@ pub struct SegmentedTxHead {
     pub write: Mutex<()>,
     /// Background seal of the previous open segment (not joined on insert).
     pub seal_rx: Mutex<Option<Receiver<Result<SealPublish, StoreError>>>>,
+    /// An insert moved the open tail's count past the one in `meta`. The
+    /// next roll, seal publish, flush, or drop writes it. A segment's first
+    /// insert writes it at once.
+    meta_dirty: AtomicBool,
+    /// The open tail holds rows that `meta` still counts as 0: the write for
+    /// its first rows has not succeeded. The next insert retries it.
+    tail_unnamed: AtomicBool,
 }
 
 #[cfg(debug_assertions)]
@@ -131,6 +138,8 @@ impl SegmentedTxHead {
             next_file_id: AtomicU32::new(0),
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
+            tail_unnamed: AtomicBool::new(false),
         })
     }
 
@@ -145,7 +154,14 @@ impl SegmentedTxHead {
         for d in descs {
             let path = segment_head_path(&dir, d.file_id);
             let sealed = d.flags & FLAG_SEALED != 0;
-            let tagged = sealed || d.flags & FLAG_TAGGED != 0;
+            #[allow(clippy::needless_bool)]
+            let tagged = if sealed {
+                true
+            } else if d.flags & FLAG_TAGGED != 0 {
+                true
+            } else {
+                false
+            };
             let mlt_present = d.flags & FLAG_MLT != 0;
             let (head, pack) = if sealed {
                 if !TxHeadMphf::exists(&path) {
@@ -291,6 +307,8 @@ impl SegmentedTxHead {
             max_keys,
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
+            tail_unnamed: AtomicBool::new(false),
         })
     }
 
@@ -331,8 +349,8 @@ impl SegmentedTxHead {
 
     /// First fk of the oldest unsealed segment. Probes read every row at or
     /// above it from open-address slot pages, which a power loss can leave
-    /// with holes under a synced `meta` count: insert syncs `meta` but not
-    /// the pages. A roll syncs the pages it closes, but a hole already in
+    /// with holes under a synced `meta` count: `meta` syncs apart from the
+    /// pages. A roll syncs the pages it closes, but a hole already in
     /// them stays there until that segment's seal publishes, and the open tail
     /// and the in-flight seal are both unsealed. A seal rebuilds its rows from
     /// `txid.body` and syncs its files before `meta` names it sealed, so rows
@@ -551,7 +569,10 @@ impl SegmentedTxHead {
                     return Err(StoreError::Corrupt("tx.head insert fk before segment"));
                 }
                 let rel = fk.0 - first_fk + 1;
-                if rel == 0 || rel > u32::MAX as u64 {
+                if rel == 0 {
+                    return Err(StoreError::Corrupt("tx.head relative fk overflow"));
+                }
+                if rel > u32::MAX as u64 {
                     return Err(StoreError::Corrupt("tx.head relative fk overflow"));
                 }
                 max_rel = max_rel.max(rel);
@@ -562,13 +583,23 @@ impl SegmentedTxHead {
                 .ok_or(StoreError::Corrupt("tx.head insert: open missing OA"))?
                 .insert_many_in_place(batch)?;
             last.count.fetch_max(max_rel, Ordering::Relaxed);
+            self.meta_dirty.store(true, Ordering::Relaxed);
+            if count == 0 {
+                self.tail_unnamed.store(true, Ordering::Relaxed);
+            }
+            if self.tail_unnamed.load(Ordering::Relaxed) {
+                // A segment's first rows are named at once, so a tail that
+                // holds rows never reopens at count 0: open rebuilds a tail,
+                // not a head that looks empty. A write that fails is owed
+                // by the next insert, which is this batch's retry.
+                self.persist_meta_locked()?;
+            }
             i += take;
 
             if max_rel >= self.max_keys {
                 self.roll_tail_background_locked(collect.clone())?;
             }
         }
-        self.persist_meta_locked()?;
         Ok(())
     }
 }
@@ -852,13 +883,33 @@ impl SegmentedTxHead {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
+        let (held, snapshot) = self.flush_parts();
+        snapshot.and(held)
+    }
+
+    /// [`Self::flush`] for store open after a tail rebuild. The rebuilt
+    /// slots are in RAM, and the next open rebuilds them again without a
+    /// snapshot, so a snapshot that cannot be written (a full disk) is a
+    /// warning. The seal wait and the meta persist still fail open.
+    pub fn flush_after_rebuild(&self) -> Result<(), StoreError> {
+        let (held, snapshot) = self.flush_parts();
+        if let Err(e) = snapshot {
+            rbitcoin_log::warn!("store: tx.head snapshot after open rebuild failed: {e}");
+        }
+        held
+    }
+
+    /// `(seal wait and meta persist, snapshot)`. A seal error still leaves
+    /// the open tables on disk, so it does not skip the snapshot. A failed
+    /// snapshot skips the meta persist and leaves the previous image; open
+    /// trusts that image only when its generation is the persisted count.
+    fn flush_parts(&self) -> (Result<(), StoreError>, Result<(), StoreError>) {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        // A seal error still leaves the open tables on disk. Returning
-        // first would skip the snapshot.
         let seal = self.wait_seal_locked();
-        self.snapshot_open_heads_locked()?;
-        let meta = self.persist_meta_locked();
-        seal.and(meta)
+        if let Err(e) = self.snapshot_open_heads_locked() {
+            return (seal, Err(e));
+        }
+        (seal.and(self.persist_meta_locked()), Ok(()))
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {
@@ -868,7 +919,9 @@ impl SegmentedTxHead {
     /// `Some(first_fk)` when the open tail's slots were not loaded from a
     /// snapshot whose generation equals its meta count. Clears that count
     /// and deletes the untrusted image, so a later snapshot names only rows
-    /// this process stores. Call before any insert in this process.
+    /// this process stores. A count of 0 has no rows to rebuild and is
+    /// `None`, with its image deleted too. Call before any insert in this
+    /// process.
     #[doc(hidden)]
     pub fn open_tail_rebuild_from(&self) -> Result<Option<u64>, StoreError> {
         let segs = self.segments_snapshot();
@@ -879,16 +932,19 @@ impl SegmentedTxHead {
             return Ok(None);
         }
         let count = tail.count.load(Ordering::Relaxed);
-        match tail.loaded_generation {
-            Some(g) if g == count => return Ok(None),
-            _ if count == 0 => return Ok(None),
-            _ => {}
+        if tail.loaded_generation == Some(count) {
+            return Ok(None);
         }
+        // Left on disk, the image's generation could equal a count `meta`
+        // gets later.
         let path = segment_head_path(&self.dir, tail.file_id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::io(&path, e)),
+        }
+        if count == 0 {
+            return Ok(None);
         }
         tail.count.store(0, Ordering::Relaxed);
         Ok(Some(tail.first_fk))
@@ -951,10 +1007,12 @@ impl SegmentedTxHead {
             let mut new_list = (**guard).clone();
 
             if let Some(last) = new_list.last() {
-                if !last.sealed && last.count.load(Ordering::Relaxed) == 0 {
-                    let fid = last.file_id;
-                    new_list.pop();
-                    let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
+                if !last.sealed {
+                    if last.count.load(Ordering::Relaxed) == 0 {
+                        let fid = last.file_id;
+                        new_list.pop();
+                        let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
+                    }
                 }
             }
             new_list.push(seg);
@@ -1280,7 +1338,10 @@ impl SegmentedTxHead {
                 )
             })
             .collect();
-        write_meta(&self.dir, self.layout.bits, &descs)
+        write_meta(&self.dir, self.layout.bits, &descs)?;
+        self.meta_dirty.store(false, Ordering::Relaxed);
+        self.tail_unnamed.store(false, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -1290,12 +1351,22 @@ impl Drop for SegmentedTxHead {
         let _ = self.wait_seal_locked();
         if let Err(e) = self.snapshot_open_heads_locked() {
             rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+            // As in `flush_parts`. A newer count beside the image that
+            // write kept would only stop open trusting it.
+            return;
+        }
+        // The snapshot's generation is the tail's count, and open trusts it
+        // only beside a `meta` that holds the same count.
+        if self.meta_dirty.load(Ordering::Relaxed) {
+            if let Err(e) = self.persist_meta_locked() {
+                rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
+            }
         }
     }
 }
 
-/// Snapshot whose footer generation equals `count`. Missing, generation 0
-/// (when `count` is not 0), a short image, or a read error is `None`.
+/// Snapshot whose footer generation equals `count`. Missing, generation 0,
+/// a short image, or a read error is `None`.
 fn load_trusted_snapshot(
     path: &Path,
     layout: HeadLayout,
@@ -1313,7 +1384,9 @@ fn load_trusted_snapshot(
     if image.layout().bits != layout.bits {
         return Err(StoreError::Corrupt("tx.head segment layout mismatch"));
     }
-    if image.generation() != count {
+    // A count of 0 can sit beside the torn image of a tail that held rows,
+    // when that segment's first `meta` write failed.
+    if image.generation() == 0 || image.generation() != count {
         return Ok(None);
     }
     Ok(image.load().map_or_else(|e| ignored_snapshot(&e), Some))
@@ -1361,18 +1434,37 @@ pub fn build_seal_publish(
     mut pairs: Vec<(u64, u32)>,
 ) -> Result<SealPublish, StoreError> {
     let raw_n = pairs.len();
-    let grouped = crate::tx_head_mphf::group_assigned_pairs(&mut pairs)?;
+    let crate::tx_head_mphf::AssignedKeys {
+        keys,
+        values,
+        mlt,
+        modulus,
+    } = crate::tx_head_mphf::group_assigned_pairs(&mut pairs)?;
     drop(pairs);
-    let unique_n = grouped.keys.len();
+    let unique_n = keys.len();
     rbitcoin_log::info!(
         "store: tx.head seal begin file_id={file_id} first_fk={first_fk} count={count} \
          fuse_keys_raw={raw_n} fuse_keys_unique={unique_n}"
     );
     let t0 = Instant::now();
-    let fuse = SealedFuse8::build(&grouped.keys)?;
+    let pack = TxHeadMphf::write_parts(
+        &segment_head_path(dir, file_id),
+        &keys,
+        &values,
+        &mlt,
+        modulus,
+    )?;
+    drop(values);
+    drop(mlt);
+    let fuse = SealedFuse8::build(&keys)?;
+    drop(keys);
     let fuse_bytes = fuse.fingerprint_bytes();
     fuse.write_to(&segment_fuse_path(dir, file_id))?;
-    let pack = TxHeadMphf::write_grouped(segment_head_path(dir, file_id), grouped)?;
+    drop(fuse);
+    // The sidecar syncs ran before `.fuse8` existed. Sealed meta must not
+    // outlive the filter name.
+    let root = head_root(dir);
+    crate::file::fsync_parent_dir(&root).map_err(|e| StoreError::io(&root, e))?;
     rbitcoin_log::info!(
         "store: tx.head seal done file_id={file_id} count={count} fuse_keys_unique={unique_n} \
          fuse_bytes={fuse_bytes} duration_ms={}",

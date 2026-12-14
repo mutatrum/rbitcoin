@@ -33,7 +33,9 @@ fn op_true_signet_block_meets_pow_and_challenge() {
         genesis.header.bits,
         ScriptBuf::from_bytes(vec![0x51]),
         vec![],
+        0x2000_0000,
     );
+    assert_eq!(block.header.version.to_consensus(), 0x2000_0000);
     let target = Target::from_compact(block.header.bits);
     assert!(block.header.validate_pow(target).is_ok());
     rbitcoin_consensus::signet::validate_signet_block_solution(&block, Script::from_bytes(&[0x51]))
@@ -87,6 +89,7 @@ fn regtest_grind_past_one_nonce_span_is_an_error() {
         ScriptBuf::new(),
         vec![],
         hard,
+        4,
     )
     .expect_err("one nonce span cannot meet 0x1b7fffff");
     assert_eq!(err, "regtest pow grind exhausted");
@@ -98,9 +101,11 @@ fn regtest_grind_past_one_nonce_span_is_an_error() {
         ScriptBuf::new(),
         vec![],
         easy,
+        0x3000_0000,
     )
     .expect("0x200fffff fits one nonce span");
     assert_eq!(block.header.bits, easy);
+    assert_eq!(block.header.version.to_consensus(), 0x3000_0000);
     assert!(block
         .header
         .validate_pow(Target::from_compact(easy))

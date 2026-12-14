@@ -1,15 +1,11 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::txid_body::*;
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("txid-body");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 #[test]
 fn append_and_get_roundtrip() {
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     assert_eq!(t.count(), 0);
     let a = [1u8; 32];
@@ -31,7 +27,7 @@ fn append_and_get_roundtrip() {
 #[test]
 fn page_grouped_on_pool_session_pushes_sqes() {
     use rbitcoin_store::uring_session::{SessionKind, UringSession};
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     let a = [0x11u8; 32];
     let b = [0x22u8; 32];
@@ -50,7 +46,7 @@ fn page_grouped_on_pool_session_pushes_sqes() {
 #[test]
 fn page_grouped_poisoned_held_session_is_fail_closed() {
     use rbitcoin_store::uring_session::{SessionKind, UringSession};
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     let a = [0x11u8; 32];
     t.append_batch(0, &[a]).unwrap();
@@ -78,7 +74,7 @@ fn entry_offset_layout() {
 
 #[test]
 fn truncate_get_many_logical_and_errors() {
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     let a = [0xAAu8; 32];
     let b = [0xBBu8; 32];
@@ -113,7 +109,7 @@ fn truncate_get_many_logical_and_errors() {
 /// issues ≤1 bulk read per OS page touched.
 #[test]
 fn get_many_page_grouped_matches_serial_and_caps_pages() {
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     // 300 entries → spans multiple 128-entry pages.
     let mut all = Vec::with_capacity(300);
@@ -155,7 +151,7 @@ fn get_many_page_grouped_matches_serial_and_caps_pages() {
 
 #[test]
 fn get_range_typed_rows_and_past_count() {
-    let dir = tmp();
+    let dir = tmp("txid-body");
     let t = TxidBody::create(&dir).unwrap();
     let a = [0x31u8; 32];
     let b = [0x32u8; 32];

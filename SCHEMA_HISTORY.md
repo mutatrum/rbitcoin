@@ -14,7 +14,7 @@ Versions below are listed **newest → oldest** after the summary table.
 | Version | Headline change | Still in current tree as… |
 |--------:|-----------------|---------------------------|
 | **31** | A page-guard mark may exist under `store/guard/`. No table rewrite. Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | **Current** |
-| **30** | `spent.delta/` records every spend: segments of page records, a directory base plus a log, and a commit. `spent.body` is sparse; only a fold writes it. Open adopts a 29 `spent.body` and page log as the first delta generation. A 29 binary refuses 30 `meta`. | superseded by 31 |
+| **30** | `spent.delta/` records every spend: segments of page records, a directory base plus a log, and a commit. `spent.body` is sparse; only a fold writes it. Open adopts a 29 `spent.body` as the first delta generation; no release wrote a page log, and a committed leftover is refused rather than dropped. A 29 binary refuses 30 `meta`. | superseded by 31 |
 | **29** | Each `spend.pages` record names the generation file that holds that image. An unchanged page stays in the older file. A 28 binary would read every offset as the newest file, so it refuses 29 `meta`. Open rewrites 22–28 `meta` to 29. | superseded by 30 |
 | **28** | `meta` only. A 27 binary does not read `spend.pages` and would hide spends it wrote into `spent.body` under a live log, so it refuses 28 `meta`. A 28 binary rewrote 22–27 `meta` to 28. | Prior |
 | **27** | `meta` only. A pruned witness stem can be a header while creates remain. A 26 binary would truncate that chain, so it refuses 27 `meta`. Open rewrites 22–26 `meta` to 27, pruned or not. | Prior |
@@ -51,7 +51,7 @@ No table changes shape. 31 means a page-guard mark may exist under `store/guard/
 
 ## v30 (spend delta overlay)
 
-Every spend slot is a note in `spent.delta/`: `seg.<id>` holds page records in 16 MiB segments, `idx.<id>` a 12-byte entry per body page and `log.<id>` one checksummed batch per generation since, and `commit` names the snapshot, the active segment, lifetime write counters, and a ring of recent generations with their sealed tips. Class A writes no `spent.body` bytes, so the file is sparse; old segments fold into it, and a page no fold wrote reads zero. Open reads a 29 `spent.body` once to take its pages as folded, publishes them and a committed 29 `spend.pages` log as the delta's first generation, and removes the 29 files. The `spent.body` 8-byte slot layout and `create.loc` offsets do not change.
+Every spend slot is a note in `spent.delta/`: `seg.<id>` holds page records in 16 MiB segments, `idx.<id>` a 12-byte entry per body page and `log.<id>` one checksummed batch per generation since, and `commit` names the snapshot, the active segment, lifetime write counters, and a ring of recent generations with their sealed tips. Class A writes no `spent.body` bytes, so the file is sparse; old segments fold into it, and a page no fold wrote reads zero. Open reads a 29 `spent.body` once to take its pages as folded and publishes them as the delta's first generation. A committed leftover 29 `spend.pages` log is refused (open once with 0.10 to adopt it); uncommitted images are removed without being read. The `spent.body` 8-byte slot layout and `create.loc` offsets do not change.
 
 ## v29 (page image stays in its generation file)
 

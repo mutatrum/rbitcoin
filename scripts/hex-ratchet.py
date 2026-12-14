@@ -15,8 +15,8 @@ Not counted:
   use. A `const _` assertion names nothing, so its literals are uses.
 
 Files, comments, strings, and `#[cfg(test)]` items skip as in the unwrap
-ratchet: rbitcoin-test, rbitcoin-bench, tests/, benches/, *tests.rs. A
-constant there does not name a value either.
+ratchet: rbitcoin-test, rbitcoin-bench, tests/, benches/, `tests.rs`,
+`*_tests.rs`. A constant there does not name a value either.
 
 lint/hex-baseline.txt is sorted `path<TAB>count` lines for counts above
 zero. A file above its line, a positive file with no line, or a line that
@@ -122,7 +122,7 @@ def production_lines(root: str, ratchet) -> dict[str, list[str]]:
         if len(parts) > 1 and parts[1] in ratchet.SKIP_CRATES:
             continue
         for name in sorted(filenames):
-            if not name.endswith(".rs") or name.endswith("tests.rs"):
+            if not name.endswith(".rs") or ratchet.is_test_module_filename(name):
                 continue
             rel = f"{rel_dir}/{name}"
             ratchet.file_count(os.path.join(dirpath, name), record(rel))

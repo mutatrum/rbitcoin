@@ -38,6 +38,8 @@ assert_fail "braceless cfg(test) item does not skip the next function" \
   python3 "$PY" --root "$FIX/cfg-braceless"
 assert_ok "cfg(test) function whose signature holds a semicolon is skipped" \
   python3 "$PY" --root "$FIX/cfg-header"
+assert_ok "one cfg(test) among several attributes skips the item" \
+  python3 "$PY" --root "$FIX/cfg-multi"
 assert_fail "try_into is excluded only when it is the unwrap receiver" \
   python3 "$PY" --root "$FIX/try-chain"
 assert_ok "try_into turbofish is still not counted" \

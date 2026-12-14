@@ -32,7 +32,7 @@ fn put_tx(q: &Query, seed: u8) -> Fk {
 /// Drive shipped `load_creates_once` (wire pin + SH).
 #[test]
 fn load_creates_once_combined_body_path() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let fks: Vec<Fk> = (0..4u8).map(|i| put_tx(&q, i + 20)).collect();
     let creates = load_creates_once(q.store(), &fks, IdxBodyMode::Full).unwrap();
     assert_eq!(creates.len(), fks.len());
@@ -50,13 +50,12 @@ fn load_creates_once_combined_body_path() {
         t
     };
     assert_ne!(tid, [0u8; 32], "sidefile must supply identity");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// OutsDenserels parent path returns denserels decode without process pins.
 #[test]
 fn outs_denserels_loads_parent_decode() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let fk = put_tx(&q, 7);
     let creates = load_creates_once(q.store(), &[fk], IdxBodyMode::Outs).unwrap();
     assert_eq!(creates.len(), 1);
@@ -64,7 +63,6 @@ fn outs_denserels_loads_parent_decode() {
         creates[0].decoded_outs.is_some(),
         "decode must succeed for pin"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -88,13 +86,12 @@ fn block_queue_via_query_enqueue_reopen_empty() {
     let q2 = Query::open_or_create_tiny(dir.path()).unwrap();
     assert!(!q2.block_queue_has_height(42));
     assert_eq!(q2.block_queue_stats().1, 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Offer always lands in the process-local RAM queue.
 #[test]
 fn block_queue_offer_always_ram() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let p1 = vec![1u8; 64 * 1024];
     let p2 = vec![2u8; 64 * 1024];
     let o1 = q.block_queue_offer(1, [1u8; 32], 1, &p1).unwrap();
@@ -112,13 +109,12 @@ fn block_queue_offer_always_ram() {
         q.block_queue_payload(2).unwrap().as_deref(),
         Some(p2.as_slice())
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Confirm load intake: payload by height from RAM (no dequeue).
 #[test]
 fn block_queue_payload_peek_ram() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let wire = b"ram-payload".to_vec();
     q.block_queue_enqueue(10, [0xAAu8; 32], 1, &wire).unwrap();
     assert_eq!(
@@ -128,7 +124,6 @@ fn block_queue_payload_peek_ram() {
     assert!(q.block_queue_has_height(10));
     assert_eq!(q.block_queue_stats().1, 1, "peek does not dequeue");
     assert!(q.block_queue_payload(999).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many window/byte cases
@@ -186,7 +181,7 @@ fn block_queue_soft_free_bytes_and_confirm_window() {
     assert!(soft_confirm_window_covered(1, over, None)); // cold + over free
     assert!(!soft_confirm_window_covered(1, free, None)); // under free never covered
 
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     assert!(!q.block_queue_update_soft_pressure(Some(5.0)));
     // Many tiny payloads — under free floor, unrestricted.
     for i in 0..451u32 {
@@ -240,7 +235,6 @@ fn block_queue_soft_free_bytes_and_confirm_window() {
         .expect("offer must succeed while soft densify is restricted");
     assert!(offered.queue_id > 0);
     assert!(q.block_queue_has_height(5));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -251,7 +245,7 @@ fn block_queue_promote_marks_resolve_and_omits_missing() {
     use rbitcoin_query::ResolvedWire;
     use std::sync::Arc;
 
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     q.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
     q.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
     let block = Block {
@@ -275,13 +269,12 @@ fn block_queue_promote_marks_resolve_and_omits_missing() {
     assert!(!q.block_queue_is_resolve_complete(8));
     assert!(q.block_queue_resolved(8).is_none());
     assert!(!q.block_queue_has_height(9));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn block_queue_unresolved_heights_via_query() {
     use std::collections::HashSet;
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     for h in 10..18u32 {
         q.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
     }
@@ -296,13 +289,12 @@ fn block_queue_unresolved_heights_via_query() {
         q.block_queue_unresolved_heights(10, &skip, 2, None),
         vec![13, 14]
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn unresolved_heights_walks_past_taken_bq_hole() {
     use std::collections::HashSet;
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     for h in 10..20u32 {
         q.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
     }
@@ -324,7 +316,6 @@ fn unresolved_heights_walks_past_taken_bq_hole() {
         q.block_queue_unresolved_heights(16, &none, 8, None),
         vec![16, 17, 18, 19]
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A re-arm (a reject offering bodies back at the tip) between lookup's
@@ -332,7 +323,7 @@ fn unresolved_heights_walks_past_taken_bq_hole() {
 /// over the offered-back heights.
 #[test]
 fn lookup_take_after_a_rearm_keeps_the_rearm() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     q.set_lookup_taken_hi(Some(300));
     let gen = q.lookup_taken_gen();
     q.set_lookup_taken_hi(Some(100));
@@ -344,12 +335,35 @@ fn lookup_take_after_a_rearm_keeps_the_rearm() {
     assert!(q.advance_lookup_taken_hi(gen, 101));
     assert_eq!(q.lookup_taken_hi(), Some(101));
     assert_eq!(q.lookup_taken_gen(), gen, "a take is not a re-arm");
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Lowering the mark keeps a lower re-arm another thread made first, and
+/// leaves an unset mark unset. Every call bumps the generation.
+#[test]
+fn lowering_the_lookup_mark_keeps_a_lower_rearm() {
+    let (_dir, q) = temp_query();
+    q.set_lookup_taken_hi(Some(300));
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), Some(200));
+    assert_ne!(q.lookup_taken_gen(), gen);
+
+    q.set_lookup_taken_hi(Some(100));
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), Some(100), "a lower re-arm is kept");
+    assert_ne!(q.lookup_taken_gen(), gen);
+
+    q.set_lookup_taken_hi(None);
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), None, "an unset mark stays unset");
+    assert_ne!(q.lookup_taken_gen(), gen);
 }
 
 #[test]
 fn lookup_take_removes_bq_row_via_query() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     q.block_queue_enqueue(3, [3u8; 32], 1, b"xyz").unwrap();
     assert!(q.block_queue_has_height(3));
     let got = q.block_queue_take_raw(3).expect("take");
@@ -363,12 +377,11 @@ fn lookup_take_removes_bq_row_via_query() {
     assert!(!q.lookup_already_taken(4));
     q.set_lookup_taken_hi(None);
     assert!(!q.lookup_already_taken(3));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn wave_intake_does_not_clone_raw_for_asked_set() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     for h in 0..64u32 {
         q.block_queue_enqueue(h, [h as u8; 32], 1, &[h as u8; 64])
             .unwrap();
@@ -387,32 +400,14 @@ fn wave_intake_does_not_clone_raw_for_asked_set() {
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert_eq!(a.as_slice(), &[h as u8; 64]);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn block_queue_promote_wave_keeps_resolved_drops_raw() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
-    use rbitcoin_query::ResolvedWire;
-    use std::sync::Arc;
-
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     q.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
     q.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
-    let block = Block {
-        header: Header {
-            version: Version::ONE,
-            prev_blockhash: BlockHash::from_byte_array([0; 32]),
-            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-            time: 1,
-            bits: CompactTarget::from_consensus(0x207fffff),
-            nonce: 0,
-        },
-        txdata: vec![],
-    };
-    let wire = ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()));
+    let wire = empty_resolved_wire();
     let intake = q.block_queue_wave_intake(&[7, 8]);
     assert_eq!(intake.raw.len(), 2);
     assert!(intake.resolved.is_empty());
@@ -435,12 +430,61 @@ fn block_queue_promote_wave_keeps_resolved_drops_raw() {
     assert!(q.block_queue_resolved(7).is_none());
     assert_eq!(q.block_queue_dequeue_height(8).unwrap(), 1);
     assert!(q.block_queue_resolved(8).is_none());
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn empty_resolved_wire() -> rbitcoin_query::ResolvedWire {
+    use bitcoin::block::{Header, Version};
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
+    use rbitcoin_query::ResolvedWire;
+    use std::sync::Arc;
+
+    let block = Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash: BlockHash::from_byte_array([0; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
+            time: 1,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: 0,
+        },
+        txdata: vec![],
+    };
+    ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()))
+}
+
+/// Dropping from a height keeps the decoded body below it.
+#[test]
+fn block_queue_drop_from_keeps_the_lower_height() {
+    let (_dir, q) = temp_query();
+    let wire = empty_resolved_wire();
+    q.block_queue_promote_wave(vec![(6, wire.clone(), 64), (8, wire, 64)])
+        .unwrap();
+    q.block_queue_drop_resolved_from(8);
+    assert!(q.block_queue_resolved(6).is_some());
+    assert!(q.block_queue_resolved(8).is_none());
+}
+
+/// Dequeue above a height keeps the decoded body at and below it.
+#[test]
+fn block_queue_dequeue_above_keeps_the_height_at_the_bound() {
+    let (_dir, q) = temp_query();
+    let wire = empty_resolved_wire();
+    q.block_queue_promote_wave(vec![
+        (6, wire.clone(), 64),
+        (7, wire.clone(), 64),
+        (8, wire, 64),
+    ])
+    .unwrap();
+    q.block_queue_dequeue_above(7).unwrap();
+    assert!(q.block_queue_resolved(6).is_some());
+    assert!(q.block_queue_resolved(7).is_some());
+    assert!(q.block_queue_resolved(8).is_none());
 }
 
 #[test]
 fn obfuscation_on_disk_via_store_put() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let script = vec![0x76, 0xa9, 0x14, 0x11, 0x22, 0x33];
     let mut txid = [0u8; 32];
     txid[0] = 0xee;
@@ -493,5 +537,4 @@ fn obfuscation_on_disk_via_store_put() {
     )
     .unwrap();
     assert_eq!(douts[0].script, script);
-    let _ = std::fs::remove_dir_all(dir);
 }

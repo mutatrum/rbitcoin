@@ -152,21 +152,23 @@ pub fn check_armed_write(
     let Some(pages) = map.get(path) else {
         return Ok(());
     };
-    let Some(end) = offset.checked_add(len) else {
+    if !pages_cover(pages, offset, len) {
         return Err(StoreError::Rejected("write is outside the armed pages"));
-    };
-    let mut page = offset & !(PAGE - 1);
-    let last = end.saturating_sub(1) & !(PAGE - 1);
-    loop {
-        if !pages.contains(&page) {
-            return Err(StoreError::Rejected("write is outside the armed pages"));
-        }
-        if page >= last {
-            break;
-        }
-        page = page.saturating_add(PAGE);
     }
     Ok(())
+}
+
+/// Every page that `len` bytes at `offset` touch is in `pages`. A range that
+/// ends past `u64::MAX` is not covered. Callers pass a non-empty range.
+fn pages_cover(pages: &HashSet<u64>, offset: u64, len: u64) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    let first = offset & !(PAGE - 1);
+    let last = end.saturating_sub(1) & !(PAGE - 1);
+    (first..=last)
+        .step_by(PAGE as usize)
+        .all(|page| pages.contains(&page))
 }
 
 /// One process-wide hold for every mark. Arm and clear of the same path must
@@ -228,8 +230,6 @@ pub fn arm_page_guard_group(path: &Path, pages: &[(&str, u64, &[u8])]) -> Result
     // directory sync. A failed sync then leaves the check matching the mark.
     write_file_synced_tmp_rename(path, &buf)?;
     remember_group(path, pages, &leftover);
-    #[cfg(debug_assertions)]
-    note_armed(path);
     sync_arm_dir(mark_parent(path)?)
 }
 
@@ -377,12 +377,6 @@ pub(crate) fn arm_store_flag(dir: &Path, mark: &str) -> Result<(), StoreError> {
     ensure_mark_parent(&path)?;
     crate::file::write_file_synced_tmp_rename(&path, &[])?;
     sync_arm_dir(mark_parent(&path)?)?;
-    #[cfg(debug_assertions)]
-    ARM_TRACE.with(|trace| {
-        if let Some(marks) = trace.borrow_mut().as_mut() {
-            marks.push(mark.to_string());
-        }
-    });
     Ok(())
 }
 
@@ -408,37 +402,6 @@ pub fn arm_store_group(
         return Ok(());
     }
     arm_page_guard_group(&dir.join(mark), pages)
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static ARM_TRACE: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(debug_assertions)]
-fn note_armed(path: &Path) {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    ARM_TRACE.with(|trace| {
-        if let (Some(marks), Some(name)) = (trace.borrow_mut().as_mut(), name) {
-            marks.push(format!("guard/{name}"));
-        }
-    });
-}
-
-/// Record the marks published on this thread, including one a later clear
-/// removes before the call returns.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_store_mark_trace() {
-    ARM_TRACE.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
-}
-
-/// Stop recording and return the marks armed since [`arm_store_mark_trace`].
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn take_armed_store_marks() -> Vec<String> {
-    ARM_TRACE.with(|trace| trace.borrow_mut().take().unwrap_or_default())
 }
 
 /// Whether `guard/` under `dir` holds a published `sh-*` mark. Builds before
@@ -967,17 +930,8 @@ fn run_commit_hook() -> Result<(), StoreError> {
 #[cfg(feature = "write-probe")]
 pub(crate) fn probe_armed_covers(path: &Path, offset: u64, len: u64) -> bool {
     let map = armed_map().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pages) = map.get(path) else {
-        return false;
-    };
-    let mut page = offset & !(PAGE - 1);
-    while page < offset + len {
-        if !pages.contains(&page) {
-            return false;
-        }
-        page += PAGE;
-    }
-    true
+    map.get(path)
+        .is_some_and(|pages| pages_cover(pages, offset, len))
 }
 
 /// Write probe: `path` has an arm that images at least one page of the range.

@@ -66,7 +66,7 @@ fn fee_routes_keep_the_estimator_resolution() {
 
 #[test]
 fn block_summary_bits_u32_and_witness_size_weight() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let hash = seed_genesis(&q);
     let summary = block_summary_json(&q, &hash).expect("summary");
     assert!(
@@ -87,12 +87,11 @@ fn block_summary_bits_u32_and_witness_size_weight() {
     assert_eq!(summary["mediantime"], json!(mtp));
     let missing = rbitcoin_esplora::server::store_err(rbitcoin_store::StoreError::NotFound);
     assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn outspend_json_spent_includes_vin() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let _hash = seed_genesis(&q);
     let create_fk = q.tx_fk_by_txid(&[0xcb; 32]).unwrap().unwrap();
     let spend = (
@@ -168,7 +167,6 @@ fn outspend_json_spent_includes_vin() {
             "one txid lookup for every output"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -195,7 +193,7 @@ fn newest_sort_puts_unconfirmed_first() {
 
 #[test]
 fn summary_time_at_height_zero_and_no_position_below() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let _hash = seed_genesis(&q);
     let fk = q.tx_fk_by_txid(&[0xcb; 32]).unwrap().unwrap();
     let items = [
@@ -216,7 +214,6 @@ fn summary_time_at_height_zero_and_no_position_below() {
     let v = summaries_json(&q, &items, &view).unwrap();
     assert_eq!(v[0]["time"], 1, "{v}");
     assert!(v[1].get("tx_position").is_none(), "{v}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

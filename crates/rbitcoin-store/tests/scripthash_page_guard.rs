@@ -1,36 +1,10 @@
 //! Scripthash writes rely on `scripthash.dirty`, not on page-guard marks.
-use rbitcoin_primitives::Fk;
 use rbitcoin_store::page_guard::{arm_page_guard_group, PAGE};
 use rbitcoin_store::scripthash::*;
 use rbitcoin_store::Store;
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("sh-pg").expect("temp dir")
-}
-
-/// A commit, an unlink, and the deferred empty-head commit arm no
-/// `guard/sh-*` mark. Each runs under `scripthash.dirty`, so a crash
-/// rebuilds the index and a mark would repair nothing.
-#[cfg(debug_assertions)]
-#[test]
-fn scripthash_writes_arm_no_mark() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = [0x51u8; 32];
-    rbitcoin_store::page_guard::arm_store_mark_trace();
-    t.put_create_batch_append(&[
-        ScriptHashRecord::from_fk(sh, Fk(1)),
-        ScriptHashRecord::from_fk(sh, Fk(2)),
-    ])
-    .unwrap();
-    t.unlink_creates_batch(&[(sh, vec![Fk(2)])]).unwrap();
-    t.unlink_creates_batch(&[(sh, vec![Fk(1)])]).unwrap();
-    t.commit_deferred_empty_heads().unwrap();
-    let marks = rbitcoin_store::page_guard::take_armed_store_marks();
-    assert!(
-        marks.iter().all(|m| !m.starts_with("guard/sh-")),
-        "scripthash armed {marks:?}"
-    );
 }
 
 /// A `guard/sh-*` mark left by an older build is a scripthash commit that

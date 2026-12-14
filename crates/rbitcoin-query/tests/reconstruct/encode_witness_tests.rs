@@ -81,5 +81,4 @@ fn txstat_in_sum_reads_same_block_parent() {
         matches!(err, StoreError::Corrupt(s) if s.contains("stamp same-block vout")),
         "{err:?}"
     );
-    let _ = std::fs::remove_dir_all(_dir.path());
 }

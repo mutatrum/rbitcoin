@@ -25,7 +25,7 @@ fn header(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> HeaderRecord {
 
 #[test]
 fn thin_compose_matches_engine_outs_without_parents() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     // Reuse the P2WPKH→P2TR spend from the walk test via a tiny local chain.
     use bitcoin::hashes::hash160;
@@ -107,12 +107,11 @@ fn thin_compose_matches_engine_outs_without_parents() {
         matches!(miss, Err(StoreError::Corrupt(m)) if m.contains("invariant")),
         "got {miss:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn tweaks_for_height_unknown_is_empty() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     assert!(rbitcoin_query::tweaks_for_height(&q, &params, Height(0))
         .unwrap()
@@ -121,14 +120,13 @@ fn tweaks_for_height_unknown_is_empty() {
     assert!(rbitcoin_query::tweaks_for_height(&q, &main, Height(100))
         .unwrap()
         .is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A connect with tweaks on seals that height. Disconnect truncates, and
 /// the replacement block is sealed on the next connect.
 #[test]
 fn live_connect_seals_tweaks_and_reorg_truncates() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
@@ -153,13 +151,12 @@ fn live_connect_seals_tweaks_and_reorg_truncates() {
     accept_and_connect_block(&q, &params, Height(1), &b1b, Milestone::NONE).unwrap();
     assert_eq!(q.sptweaks_next_height(), Some(Height(2)));
     assert!(q.load_thin_tweaks(Height(1)).unwrap().is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Contiguous connects seal tweaks. The materialize does not rewrite them.
 #[test]
 fn live_connect_seals_tweaks_builder_leaves_them() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
@@ -180,7 +177,6 @@ fn live_connect_seals_tweaks_builder_leaves_them() {
             "height {h}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 struct SpKeys {
@@ -380,7 +376,7 @@ fn pin_thin_range_limits_and_hole(q: &Query, a: [u8; 32], c: [u8; 32]) {
 /// one window), and at 3 the spend that leaves the first tx all spent.
 #[test]
 fn sp_tweaks_confirm_life() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let keys = sp_keys();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
@@ -484,5 +480,4 @@ fn sp_tweaks_confirm_life() {
         [b],
         "an all-spent eligible tx is omitted"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

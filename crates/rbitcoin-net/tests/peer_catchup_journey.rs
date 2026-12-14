@@ -51,7 +51,7 @@ async fn peer_catchup_compact_reorg() {
 
 
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let (src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("catchup-journey-src");
+    let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("catchup-journey-src");
     let src = std::sync::Arc::new(src);
     src.ensure_genesis().unwrap();
     src.confirm_empty_regtest(160).unwrap();
@@ -601,8 +601,6 @@ async fn peer_catchup_compact_reorg() {
     assert!(!peers.try_cmpct_fill_slot(pending_hash, true));
 
     catchup_reorg_and_drain(&src, &hub, &live, &out_tx, &mut out_rx, &mut follow).await;
-    let _ = std::fs::remove_dir_all(src_dir);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one reorg chapter; the tokio test owns the story

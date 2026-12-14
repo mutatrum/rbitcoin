@@ -1340,7 +1340,7 @@ fn assemble_pending_creates_is_txid_map_and_meters_flush() {
     use assemble_block_prevouts;
     use rbitcoin_primitives::Fk;
     use rbitcoin_query::{BatchParents, OutPointSet, SpendEdges};
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-creates");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-creates");
     let ctx = ctx_h(1);
     let parents = BatchParents::new();
     let thin = SpendEdges::default();
@@ -1382,7 +1382,6 @@ fn assemble_pending_creates_is_txid_map_and_meters_flush() {
     assert_eq!(w.asm_in_n, 0, "coinbase has no prevouts");
     assert_eq!(w.asm_prev_batch_n, 0);
     assert_eq!(w.asm_prev_same_n, 0);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// A unique txid does not clear spends. A later copy of the same txid clears
@@ -1608,7 +1607,7 @@ fn optimistic_assemble_unstamped_parent_is_invariant() {
     use rbitcoin_primitives::Fk;
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::{BatchParents, OutPointSet, SpendEdges};
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-unstamped");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-unstamped");
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1683,7 +1682,6 @@ fn optimistic_assemble_unstamped_parent_is_invariant() {
         msg.contains("invariant") && msg.contains("lookup stage miss"),
         "got {msg}"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// A tip-follow connect row is the preverified set. Assemble must not fail
@@ -2691,7 +2689,7 @@ fn n1_assemble_cold_why_reasons() {
     use rbitcoin_query::block_pipeline::test_phase as confirm_phase_stats;
     use rbitcoin_query::BatchParents;
     use rbitcoin_store::OutputRecord;
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("n1-cold-why");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("n1-cold-why");
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
@@ -2913,8 +2911,6 @@ fn n1_assemble_cold_why_reasons() {
         let why = confirm_phase_stats::sample_tl_assemble_cold_why_and_reset();
         assert_eq!(why, (0, 0, 0, 1), "vout_miss why={why:?}");
     }
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Mainnet tip stall class (961460→961461): already-archived Class A tip+1
@@ -2936,7 +2932,7 @@ fn already_archived_schema13_pin_identity_tip_follow() {
     };
 
     use std::sync::Arc;
-    let (path, q) = rbitcoin_query::testutil::tiny_query_labeled("plan-none-pin-id");
+    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("plan-none-pin-id");
     q.set_spend_index(true);
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
@@ -3112,8 +3108,6 @@ fn already_archived_schema13_pin_identity_tip_follow() {
             || format!("{err}").contains("prevout"),
         "got {err}"
     );
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]

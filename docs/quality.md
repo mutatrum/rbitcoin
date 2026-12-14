@@ -67,7 +67,7 @@ at an explicit rank with **Q-73+**.
 | **—** | Restore `rbtc-script-coord-*` | `ibd-confirm` publishes waves. No coordinator threads |
 | **—** | Flatten purpose-built io_uring machines | [`io-modality.md`](./io-modality.md): fix the machine; do not replace it with generic batched `pread`/`pwrite` without asking |
 | **—** | Large process-resident body, pin, or archive caches (FIFO, LRU, or sticky residency). Examples: process pin FIFO, CreateResidency, ContigPark, archive sticky | Pins are plan/batch only. IBD is body-queue → lookup → load |
-| **—** | `rbitcoin-bench` in default-members / musl / required CI | Optional host A/B. Not a packaging or coverage gate |
+| **—** | `rbitcoin-bench` in default-members / musl / required CI | Optional host A/B. Not a packaging or coverage gate, but it keeps its `--lib` unit tests: they cover helper paths the end-to-end suite does not |
 | **—** | `cargo miri test --workspace` | io_uring, tokio, secp256k1-sys. Primitives only |
 | **—** | LCOV never-falls vs master | llvm-cov LH jitters tens of hits. Floor is 92% |
 | **—** | ast-grep as a second clippy | Structural RSS/task-leak *shapes* only |

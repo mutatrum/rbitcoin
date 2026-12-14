@@ -6,9 +6,9 @@
 //! when prevouts exist.
 
 use bitcoin::consensus::encode::{Encodable, VarInt};
-use bitcoin::hashes::{sha256, sha256d, Hash, HashEngine};
 use bitcoin::{Script, Transaction, TxOut};
 use rbitcoin_primitives::script_sigop_count;
+use rbitcoin_primitives::sha256::{sha256, sha256d, Sha256Engine};
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -153,26 +153,22 @@ fn pack_precompute(connect: TxConnectPrecompute, mids: Option<[[u8; 32]; 3]>) ->
 }
 
 struct MidEngines {
-    prev: sha256::HashEngine,
-    seq: sha256::HashEngine,
-    out: sha256::HashEngine,
+    prev: Sha256Engine,
+    seq: Sha256Engine,
+    out: Sha256Engine,
 }
 
 impl MidEngines {
     fn new() -> Self {
         Self {
-            prev: sha256::Hash::engine(),
-            seq: sha256::Hash::engine(),
-            out: sha256::Hash::engine(),
+            prev: Sha256Engine::new(),
+            seq: Sha256Engine::new(),
+            out: Sha256Engine::new(),
         }
     }
 
     fn finish(self) -> [[u8; 32]; 3] {
-        [
-            sha256::Hash::from_engine(self.prev).to_byte_array(),
-            sha256::Hash::from_engine(self.seq).to_byte_array(),
-            sha256::Hash::from_engine(self.out).to_byte_array(),
-        ]
+        [self.prev.finish(), self.seq.finish(), self.out.finish()]
     }
 }
 
@@ -196,7 +192,7 @@ impl TxPrecompute {
     pub fn from_tx_wire(tx: &Transaction, wire: &[u8], sighash: bool) -> Option<Self> {
         let has_witness = uses_segwit_serialization(tx);
         let sighash = sighash && has_witness && !tx.is_coinbase();
-        let wtxid = sha256d::Hash::hash(wire).to_byte_array();
+        let wtxid = sha256d(wire);
         let (txid, base_size, mids) = if has_witness && !flag_zero_tx(tx, wire) {
             let spans = witness_wire(tx, wire)?;
             if sighash {
@@ -238,8 +234,8 @@ impl TxPrecompute {
             return Self::from_tx_legacy_one_engine(tx);
         }
 
-        let mut txid_eng = sha256d::Hash::engine();
-        let mut wtxid_eng = sha256d::Hash::engine();
+        let mut txid_eng = Sha256Engine::new();
+        let mut wtxid_eng = Sha256Engine::new();
         let mut mids = sighash.then(MidEngines::new);
         let mut base_size = 0usize;
         let mut total_size = 0usize;
@@ -263,8 +259,8 @@ impl TxPrecompute {
             base_size += enc(&mut txid_eng, &txin.sequence);
             total_size += enc(&mut wtxid_eng, &txin.sequence);
             if let Some(e) = mids.as_mut() {
-                let _ = txin.previous_output.consensus_encode(&mut e.prev);
-                let _ = txin.sequence.consensus_encode(&mut e.seq);
+                enc(&mut e.prev, &txin.previous_output);
+                enc(&mut e.seq, &txin.sequence);
             }
         }
 
@@ -275,7 +271,7 @@ impl TxPrecompute {
             base_size += enc(&mut txid_eng, txout);
             total_size += enc(&mut wtxid_eng, txout);
             if let Some(e) = mids.as_mut() {
-                let _ = txout.consensus_encode(&mut e.out);
+                enc(&mut e.out, txout);
             }
             sigops =
                 sigops.saturating_add(script_sigop_count(txout.script_pubkey.as_bytes(), false));
@@ -292,8 +288,8 @@ impl TxPrecompute {
 
         pack_precompute(
             TxConnectPrecompute {
-                txid: sha256d::Hash::from_engine(txid_eng).to_byte_array(),
-                wtxid: sha256d::Hash::from_engine(wtxid_eng).to_byte_array(),
+                txid: txid_eng.finish_double(),
+                wtxid: wtxid_eng.finish_double(),
                 base_size,
                 total_size,
                 sigops,
@@ -307,7 +303,7 @@ impl TxPrecompute {
     /// Non-witness tx: stripped == wire, so one SHA256d engine (wtxid = txid).
     #[doc(hidden)]
     pub fn from_tx_legacy_one_engine(tx: &Transaction) -> Self {
-        let mut eng = sha256d::Hash::engine();
+        let mut eng = Sha256Engine::new();
         let mut base_size = 0usize;
         let mut sigops = 0u64;
         let mut out_sum = 0u64;
@@ -330,7 +326,7 @@ impl TxPrecompute {
             out_sum = out_sum.saturating_add(txout.value.to_sat());
         }
         base_size += enc(&mut eng, &tx.lock_time);
-        let txid = sha256d::Hash::from_engine(eng).to_byte_array();
+        let txid = eng.finish_double();
         pack_precompute(
             TxConnectPrecompute {
                 txid,
@@ -410,17 +406,17 @@ impl TxScriptPrecompute {
         inputs: impl IntoIterator<Item = crate::block::InputIndex>,
         mut parts: impl FnMut(crate::block::InputIndex) -> Option<(i64, &'a [u8])>,
     ) -> bool {
-        let mut enc_amt = sha256::Hash::engine();
-        let mut enc_spk = sha256::Hash::engine();
+        let mut enc_amt = Sha256Engine::new();
+        let mut enc_spk = Sha256Engine::new();
         for i in inputs {
             let Some((value, script)) = parts(i) else {
                 return false;
             };
-            let _ = (value as u64).consensus_encode(&mut enc_amt);
-            let _ = Script::from_bytes(script).consensus_encode(&mut enc_spk);
+            enc(&mut enc_amt, &(value as u64));
+            enc(&mut enc_spk, Script::from_bytes(script));
         }
-        self.sha_amounts = Some(sha256::Hash::from_engine(enc_amt).to_byte_array());
-        self.sha_scriptpubkeys = Some(sha256::Hash::from_engine(enc_spk).to_byte_array());
+        self.sha_amounts = Some(enc_amt.finish());
+        self.sha_scriptpubkeys = Some(enc_spk.finish());
         true
     }
 }
@@ -522,12 +518,12 @@ pub fn witness_wire<'a>(tx: &Transaction, wire: &'a [u8]) -> Option<WitnessWire<
 
 #[doc(hidden)]
 pub fn hash_witness_txid(spans: &WitnessWire<'_>) -> [u8; 32] {
-    let mut eng = sha256d::Hash::engine();
+    let mut eng = Sha256Engine::new();
     eng.input(spans.version);
     eng.input(spans.vin);
     eng.input(spans.vout);
     eng.input(spans.locktime);
-    sha256d::Hash::from_engine(eng).to_byte_array()
+    eng.finish_double()
 }
 
 /// Legacy layout: `version || vin || vout || locktime` covering all of `wire`.
@@ -575,10 +571,10 @@ pub fn hash_wire_sighash(
     tx: &Transaction,
     spans: &WitnessWire<'_>,
 ) -> Option<([u8; 32], SighashMidstates)> {
-    let mut txid_eng = sha256d::Hash::engine();
-    let mut sha_prev = sha256::Hash::engine();
-    let mut sha_seq = sha256::Hash::engine();
-    let mut sha_out = sha256::Hash::engine();
+    let mut txid_eng = Sha256Engine::new();
+    let mut sha_prev = Sha256Engine::new();
+    let mut sha_seq = Sha256Engine::new();
+    let mut sha_out = Sha256Engine::new();
     txid_eng.input(spans.version);
     let n_in = VarInt(tx.input.len() as u64).size();
     txid_eng.input(spans.vin.get(..n_in)?);
@@ -601,12 +597,8 @@ pub fn hash_wire_sighash(
     sha_out.input(outs);
     txid_eng.input(spans.locktime);
     Some((
-        sha256d::Hash::from_engine(txid_eng).to_byte_array(),
-        [
-            sha256::Hash::from_engine(sha_prev).to_byte_array(),
-            sha256::Hash::from_engine(sha_seq).to_byte_array(),
-            sha256::Hash::from_engine(sha_out).to_byte_array(),
-        ],
+        txid_eng.finish_double(),
+        [sha_prev.finish(), sha_seq.finish(), sha_out.finish()],
     ))
 }
 
@@ -622,21 +614,17 @@ pub fn sigops_and_out_sum(tx: &Transaction) -> (u64, u64) {
 
 #[doc(hidden)]
 pub fn sighash_midstates(tx: &Transaction) -> [[u8; 32]; 3] {
-    let mut sha_prev = sha256::Hash::engine();
-    let mut sha_seq = sha256::Hash::engine();
-    let mut sha_out = sha256::Hash::engine();
+    let mut sha_prev = Sha256Engine::new();
+    let mut sha_seq = Sha256Engine::new();
+    let mut sha_out = Sha256Engine::new();
     for txin in &tx.input {
-        let _ = txin.previous_output.consensus_encode(&mut sha_prev);
-        let _ = txin.sequence.consensus_encode(&mut sha_seq);
+        enc(&mut sha_prev, &txin.previous_output);
+        enc(&mut sha_seq, &txin.sequence);
     }
     for txout in &tx.output {
-        let _ = txout.consensus_encode(&mut sha_out);
+        enc(&mut sha_out, txout);
     }
-    [
-        sha256::Hash::from_engine(sha_prev).to_byte_array(),
-        sha256::Hash::from_engine(sha_seq).to_byte_array(),
-        sha256::Hash::from_engine(sha_out).to_byte_array(),
-    ]
+    [sha_prev.finish(), sha_seq.finish(), sha_out.finish()]
 }
 
 /// A consensus-serialized tx is at least 10 bytes (version, two compact sizes, locktime).
@@ -717,16 +705,25 @@ pub fn block_wire_len_from_pres(n_tx: usize, pres: &[TxPrecompute]) -> usize {
     80 + VarInt(n_tx as u64).size() + pres.iter().map(|p| p.total_size).sum::<usize>()
 }
 
+/// SHA256d of `tx` encoded without witness data.
+pub(crate) fn txid(tx: &Transaction) -> [u8; 32] {
+    let mut eng = Sha256Engine::new();
+    enc(&mut eng, &tx.version);
+    enc(&mut eng, &tx.input);
+    enc(&mut eng, &tx.output);
+    enc(&mut eng, &tx.lock_time);
+    eng.finish_double()
+}
+
 #[doc(hidden)]
-pub fn enc(w: &mut impl bitcoin::io::Write, v: &impl Encodable) -> usize {
-    v.consensus_encode(w).expect("hash engines do not error")
+pub fn enc(eng: &mut Sha256Engine, v: &(impl Encodable + ?Sized)) -> usize {
+    v.consensus_encode(&mut bitcoin::io::FromStd::new(eng))
+        .expect("hash engines do not error")
 }
 
 #[doc(hidden)]
 pub fn sha256_again(single: &[u8; 32]) -> [u8; 32] {
-    sha256::Hash::from_byte_array(*single)
-        .hash_again()
-        .to_byte_array()
+    sha256(single)
 }
 
 /// BIP143/341 common midstates are used only by a non-coinbase segwit transaction.

@@ -477,7 +477,7 @@ Those tests still run.
 A journey that executes a production line already counts that line, so a second in-crate `#[test]` is not required to make LCOV see it.
 
 Library tests live in each crate's `tests/suite` and link the normal rlib, so a `#[cfg(test)]` arm in `src/` is no longer how those tests compile.
-`./scripts/src-test-modules.sh` fails `qc` when one returns there; `rbitcoin-bench` keeps its `--lib` tests.
+`./scripts/src-test-modules.sh` fails `qc` when one returns there; `rbitcoin-bench` keeps its `--lib` tests, including the formatting, parsing, packing, and CLI units its end-to-end suite does not reach.
 `#[cfg(debug_assertions)]` hooks in production files still count.
 
 Those hooks also mean the suites link only in the `dev` / `test` profiles: `cargo test --release` does not build.
@@ -903,7 +903,8 @@ Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
 Same pad: confirmed `outpoint.get_status` (tip height, no `spending_txid`).
 
-`broadcast_package` invalid hex / reject / verbose success / non-verbose `"success"`.
+`broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
+A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
 Mempool-spent outpoint is `height=0` with `spending_txid`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 
@@ -1661,9 +1662,11 @@ is removed or inverted. Kill a `MISSED` mutant in this order:
    a test that fails when the high field lands in the low field's bits.
    Adding and subtracting `1 << 63` are the same `u64`, and adding and
    subtracting `0x80` are the same `u8`, so that is not the join for
-   the top bit. `&&` and `||` that have the same truth under every
-   state the suite builds become separate `if`s. Deleting one of those
-   `if`s has to change a result the suite can see.
+   the top bit. `&&` and `||` that agree on every outcome production
+   can reach (only both true and both false) become separate `if`s.
+   Deleting one of those `if`s has to change a result the suite can see.
+   An operator whose operands can differ stays. There is no source count
+   of `&&` and `||` ([`docs/code-shape.md`](docs/code-shape.md)).
 5. A unit whose assert is a counter, a log sentence, or a private field
    is not a kill. A unit added only to hold the line-coverage floor is
    not a kill.

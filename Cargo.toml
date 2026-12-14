@@ -73,7 +73,7 @@ arc-swap = "1"
 # `v3` is mimalloc 3. libmimalloc-sys2 builds v2 unless that feature is set.
 # Secure mode stays off: mimalloc 0.1.52's default features were empty, and
 # its build selected v3 whenever `v2` was not requested.
-mimalloc-safe = { version = "0.1.71", default-features = false, features = ["v3"] }
+mimalloc-safe = { version = "0.2.0", default-features = false, features = ["v3"] }
 # Stratum v2 wire crates, pinned exactly. They move as one set: `codec_sv2`,
 # `common_messages_sv2`, and `template_distribution_sv2` each name the
 # `binary_sv2` major they build on. Messages decode with
@@ -95,12 +95,15 @@ unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "deny", check-cfg = ['cfg(coverage)', 'cfg(loom)', 'cfg(shuttle)'] }
 
 # Clippy: CI is `clippy --workspace --all-targets -- -D warnings`.
-# No workspace allow list. A leftover lint is `#[allow(clippy::…)]` on
-# the item with a reason (`docs/code-shape.md`).
+# A leftover lint is `#[allow(clippy::…)]` on the item with a reason
+# (`docs/code-shape.md`). `collapsible_if` and `if_same_then_else` are
+# off: they only ask to join `if`s back into `&&` / `||`.
 # Nursery opt-in: Core-faithful loops fail CI unless site-allowed.
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
 undocumented_unsafe_blocks = "deny"
+collapsible_if = "allow"
+if_same_then_else = "allow"
 
 # Workspace crates keep line tables (panic file and line). `*` matches
 # dependencies only and compiles them with no debug info. `test` inherits

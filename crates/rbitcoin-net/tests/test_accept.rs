@@ -68,5 +68,4 @@ async fn package_at_the_weight_cap_is_not_too_large() {
         ),
         "404_004 WU is past the cap"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

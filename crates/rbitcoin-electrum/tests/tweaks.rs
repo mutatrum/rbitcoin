@@ -485,7 +485,7 @@ fn pruned_height_map_does_not_walk_a_hole() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-tweak-hole");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-tweak-hole");
     q.set_sptweaks_enabled(true, Height(5)).unwrap();
     let mut prev = Fk::NULL;
     let mut prev_hash = None;
@@ -550,7 +550,6 @@ fn pruned_height_map_does_not_walk_a_hole() {
     let off = height_map_json(&q, &chain, 4, false, 0).unwrap_err();
     assert!(off.contains("unavailable with --prune-seqsigwit"), "{off}");
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prune is on and this height is not sealed. A real P2WPKH→P2TR spend
@@ -565,7 +564,7 @@ fn unsealed_pruned_spend_is_not_an_empty_height() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-tweak-unsealed");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-tweak-unsealed");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let secp = Secp256k1::new();
     let sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
@@ -731,7 +730,6 @@ fn unsealed_pruned_spend_is_not_an_empty_height() {
     let kept_v: Value = serde_json::from_str(&kept).unwrap();
     assert_eq!(kept_v["1"].as_object().unwrap().len(), 1, "{kept}");
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn dust_row(txid0: u8, p2tr: Vec<(u32, [u8; 32], u64)>) -> ThinTweakRow {

@@ -47,23 +47,13 @@ fn job_for(tx: Transaction, spk: ScriptBuf, witness_active: bool) -> ScriptCheck
             value: Amount::from_sat(1),
             script_pubkey: spk,
         }];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+        let flags = if witness_active {
+            super::standard_flags()
+        } else {
+            rbitcoin_consensus::block::ScriptVerifyFlags {
+                witness_active: false,
+                ..super::standard_flags()
+            }
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     }
@@ -399,24 +389,7 @@ fn try_nested_error_paths() {
             script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
         }];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut cache = SighashCache::new(&*job.tx);
@@ -435,24 +408,7 @@ fn try_nested_error_paths() {
             script_pubkey: p2sh_spk(&[0xff]),
         }];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut cache2 = SighashCache::new(&*job2.tx);
@@ -482,24 +438,7 @@ fn try_nested_error_paths() {
             script_pubkey: ScriptBuf::from_bytes(vec![0x00]),
         }];
         let tx = tx3.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut c3 = SighashCache::new(&*job3.tx);
@@ -519,24 +458,7 @@ fn try_nested_error_paths() {
             script_pubkey: p2sh_spk(&[0x01]),
         }];
         let tx = tx3.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut c4 = SighashCache::new(&*job4.tx);
@@ -559,24 +481,7 @@ fn try_nested_error_paths() {
             script_pubkey: p2sh_spk(&[0xaa]),
         }];
         let tx = tx5.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut c5 = SighashCache::new(&*job5.tx);
@@ -598,24 +503,7 @@ fn try_nested_error_paths() {
             script_pubkey: p2sh_spk(&[0x51]),
         }];
         let tx = tx_empty.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!(verify_legacy(&job_e).is_err());
@@ -629,24 +517,7 @@ fn try_nested_error_paths() {
             script_pubkey: p2sh_spk(&[0xff]),
         }];
         let tx = tx_leg.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!(verify_legacy(&job_h).is_err());
@@ -671,24 +542,7 @@ fn try_nested_matching_hash_enters_witness_verify() {
             script_pubkey: p2sh_spk(&redeem_wsh),
         }];
         let tx = tx.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     // Empty witness → p2wsh fails, but nested path reached scripthash copy + call.
@@ -720,24 +574,7 @@ fn try_nested_matching_hash_enters_witness_verify() {
             script_pubkey: p2sh_spk(&redeem_wpkh),
         }];
         let tx = tx2.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     let mut cache = SighashCache::new(&*job2.tx);
@@ -766,24 +603,7 @@ fn try_nested_matching_hash_enters_witness_verify() {
             script_pubkey: p2sh_spk(&redeem),
         }];
         let tx = tx3.clone();
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
     assert!(verify_legacy(&job3).is_ok());

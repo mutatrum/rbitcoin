@@ -77,8 +77,251 @@ async fn ibd_cancellable_exits_when_flag_set() {
 
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
+}
+
+/// At genesis the coordinator can drain received work without finishing IBD.
+#[tokio::test(flavor = "current_thread")]
+async fn tip_reads_follow_the_live_coordinator_at_genesis() {
+    use rbitcoin_net::NetError;
+
+    let seed_dir = tmp_dir("tip-read-seed");
+    let peer_dir = tmp_dir("tip-read-peer");
+    let seed = start_node(&seed_dir).await;
+    seed_chain(&seed, 0);
+    let peer = start_node(&peer_dir).await;
+    peer.hub.enable_rpc_wait_received_blocks();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let targets = [rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let sync = rbitcoin_ibd::sync_cancellable(
+        &peer,
+        &targets,
+        IbdConfig::for_test(),
+        Some(Arc::clone(&cancel)),
+    );
+    let read = async {
+        while !peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        // The coordinator shares this task and cannot answer until we yield.
+        assert!(matches!(
+            peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+            Err(NetError::Timeout)
+        ));
+        let hub = Arc::clone(&peer.hub);
+        tokio::task::spawn_blocking(move || hub.wait_received_tip_for_rpc(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("idle coordinator must acknowledge the read");
+        cancel.store(true, Ordering::SeqCst);
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (result, ()) = tokio::join!(sync, read);
+        result.expect("cooperative cancellation");
+    })
+    .await
+    .expect("genesis sync");
+    assert!(matches!(
+        peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(NetError::Cancelled)
+    ));
+    peer.hub.resume_rpc_tip_reads_for_follow();
+    peer.hub
+        .wait_received_tip_for_rpc(Duration::ZERO)
+        .expect("tip-follow read");
+    seed.shutdown().await;
+    peer.shutdown().await;
+}
+
+/// A failed writer is not safe for tip-follow, and no other source connects
+/// a block while catch-up winds down: catch-up still owns the chain.
+#[tokio::test(flavor = "current_thread")]
+async fn received_drain_failure_blocks_catch_up_and_other_writers() {
+    let seed_dir = tmp_dir("drain-seed");
+    let peer_dir = tmp_dir("drain-peer");
+    let seed = start_node(&seed_dir).await;
+    seed_chain(&seed, 0);
+    let peer = start_node(&peer_dir).await;
+    peer.hub.enable_rpc_wait_received_blocks();
+    let targets = [rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let sync = rbitcoin_ibd::sync(&peer, &targets, IbdConfig::for_test());
+    let fail_writer = async {
+        while !peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        crate::send_incomplete_batch(&peer.hub.query, BlockHash::from_byte_array([1; 32]), 0);
+        while peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        // Another source offers the next block while IBD winds down.
+        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let offered = peer.ingest_block(mine(genesis.block_hash(), genesis.header.time + 600, 1));
+        assert!(
+            matches!(offered, Err(rbitcoin_net::NetError::CatchUpOwnsChain)),
+            "catch-up still owns the chain: {offered:?}"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(sync, fail_writer)
+    })
+    .await
+    .expect("writer failure during sync");
+    assert_eq!(peer.tip_height(), Some(0));
+    assert!(matches!(
+        peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(rbitcoin_net::NetError::Cancelled)
+    ));
+    seed.shutdown().await;
+    peer.shutdown().await;
+    assert!(matches!(result, Err(rbitcoin_net::NetError::IbdUndrained)));
+}
+
+/// A repeated engine-fault halt returns `NetError::Consensus` even when a
+/// later body is still queued in received-tip-read mode.
+#[tokio::test(flavor = "current_thread")]
+async fn engine_fault_halt_beats_undrained_when_a_queued_body_remains() {
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_consensus::mine_regtest_paying;
+    use rbitcoin_net::NetError;
+    use rbitcoin_query::pad_empty_from;
+
+    let seed_dir = tmp_dir("halt-seed");
+    let peer_dir = tmp_dir("halt-peer");
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spend = |prev| Transaction {
+        version: bitcoin::transaction::Version::ONE,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: prev,
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_0000_0000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+
+    let last = params.coinbase_maturity() + 1;
+    let (b2, b3, b4, b5, h_after_b1) = {
+        let seed_q = Query::open_or_create_tiny(seed_dir.join("store")).unwrap();
+        let peer_q = Query::open_or_create_tiny(peer_dir.join("store")).unwrap();
+        peer_q.enter_direct_index_mode().unwrap();
+        let seed_hub = rbitcoin_net::chain::ChainHub::new(seed_q, params.clone(), Milestone::NONE);
+        let peer_hub = rbitcoin_net::chain::ChainHub::new(peer_q, params.clone(), Milestone::NONE);
+        seed_hub.ensure_genesis().unwrap();
+        peer_hub.ensure_genesis().unwrap();
+        let _ = pad_empty_from(
+            &seed_hub.query,
+            &params,
+            genesis.block_hash(),
+            genesis.header.time,
+            1,
+            last,
+            1,
+        );
+        let (tip, tip_time, cbs) = pad_empty_from(
+            &peer_hub.query,
+            &params,
+            genesis.block_hash(),
+            genesis.header.time,
+            1,
+            last,
+            1,
+        );
+        let parent = spend(cbs[0]);
+        let b1 = mine_regtest_paying(
+            tip,
+            tip_time + 600,
+            last + 1,
+            spk.clone(),
+            vec![parent.clone()],
+        );
+        seed_hub.accept_block(b1.clone()).unwrap();
+        peer_hub.accept_block(b1.clone()).unwrap();
+        let b2 = mine_regtest_paying(
+            b1.block_hash(),
+            b1.header.time + 600,
+            last + 2,
+            spk.clone(),
+            vec![],
+        );
+        let b3 = mine_regtest_paying(
+            b2.block_hash(),
+            b2.header.time + 600,
+            last + 3,
+            spk.clone(),
+            vec![spend(parent.compute_txid())],
+        );
+        let b4 = mine_regtest_paying(
+            b3.block_hash(),
+            b3.header.time + 600,
+            last + 4,
+            spk.clone(),
+            vec![],
+        );
+        let b5 = mine_regtest_paying(
+            b4.block_hash(),
+            b4.header.time + 600,
+            last + 5,
+            spk.clone(),
+            vec![],
+        );
+        seed_hub.accept_block(b2.clone()).unwrap();
+        seed_hub.accept_block(b3.clone()).unwrap();
+        seed_hub.query.flush().unwrap();
+        peer_hub.query.flush().unwrap();
+        (b2, b3, b4, b5, last + 1)
+    };
+    rbitcoin_store::testutil::drop_unsynced_tx_head_pages(&peer_dir.join("store"));
+
+    let seed = start_node(&seed_dir).await;
+    let peer = start_node(&peer_dir).await;
+    peer.hub.query.enter_direct_index_mode().unwrap();
+    peer.hub.ensure_header(&b2.header).unwrap();
+    peer.hub.ensure_header(&b3.header).unwrap();
+    peer.hub.ensure_header(&b4.header).unwrap();
+    let fk5 = peer.hub.ensure_header_fk(&b5.header).unwrap();
+    let raw5 = bitcoin::consensus::encode::serialize(&b5);
+    peer.hub
+        .query
+        .block_queue_enqueue(
+            h_after_b1 + 4,
+            b5.block_hash().to_byte_array(),
+            fk5.0,
+            &raw5,
+        )
+        .unwrap();
+    peer.hub.enable_rpc_wait_received_blocks();
+
+    let targets = [rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        rbitcoin_ibd::sync(&peer, &targets, IbdConfig::for_test()),
+    )
+    .await
+    .expect("halt during sync");
+
+    assert_eq!(peer.tip_height(), Some(h_after_b1 + 1));
+    assert!(
+        peer.hub.query.block_queue_has_height(h_after_b1 + 4),
+        "queued body remains present when halt exits"
+    );
+    assert!(matches!(
+        peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(NetError::Cancelled)
+    ));
+    seed.shutdown().await;
+    peer.shutdown().await;
+    assert!(
+        matches!(&result, Err(NetError::Consensus(msg)) if msg.contains("engine fault repeated")),
+        "expected halt consensus error, got {result:?}"
+    );
 }
 
 /// Empty peer list is a clean protocol error.
@@ -91,7 +334,6 @@ async fn ibd_no_peers_errors() {
         .unwrap_err();
     assert!(err.to_string().contains("no peers") || err.to_string().contains("protocol"));
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Unreachable peer → dial fail / no peers connected (main-loop error arm).
@@ -113,7 +355,6 @@ async fn ibd_unreachable_peer_errors() {
         "unexpected: {s}"
     );
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Under `Peerless::Redial` the last initial wave is not the end of
@@ -196,8 +437,6 @@ async fn ibd_redial_keeps_dialing_until_a_peer_or_cancel() {
     let _ = std::fs::remove_dir_all(&dark_dir);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A row added to the shared book after catch-up starts (the deferred DNS
@@ -263,8 +502,6 @@ async fn ibd_dials_a_row_added_to_the_shared_book_mid_catch_up() {
 
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 fn logs_from_sync() -> impl Fn() -> Vec<String> {
@@ -329,8 +566,6 @@ async fn ibd_redials_immediately_and_does_not_invent_a_rehydrate() {
     }
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A block left in the RAM body queue above the tip is noted into confirm.
@@ -374,8 +609,6 @@ async fn ibd_notes_a_body_queue_row_above_the_tip() {
     );
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A first dial wave that reaches no one is not the end of catch-up while the
@@ -440,8 +673,6 @@ async fn ibd_dials_a_second_wave_when_the_first_reaches_no_one() {
     let _ = std::fs::remove_dir_all(&fresh_dir);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A seeded header batch and the getdata that connects it reach the seed's
@@ -476,8 +707,6 @@ async fn seeded_catch_up_passes_an_unrelated_invalid_header() {
     assert_eq!(peer.hub.best_header_height(), 2);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 #[test]

@@ -212,7 +212,12 @@ pub fn mine_regtest_paying(
     )
 }
 
-/// [`mine_regtest_paying_bits`] that returns an error when the nonce span misses.
+/// Header version of the fixture miners: the buried minimum after BIP65
+/// (regtest height 1), enough for BIP66 and BIP65.
+const FIXTURE_BLOCK_VERSION: i32 = 4;
+
+/// One regtest block at `bits` and header `version` (generate passes Core's
+/// `BlockAssembler` version). Errors when the nonce span misses.
 pub fn try_mine_regtest_paying_bits(
     prev: BlockHash,
     time: u32,
@@ -220,6 +225,7 @@ pub fn try_mine_regtest_paying_bits(
     script_pubkey: ScriptBuf,
     extra_txs: Vec<Transaction>,
     bits: CompactTarget,
+    version: i32,
 ) -> Result<Block, &'static str> {
     // The nonce search is shared with signet. Only regtest generate refuses
     // a target one span cannot meet, and it does that before searching.
@@ -227,14 +233,15 @@ pub fn try_mine_regtest_paying_bits(
         return Err("regtest pow grind exhausted");
     }
     let mut block =
-        assemble_regtest_paying_bits(prev, time, height, script_pubkey, extra_txs, bits);
+        assemble_regtest_paying_bits(prev, time, height, script_pubkey, extra_txs, bits, version);
     if !try_grind_regtest_pow(&mut block.header) {
         return Err("regtest pow grind exhausted");
     }
     Ok(block)
 }
 
-/// [`mine_regtest_paying`] at caller-chosen `bits` (the next-work result).
+/// [`mine_regtest_paying`] at caller-chosen `bits` (the next-work result),
+/// version 4.
 pub fn mine_regtest_paying_bits(
     prev: BlockHash,
     time: u32,
@@ -243,8 +250,16 @@ pub fn mine_regtest_paying_bits(
     extra_txs: Vec<Transaction>,
     bits: CompactTarget,
 ) -> Block {
-    try_mine_regtest_paying_bits(prev, time, height, script_pubkey, extra_txs, bits)
-        .expect("regtest pow grind exhausted")
+    try_mine_regtest_paying_bits(
+        prev,
+        time,
+        height,
+        script_pubkey,
+        extra_txs,
+        bits,
+        FIXTURE_BLOCK_VERSION,
+    )
+    .expect("regtest pow grind exhausted")
 }
 
 fn assemble_regtest_paying_bits(
@@ -254,11 +269,10 @@ fn assemble_regtest_paying_bits(
     script_pubkey: ScriptBuf,
     extra_txs: Vec<Transaction>,
     bits: CompactTarget,
+    version: i32,
 ) -> Block {
-    // Post-BIP65 (regtest height 1) requires nVersion ≥ 4. Core generate uses
-    // VERSIONBITS_TOP_BITS; 4 is the buried minimum and enough for dersig/cltv.
     let header = Header {
-        version: Version::from_consensus(4),
+        version: Version::from_consensus(version),
         prev_blockhash: prev,
         merkle_root: TxMerkleNode::from_byte_array([0u8; 32]),
         time,
@@ -284,6 +298,7 @@ fn assemble_regtest_paying_bits(
 /// which is the only solution `OP_TRUE` accepts. PoW is a nonce grind against
 /// signet's genesis target (`0x1e0377ae`, about 5e6 hashes, not regtest's
 /// `0x207fffff`).
+#[allow(clippy::too_many_arguments)] // the header fields and the coinbase payee
 pub fn mine_op_true_signet_paying(
     params: &ChainParams,
     prev: BlockHash,
@@ -292,9 +307,10 @@ pub fn mine_op_true_signet_paying(
     bits: CompactTarget,
     script_pubkey: ScriptBuf,
     extra_txs: Vec<Transaction>,
+    version: i32,
 ) -> Block {
     let header = Header {
-        version: Version::from_consensus(4),
+        version: Version::from_consensus(version),
         prev_blockhash: prev,
         merkle_root: TxMerkleNode::from_byte_array([0u8; 32]),
         time,

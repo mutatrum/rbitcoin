@@ -323,6 +323,8 @@ pub struct RpcOpts {
     /// RPC tip waits drain the tip-accept lane. Set only from
     /// [`NodeEnv::rpc_wait_tip_idle`].
     pub wait_tip_idle: bool,
+    /// Also drain received IBD work for peer-sync tip reads.
+    pub wait_received_blocks: bool,
     /// `getnetworkinfo.version`. Default 190000. Bark captaind needs 310000.
     pub client_version: u64,
 }
@@ -341,6 +343,7 @@ impl Default for RpcOpts {
             rest: false,
             package_dialect: false,
             wait_tip_idle: false,
+            wait_received_blocks: false,
             client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
         }
     }
@@ -374,6 +377,8 @@ pub struct NodeEnv {
     /// `RBITCOIN_RPC_WAIT_TIP_IDLE` is on: `getblockcount`, `getbestblockhash`,
     /// and `wait_height` wait until the tip-accept lane is empty.
     pub rpc_wait_tip_idle: bool,
+    /// `RBITCOIN_RPC_WAIT_TIP_IDLE=received` also waits for the IBD writer.
+    pub rpc_wait_received_blocks: bool,
 }
 
 impl NodeEnv {
@@ -389,6 +394,8 @@ impl NodeEnv {
         let mut var = |key: &'static str| (key, get(key));
         let bq_bytes = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_BYTES"))?;
         let bq_gib = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_GB"))?;
+        let wait = var("RBITCOIN_RPC_WAIT_TIP_IDLE");
+        let rpc_wait_received_blocks = wait.1.as_deref() == Some(OsStr::new("received"));
         Ok(Self {
             p2p_max_inbound: env_num(var("RBITCOIN_P2P_MAX_INBOUND"))?,
             bq_assign_stop_bytes: bq_bytes
@@ -398,7 +405,8 @@ impl NodeEnv {
             sh_force_rebuild: env_flag(var("RBITCOIN_SH_FORCE_REBUILD"))?,
             sh_auto_rebuild: env_flag_set(var("RBITCOIN_SH_AUTO_REBUILD"))?,
             rpc_package_dialect: env_flag(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
-            rpc_wait_tip_idle: env_flag(var("RBITCOIN_RPC_WAIT_TIP_IDLE"))?,
+            rpc_wait_tip_idle: rpc_wait_received_blocks || env_flag(wait)?,
+            rpc_wait_received_blocks,
         })
     }
 }
@@ -589,8 +597,11 @@ pub struct NodeConfig {
     pub asmap: Option<PathBuf>,
     /// `--ua-comment` fragments (BIP14 parens in subversion).
     pub uacomments: Vec<String>,
-    /// `--test-activation-height=name@height` (regtest).
+    /// `--test-activation-height=name@height` (every network but mainnet).
     pub test_activation_heights: Vec<(String, u32)>,
+    /// `--version-bits-params=deployment:start:end[:min_activation_height]`
+    /// (Core `-vbparams`).
+    pub version_bits_params: Vec<rbitcoin_consensus::versionbits::VersionBitsParams>,
     /// `--test=bip94` (Core `-test=bip94`): BIP94 on regtest.
     pub test_bip94: bool,
     /// `--regtest-pow-bits` compact bits fixed for every regtest block >= 1, or
@@ -622,7 +633,8 @@ pub struct NodeConfig {
     pub mock_time: Option<i64>,
     /// `--max-tip-age` seconds (`None` = 24h default on ChainHub).
     pub max_tip_age_secs: Option<u64>,
-    /// `--block-version` GBT override (`None` = default).
+    /// `--block-version` override of the generate and template version
+    /// (`None` = Core `ComputeBlockVersion`). Regtest only.
     pub block_version: Option<i32>,
     /// `--block-min-tx-fee` as BTC/kvB text (`None` = default 1 sat/kvB).
     pub block_min_tx_fee_btc: Option<String>,
@@ -744,6 +756,7 @@ impl Default for NodeConfig {
             asmap: None,
             uacomments: Vec::new(),
             test_activation_heights: Vec::new(),
+            version_bits_params: Vec::new(),
             test_bip94: false,
             regtest_pow_bits: None,
             regtest_block_time: None,
@@ -930,6 +943,11 @@ impl NodeConfig {
                     NodeError::Config(format!("test_activation_height {name}@{height}: {e}"))
                 })?;
         }
+        for vb in &self.version_bits_params {
+            params
+                .apply_version_bits_params(vb)
+                .map_err(|e| NodeError::Config(e.into()))?;
+        }
         if self.test_bip94 {
             params
                 .apply_test_bip94()
@@ -992,6 +1010,12 @@ impl NodeConfig {
             return Err(NodeError::Config(
                 "signet-block-time must be greater than zero".into(),
             ));
+        }
+        // Core `BlockAssembler` reads `-blockversion` only on regtest
+        // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
+        // leftover flag from silently stopping a miner's signals.
+        if self.block_version.is_some() && self.network != Network::Regtest {
+            return Err(NodeError::Config("block-version is regtest only".into()));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));
@@ -1564,6 +1588,7 @@ impl NodeConfig {
 
 impl NodeConfig {
     /// Apply one conf / CLI-equivalent `key=value`. Unknown keys are not errors.
+    #[allow(clippy::cognitive_complexity)] // one arm per conf key
     pub fn apply_kv(&mut self, key: &str, val: &str) -> Result<ConfApply, NodeError> {
         let key_l = key.to_ascii_lowercase().replace('-', "_");
         match key_l.as_str() {
@@ -1616,7 +1641,7 @@ impl NodeConfig {
                 }
             }
             "no_discover" => {
-                self.listen.discover = !is_conf_true(val);
+                self.listen.discover = !conf_bool("no_discover", val)?;
             }
             "discover_from_peers" => {
                 self.listen.discover_from_peers = conf_bool("discover_from_peers", val)?
@@ -2038,6 +2063,11 @@ impl NodeConfig {
                 self.test_activation_heights
                     .push((name.to_string(), height));
             }
+            "version_bits_params" => {
+                let vb = rbitcoin_consensus::versionbits::VersionBitsParams::parse(val)
+                    .map_err(|e| NodeError::Config(format!("version_bits_params: {e}")))?;
+                self.version_bits_params.push(vb);
+            }
             "test" => match val {
                 "bip94" => self.test_bip94 = true,
                 other => {
@@ -2076,9 +2106,14 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
-                        || self.listen.p2p_extra.contains(&g.addr)
-                        || self.listen.onion_bind == Some(g.addr);
+                    let mut listening = false;
+                    if self.listen.p2p == P2pListen::Socket(g.addr) {
+                        listening = true;
+                    } else if self.listen.p2p_extra.contains(&g.addr) {
+                        listening = true;
+                    } else if self.listen.onion_bind == Some(g.addr) {
+                        listening = true;
+                    }
                     if !listening {
                         if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
                             self.listen.p2p_extra.push(g.addr);
@@ -2288,7 +2323,7 @@ impl NodeConfig {
                     self.alert_notify = Some(val.to_string());
                 }
             }
-            "no_seeds" => self.listen.use_seeds = !is_conf_true(val),
+            "no_seeds" => self.listen.use_seeds = !conf_bool("no_seeds", val)?,
             "regtest" => {
                 if conf_network_bool("regtest", val)? {
                     self.network = Network::Regtest;
@@ -2347,14 +2382,6 @@ pub fn is_listen_off(val: &str) -> bool {
     matches!(
         val.to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
-    )
-}
-
-#[doc(hidden)]
-pub fn is_conf_true(val: &str) -> bool {
-    matches!(
-        val.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | ""
     )
 }
 

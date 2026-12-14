@@ -1,17 +1,11 @@
+use crate::testutil::tmp;
 use rbitcoin_store::bdz::BdzMphf;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::scripthash_layout::{pack8, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN};
 use rbitcoin_store::scripthash_mphf::*;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
 
 use rbitcoin_primitives::Fk;
-
-fn tmp() -> PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("sh-mphf");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn key(tag: u8) -> ShHeadKey {
     let mut k = [0u8; SH_HEAD_KEY_LEN];
@@ -22,7 +16,7 @@ fn key(tag: u8) -> ShHeadKey {
 
 #[test]
 fn pread_file_exact_reports_the_pread_errno() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     // A directory fd reports EISDIR. Windows `File::open` of a directory
     // fails before pread, so this half stays on unix.
     #[cfg(unix)]
@@ -52,7 +46,7 @@ fn pread_file_exact_reports_the_pread_errno() {
 
 #[test]
 fn sh_mphf_two_keys_get_and_miss() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let a = ShHeadValue::inline_one(Fk(11));
     let b = ShHeadValue::inline_one(Fk(22));
@@ -92,7 +86,7 @@ fn sh_mphf_two_keys_get_and_miss() {
 
 #[test]
 fn sh_mphf_update_inline_to_slab() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let one = ShHeadValue::inline_one(Fk(3));
     let h = MphfHead::write_pack8(&base, &[(key(4), pack8(&one).unwrap())]).unwrap();
@@ -112,7 +106,7 @@ fn sh_mphf_update_inline_to_slab() {
 
 #[test]
 fn sh_mphf_empty_and_extent_last_only() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let h = MphfHead::write_pack8(&base, &[]).unwrap();
     assert!(h.is_empty());
@@ -128,7 +122,7 @@ fn sh_mphf_empty_and_extent_last_only() {
 
 #[test]
 fn sh_mphf_write_keys_zero_val_then_rewrite_slots() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let k1 = key(1);
     let k2 = key(2);
@@ -138,6 +132,8 @@ fn sh_mphf_write_keys_zero_val_then_rewrite_slots() {
     let s2 = h.slot_for_key16(&k2).unwrap();
     let a = pack8(&ShHeadValue::inline_one(Fk(11))).unwrap();
     let b = pack8(&ShHeadValue::inline_one(Fk(22))).unwrap();
+    h.rewrite_val_slots(&[]).unwrap();
+    assert!(h.get(&k1).unwrap().unwrap().is_empty());
     h.rewrite_val_slots(&[(s1, a), (s2, b)]).unwrap();
     assert_eq!(
         h.get(&k1).unwrap().unwrap(),
@@ -152,7 +148,7 @@ fn sh_mphf_write_keys_zero_val_then_rewrite_slots() {
 
 #[test]
 fn sh_mphf_rewrite_val_edges_keep_middle_and_length() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let keys: Vec<ShHeadKey> = (1..=4).map(key).collect();
     let recs: Vec<(ShHeadKey, u64)> = keys
@@ -193,7 +189,7 @@ fn sh_mphf_rewrite_val_edges_keep_middle_and_length() {
 
 #[test]
 fn sh_mphf_rewrite_val_oob_does_not_tear() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let k1 = key(1);
     let k2 = key(2);
@@ -230,7 +226,7 @@ fn val_window_spans_split_on_gap() {
 
 #[test]
 fn rewrite_val_windows_last_duplicate_wins() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let path = dir.join("val");
     let mut raw = vec![0u8; 16 * 8];
     for slot in 0..16u32 {
@@ -258,7 +254,7 @@ fn rewrite_val_windows_last_duplicate_wins() {
 
 #[test]
 fn sh_mphf_duplicate_key16_does_not_clone_sort_mix64() {
-    let dir = tmp();
+    let dir = tmp("sh-mphf");
     let base = dir.join("00");
     let a = ShHeadValue::inline_one(Fk(11));
     let recs = [(key(1), pack8(&a).unwrap()), (key(1), pack8(&a).unwrap())];

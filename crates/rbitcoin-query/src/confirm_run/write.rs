@@ -307,23 +307,13 @@ pub fn confirm_write_phase(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,
-    batch: ScriptOkBatch,
-) -> Result<Vec<rbitcoin_primitives::Fk>, ConfirmError> {
-    confirm_write_phase_or_return(query, params, milestone, batch).map_err(|(e, _)| e)
-}
-
-/// [`confirm_write_phase`] that hands the batch back on error, so a caller
-/// that retries the wave can offer its bodies back.
-#[allow(clippy::result_large_err)] // the batch is the point of the error
-pub fn confirm_write_phase_or_return(
-    query: &Query,
-    params: &ChainParams,
-    milestone: Milestone,
     mut batch: ScriptOkBatch,
-) -> Result<Vec<rbitcoin_primitives::Fk>, (ConfirmError, ScriptOkBatch)> {
-    write_phase(query, params, milestone, &mut batch).map_err(|e| (e, batch))
+) -> Result<Vec<rbitcoin_primitives::Fk>, ConfirmError> {
+    write_phase(query, params, milestone, &mut batch)
 }
 
+/// [`confirm_write_phase`] on a batch the caller keeps. IBD offers a failed
+/// batch's bodies back and frees a finished one off the write thread.
 #[doc(hidden)]
 pub fn write_phase(
     query: &Query,
@@ -340,9 +330,11 @@ pub fn write_phase(
     let result = write_phase_inner(query, params, milestone, batch);
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
-    if result.is_ok() && !batch.trust_script_warns.is_empty() {
-        for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
-            let _ = rbitcoin_consensus::soften_at(Some(h), err);
+    if result.is_ok() {
+        if !batch.trust_script_warns.is_empty() {
+            for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
+                let _ = rbitcoin_consensus::soften_at(Some(h), err);
+            }
         }
     }
     scope.finish(&ids, result.as_ref().err(), true);
@@ -646,12 +638,14 @@ pub const REPLAY_BATCH: usize = 8;
 #[doc(hidden)]
 pub const REPLAY_STATUS_MS: u64 = 10_000;
 
-/// Rewrite spend annotations above the durable marker, then `sync_data` and advance it.
+/// Rewrite spend annotations the durable marker does not cover, then `sync_data` and advance it.
 ///
 /// Idempotent. A missing marker has no device-flushed cursor, so every height
 /// above genesis is rewritten before the marker is published at the surviving tip.
-/// Returns how many heights were rewritten. Call this on process open after
-/// tip-window revalidation.
+/// A marker ahead of the spend-delta commit's sealed tip rewrites from that
+/// tip: the commit does not hold the spends in between. Returns how many
+/// heights were rewritten. Call this on process open after tip-window
+/// revalidation.
 pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
     // Before any return: a crash can leave no block at all, and every delta
     // spend is then above the tip.
@@ -681,7 +675,16 @@ pub fn replay_spend_annotations(query: &Query) -> Result<u32, ConfirmError> {
         .spend_annotated_through()
         .map_err(ConfirmError::from)?;
     let a = match annotated {
-        Some(h) => h.min(tip),
+        Some(h) => {
+            let marker = h.min(tip);
+            let floor = query.store().spend_replay_floor(marker);
+            if floor < marker {
+                rbitcoin_log::info!(
+                    "store: spend durable marker {marker} is ahead of spent.delta sealed tip {floor}; replaying ({floor}, {tip}]"
+                );
+            }
+            floor
+        }
         None => {
             rbitcoin_log::info!("store: no spend durable marker; replaying (0, {tip}]");
             0
@@ -1008,7 +1011,10 @@ pub fn fill_planned_create_layout_after_commit(
     let mut need: U64Map<Vec<u32>> = U64Map::default();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
-            if sfk.is_null() || cfk.is_null() {
+            if sfk.is_null() {
+                continue;
+            }
+            if cfk.is_null() {
                 continue;
             }
             if batch_parents.get_spender_abs(cfk, vout).is_some() {
@@ -1023,7 +1029,12 @@ pub fn fill_planned_create_layout_after_commit(
         return Ok(());
     }
     if !planned_fks.is_empty() {
-        if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
+        if loc.len() != planned_fks.len() {
+            return Err(ConfirmError::Store(StoreError::Corrupt(
+                "invariant: append loc length",
+            )));
+        }
+        if packed.len() != planned_fks.len() {
             return Err(ConfirmError::Store(StoreError::Corrupt(
                 "invariant: append loc length",
             )));

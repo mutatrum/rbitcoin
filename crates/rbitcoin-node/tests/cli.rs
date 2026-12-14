@@ -129,6 +129,7 @@ fn operator_conf_and_argv() {
         "--alert-notify",
         "--startup-notify",
         "--test-activation-height",
+        "--version-bits-params",
         "--regtest-pow-bits",
         "--regtest-block-time",
         "--regtest-retarget-interval",
@@ -1311,7 +1312,6 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
         "{err:?}"
     );
     drop(q);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A refused restart must not cut the stem. The sidecar can be on disk
@@ -1479,7 +1479,7 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
 /// off is stored and reported, and it does not warn about disk.
 #[test]
 fn startup_warns_about_keep_disk_only_when_prune_is_on() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
     let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
     let off = ready_config([
         "rbitcoin-node",
@@ -1516,7 +1516,6 @@ fn startup_warns_about_keep_disk_only_when_prune_is_on() {
         "{logs:?}"
     );
     drop(q);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The sidecar can say nothing was dropped while the witness stem still
@@ -1832,6 +1831,24 @@ fn env_flags_take_one_true_zero_or_false() {
             assert!(config.rpc.wait_tip_idle);
         }
         other => panic!("expected assembled config, got {other:?}"),
+    }
+}
+
+#[test]
+fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
+    let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
+    let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
+    else {
+        panic!("expected assembled config");
+    };
+    assert!(config.rpc.wait_tip_idle);
+    assert!(config.rpc.wait_received_blocks);
+    for value in ["1", "true", "0", "false", ""] {
+        assert!(
+            !env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", value)])
+                .unwrap()
+                .rpc_wait_received_blocks
+        );
     }
 }
 
@@ -2216,6 +2233,32 @@ fn test_bip94_from_argv_and_conf() {
     let unknown = c.apply_kv("test", "addrman").unwrap_err().to_string();
     assert!(unknown.contains("bip94"), "{unknown}");
     assert!(operator_usage().contains("--test bip94"));
+}
+
+/// Core `BlockAssembler` honours `-blockversion` only when the chain mines
+/// blocks on demand (regtest). Core ignores it elsewhere without a word;
+/// rbitcoin refuses to start, so a miner cannot stop signalling by a
+/// leftover flag.
+#[test]
+fn block_version_is_regtest_only() {
+    let regtest = ready_config(["rbitcoin-node", "--network=regtest", "--block-version=1337"]);
+    regtest.validate().unwrap();
+    assert_eq!(regtest.block_version, Some(1337));
+    for network in [
+        "--network=mainnet",
+        "--network=testnet",
+        "--network=testnet4",
+        "--network=testnet5",
+        "--network=signet",
+    ] {
+        let off = ready_config(["rbitcoin-node", network, "--block-version=1337"]);
+        let err = off.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("block-version is regtest only"),
+            "{network}: {err}"
+        );
+        ready_config(["rbitcoin-node", network]).validate().unwrap();
+    }
 }
 
 #[test]

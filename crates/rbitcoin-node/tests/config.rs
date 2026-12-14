@@ -817,6 +817,8 @@ fn conf_keys_parse_and_error_paths() {
         ("log_level=\n", "log_level"),
         ("network=notanet\n", "network"),
         ("milestone=x\n", "milestone"),
+        ("no_seeds=2\n", "no_seeds"),
+        ("no_discover=y\n", "no_discover"),
     ] {
         let p = dir.join(format!("bad-{needle}.conf"));
         std::fs::write(&p, body).unwrap();
@@ -835,6 +837,44 @@ fn conf_keys_parse_and_error_paths() {
     std::fs::write(&file_dd, b"x").unwrap();
     let cfg_f = NodeConfig::default().with_datadir(&file_dd);
     assert!(cfg_f.ensure_datadir().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The SHRINCSnet settings of `docs/operator/operations.md`, as a node reads
+/// them: PortlandHODL's post-quantum signet. Its challenge and 150-second
+/// blocks give its message start, `p2mr@1850` turns on P2MR and
+/// OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover, and
+/// its seed is a `connect=` host, which catch-up dials. A `seed_node=` alone
+/// would leave a fresh node with no catch-up target.
+#[test]
+fn shrincsnet_settings_from_the_operator_docs() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operator/operations.md"),
+    )
+    .unwrap();
+    let section = &doc[doc.find("### SHRINCSnet").expect("SHRINCSnet section")..];
+    let block = section
+        .split("```")
+        .nth(1)
+        .expect("SHRINCSnet settings block");
+    let dir = std::env::temp_dir().join(format!("rbitcoin-shrincsnet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("bitcoin.conf");
+    std::fs::write(&conf, block).unwrap();
+    let mut cfg = NodeConfig::default().with_datadir(dir.join("data"));
+    cfg.merge_conf_file(&conf).unwrap();
+    cfg.validate().unwrap();
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(p.btc.pow_target_spacing, 150);
+    let challenge = p.signet_challenge.as_ref().unwrap();
+    assert_eq!(
+        rbitcoin_consensus::signet_magic(challenge.as_script()),
+        [0x2d, 0xae, 0x4e, 0x98]
+    );
+    assert!(!p.p2mr_active_at(1849));
+    assert!(p.p2mr_active_at(1850));
+    assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
+    assert!(cfg.listen.has_pinned_connect());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1023,6 +1063,43 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
     );
     let err = c.apply_kv("net-permission", "v1@127.0.0.1").unwrap_err();
     assert!(err.to_string().contains("--net-permission-bind"), "{err}");
+}
+
+#[test]
+fn net_permission_bind_keeps_an_already_listening_address() {
+    let p2p: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+    let extra: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
+    let onion: std::net::SocketAddr = "127.0.0.1:18446".parse().unwrap();
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("listen", "127.0.0.1:18444").unwrap();
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18444")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Socket(p2p));
+    assert!(c.listen.p2p_extra.is_empty());
+    assert_eq!(c.net_perms.whitebind.len(), 1);
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert_eq!(c.listen.p2p_extra, [extra]);
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18445")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert_eq!(c.listen.p2p_extra, [extra]);
+    assert_eq!(c.net_perms.whitebind.len(), 2);
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("listen", "127.0.0.1:18446=onion").unwrap();
+    assert_eq!(c.listen.onion_bind, Some(onion));
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18446")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert!(c.listen.p2p_extra.is_empty());
+    assert_eq!(c.listen.onion_bind, Some(onion));
+    assert_eq!(c.net_perms.whitebind.len(), 1);
 }
 
 #[test]
@@ -1277,4 +1354,66 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
+}
+
+/// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last
+/// value per deployment wins, every network but mainnet, Core's errors.
+#[test]
+fn version_bits_params_set_a_deployment() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
+    let mut cfg = NodeConfig::default();
+    cfg.network = Network::Regtest;
+    assert_eq!(
+        cfg.apply_kv("version-bits-params", "testdummy:-1:0")
+            .unwrap(),
+        ConfApply::Applied
+    );
+    let p = cfg.chain_params().unwrap();
+    let d = p.deployments.get(DeploymentId::TestDummy);
+    assert_eq!(
+        (d.start, d.timeout, d.min_activation_height),
+        (DeploymentStart::AlwaysActive, 0, 0)
+    );
+    cfg.apply_kv("version_bits_params", "testdummy:100:200:288")
+        .unwrap();
+    let p = cfg.chain_params().unwrap();
+    let d = p.deployments.get(DeploymentId::TestDummy);
+    assert_eq!(
+        (d.start, d.timeout, d.min_activation_height),
+        (DeploymentStart::Time(100), 200, 288)
+    );
+    cfg.network = Network::Testnet4;
+    cfg.apply_kv("version_bits_params", "testdummy:-2:0")
+        .unwrap();
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(
+        p.deployments.get(DeploymentId::TestDummy).start,
+        DeploymentStart::NeverActive
+    );
+
+    const MALFORMED: &str =
+        "Version bits parameters malformed, expecting deployment:start:end[:min_activation_height]";
+    for (spec, want) in [
+        ("testdummy:1", MALFORMED),
+        ("testdummy:1:2:3:4", MALFORMED),
+        ("testdummy:x:2", "Invalid nStartTime (x)"),
+        ("testdummy:1:y", "Invalid nTimeout (y)"),
+        ("testdummy:1:2:z", "Invalid min_activation_height (z)"),
+        ("nope:1:2", "Invalid deployment (nope)"),
+    ] {
+        let err = NodeConfig::default()
+            .apply_kv("version_bits_params", spec)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(want), "{spec}: {err}");
+    }
+
+    let mut main = NodeConfig::default();
+    main.apply_kv("version_bits_params", "testdummy:0:1")
+        .unwrap();
+    let err = main.chain_params().unwrap_err().to_string();
+    assert!(
+        err.contains("--version-bits-params may not be used on mainnet"),
+        "{err}"
+    );
 }

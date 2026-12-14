@@ -2,8 +2,8 @@
 """Per-file ceiling for raw store and mempool page writes.
 
 Counts call sites under crates/rbitcoin-store/src and
-crates/rbitcoin-mempool/src. Skips tests/, benches/, *tests.rs, and
-items marked #[cfg(test)]. Comments and strings do not count.
+crates/rbitcoin-mempool/src. Skips tests/, benches/, `tests.rs`,
+`*_tests.rs`, and items marked #[cfg(test)]. Comments and strings do not count.
 
 lint/page-write-baseline.txt is sorted `path<TAB>token<TAB>count` lines
 for counts above zero. A token above its line, a positive token with no
@@ -128,7 +128,7 @@ def scan(root: str) -> dict[str, int]:
             if "tests" in parts or "benches" in parts:
                 continue
             for name in filenames:
-                if not name.endswith(".rs") or name.endswith("tests.rs"):
+                if not name.endswith(".rs") or ratchet.is_test_module_filename(name):
                     continue
                 rel = f"{rel_dir}/{name}"
                 full = os.path.join(dirpath, name)

@@ -195,7 +195,7 @@ pub use sp_read::{
 };
 pub use sp_tweaks::{BlockSpOutpoints, ThinTweakRangeLimits, ThinTweakRow};
 pub use versionbits::{
-    compute_block_version, DeploymentState, ThresholdState, VERSIONBITS_TOP_BITS,
+    compute_block_version, ChainHeader, DeploymentInfo, DeploymentState, SignalStats,
 };
 
 use bitcoin::absolute::LockTime;
@@ -709,8 +709,10 @@ pub struct Query {
     /// dequeued into loadq (low 32 bits, `u32::MAX` = none). One word, so a
     /// take selected before a re-arm cannot overwrite it.
     pub lookup_taken: AtomicU64,
-    /// Highest height whose TipOnly **started** (`u32::MAX` = none).
-    pub lookup_started_hi: AtomicU32,
+    /// Re-arm generation of the last rewind (high 32 bits) and the highest
+    /// height whose TipOnly **started** (low 32 bits, `u32::MAX` = none).
+    /// One word, so a wave selected before a rewind cannot raise it again.
+    pub lookup_started: AtomicU64,
     /// Max height whose Class A append committed (`u32::MAX` = none).
     /// Debug builds only.
     #[cfg(debug_assertions)]
@@ -854,7 +856,8 @@ pub struct Query {
     seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
-    /// True while the net IBD engine is active.
+    /// True while catch-up owns the chain (`ChainHub::begin_catch_up` in
+    /// rbitcoin-net). Only the IBD engine connects blocks then.
     pub ibd_mode: AtomicBool,
     /// In prune+IBD mode, cap for recent witness kept in RAM.
     pub seqsigwit_ram_threshold_bytes: AtomicU64,
@@ -906,8 +909,14 @@ impl MilestonePath {
         self.live == 0
     }
 
-    fn logical_len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn logical_len(&self) -> usize {
         self.slots.len().saturating_sub(self.start)
+    }
+
+    #[doc(hidden)]
+    pub fn live_start(&self) -> usize {
+        self.start
     }
 
     fn slot(&self, height: u32) -> Option<&Option<[u8; 32]>> {
@@ -926,11 +935,13 @@ impl MilestonePath {
         Some(self.start + idx)
     }
 
-    fn hash_at(&self, height: u32) -> Option<[u8; 32]> {
+    #[doc(hidden)]
+    pub fn hash_at(&self, height: u32) -> Option<[u8; 32]> {
         self.slot(height).copied().flatten()
     }
 
-    fn note(&mut self, height: u32, hash: [u8; 32]) {
+    #[doc(hidden)]
+    pub fn note(&mut self, height: u32, hash: [u8; 32]) {
         if self.live == 0 {
             self.wipe();
             self.base = height;
@@ -1002,7 +1013,8 @@ impl MilestonePath {
     ///
     /// The dropped prefix stays in place until it is at least as long as the
     /// live tail.
-    fn drop_through(&mut self, height: u32) {
+    #[doc(hidden)]
+    pub fn drop_through(&mut self, height: u32) {
         if self.live == 0 || height < self.base {
             return;
         }
@@ -1031,9 +1043,13 @@ impl MilestonePath {
     }
 
     /// Copy the live tail once the dropped prefix is the larger part.
-    fn compact(&mut self) {
+    #[doc(hidden)]
+    pub fn compact(&mut self) {
         let live_len = self.logical_len();
-        if self.start == 0 || self.start < live_len {
+        if self.start == 0 {
+            return;
+        }
+        if self.start < live_len {
             return;
         }
         let tail = self.slots.split_off(self.start);
@@ -1168,7 +1184,7 @@ impl Query {
             block_queue_pressure: AtomicBool::new(false),
             soft_confirm_window: AtomicU32::new(0),
             lookup_taken: AtomicU64::new(u32::MAX as u64),
-            lookup_started_hi: AtomicU32::new(u32::MAX),
+            lookup_started: AtomicU64::new(u32::MAX as u64),
             #[cfg(debug_assertions)]
             class_a_hi: AtomicU32::new(u32::MAX),
             sh_run: sh_builder::ShRunBuilder::new(&store_path),
@@ -2687,13 +2703,17 @@ impl Query {
     }
 
     /// Wanted txs in one retained file. One open, coalesced body spans.
-    fn read_spill_rows(
+    #[doc(hidden)]
+    pub fn read_spill_rows(
         &self,
         height: u32,
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
-        if wants.is_empty() || !self.retained_for_height(height)? {
+        if wants.is_empty() {
+            return Ok(out);
+        }
+        if !self.retained_for_height(height)? {
             return Ok(out);
         }
         note_seqsigwit_spill_read_hook(self);
@@ -2833,13 +2853,17 @@ impl Query {
         self.note_seqsigwit_ram_at(height, hash, tx_fks)
     }
 
-    pub(crate) fn note_seqsigwit_ram_at(
+    #[doc(hidden)]
+    pub fn note_seqsigwit_ram_at(
         &self,
         height: Height,
         block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
-        if !self.prune_seqsigwit() || tx_fks.is_empty() {
+        if !self.prune_seqsigwit() {
+            return Ok(());
+        }
+        if tx_fks.is_empty() {
             return Ok(());
         }
         let threshold = self.seqsigwit_ram_threshold_bytes();
@@ -2905,21 +2929,31 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
-        while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
-            let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
-                break;
-            };
-            let old_fks = old_fks.clone();
-            g.by_height.remove(&old_h);
-            for fk in old_fks {
-                if let Some(id) = fk.get() {
-                    if let Some(old) = g.by_fk.remove(&id) {
-                        g.bytes = g.bytes.saturating_sub(
-                            old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
-                        );
-                        g.evictions = g.evictions.saturating_add(1);
+        loop {
+            let mut evict = false;
+            if g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize {
+                evict = true;
+            } else if g.bytes > threshold {
+                evict = true;
+            }
+            if evict {
+                let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
+                    break;
+                };
+                let old_fks = old_fks.clone();
+                g.by_height.remove(&old_h);
+                for fk in old_fks {
+                    if let Some(id) = fk.get() {
+                        if let Some(old) = g.by_fk.remove(&id) {
+                            g.bytes = g.bytes.saturating_sub(
+                                old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
+                            );
+                            g.evictions = g.evictions.saturating_add(1);
+                        }
                     }
                 }
+            } else {
+                break;
             }
         }
         Ok(())
@@ -3027,8 +3061,8 @@ impl Query {
         } else {
             Some(height.saturating_sub(1))
         };
-        self.set_lookup_taken_hi(rewind);
-        self.set_lookup_started_hi(rewind);
+        let gen = self.set_lookup_taken_hi(rewind);
+        self.set_lookup_started_hi(gen, rewind);
         #[cfg(debug_assertions)]
         self.set_class_a_hi(rewind);
         self.block_queue_drop_resolved_from(height);
@@ -3416,6 +3450,12 @@ pub fn lookup_taken_word(gen: u32, hi: u32) -> u64 {
     DisjointBits::place_above(u64::from(hi), u64::from(gen), 32)
 }
 
+/// `gen` was read before re-arm `other`. The generation wraps, so this
+/// compares the wrapping distance.
+fn rearm_gen_before(gen: u32, other: u32) -> bool {
+    (gen.wrapping_sub(other) as i32).is_negative()
+}
+
 impl Query {
     /// True if this outpoint is spent on the **best chain** (durable confirmed-strong).
     ///
@@ -3564,14 +3604,31 @@ impl Query {
 
     /// Re-arm the lookup consume high-water (disconnect, reject, rewind).
     /// `None` resets. Bumps the generation so a take selected earlier does
-    /// not advance past it.
-    pub fn set_lookup_taken_hi(&self, hi: Option<u32>) {
-        let lo = u64::from(hi.unwrap_or(u32::MAX));
+    /// not advance past it, and returns the generation it stored.
+    pub fn set_lookup_taken_hi(&self, hi: Option<u32>) -> u32 {
+        let lo = hi.unwrap_or(u32::MAX);
+        let prev = self
+            .lookup_taken
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                Some(lookup_taken_word(((cur >> 32) as u32).wrapping_add(1), lo))
+            })
+            .unwrap_or_else(|cur| cur);
+        ((prev >> 32) as u32).wrapping_add(1)
+    }
+
+    /// Lower the mark to `hi` if it is above, in one step, so a rewind another
+    /// thread makes in between is kept. An unset mark stays unset. Bumps the
+    /// generation like [`Self::set_lookup_taken_hi`].
+    pub fn lower_lookup_taken_hi(&self, hi: u32) {
         let _ =
             self.lookup_taken
                 .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
                     let gen = ((cur >> 32) as u32).wrapping_add(1);
-                    Some(lookup_taken_word(gen, lo as u32))
+                    let lo = match cur as u32 {
+                        u32::MAX => u32::MAX,
+                        cur_lo => cur_lo.min(hi),
+                    };
+                    Some((u64::from(gen) << 32) | u64::from(lo))
                 });
     }
 
@@ -3587,7 +3644,7 @@ impl Query {
     }
 
     pub fn lookup_started_hi(&self) -> Option<u32> {
-        let h = self.lookup_started_hi.load(AtomicOrdering::Acquire);
+        let h = self.lookup_started.load(AtomicOrdering::Acquire) as u32;
         if h == u32::MAX {
             None
         } else {
@@ -3595,15 +3652,38 @@ impl Query {
         }
     }
 
-    pub fn set_lookup_started_hi(&self, hi: Option<u32>) {
-        self.lookup_started_hi
-            .store(hi.unwrap_or(u32::MAX), AtomicOrdering::Release);
+    /// Rewind (or set) [`Self::lookup_started_hi`] under re-arm generation
+    /// `gen`, the value [`Self::set_lookup_taken_hi`] returned for this
+    /// re-arm, so a wave selected before the re-arm cannot raise it. A
+    /// re-arm older than the one the mark holds leaves it.
+    pub fn set_lookup_started_hi(&self, gen: u32, hi: Option<u32>) {
+        let word = lookup_taken_word(gen, hi.unwrap_or(u32::MAX));
+        let _ = self.lookup_started.try_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |cur| (!rearm_gen_before(gen, (cur >> 32) as u32)).then_some(word),
+        );
     }
 
-    /// Advance [`Self::lookup_started_hi`] to `hi` if higher (never rewind).
-    pub fn note_lookup_tiponly_start(&self, hi: u32) {
-        let next = self.lookup_started_hi().unwrap_or(0).max(hi);
-        self.set_lookup_started_hi(Some(next));
+    /// Advance [`Self::lookup_started_hi`] to `hi` if higher, in one step, for
+    /// a wave selected at re-arm generation `gen`. A wave selected before the
+    /// last rewind leaves the mark: its take fails, so it writes nothing.
+    pub fn note_lookup_tiponly_start(&self, gen: u32, hi: u32) {
+        let _ = self.lookup_started.try_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |cur| {
+                let rewound_at = (cur >> 32) as u32;
+                if rearm_gen_before(gen, rewound_at) {
+                    return None;
+                }
+                let next = match cur as u32 {
+                    u32::MAX => hi,
+                    started => started.max(hi),
+                };
+                Some(lookup_taken_word(rewound_at, next))
+            },
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -4400,9 +4480,13 @@ impl Query {
     }
 
     /// Drop the sender when `ibd-confirm-write` exits so a later clear does
-    /// not wait on a thread that is gone.
+    /// not wait on a thread that is gone. The writer paced its barriers, so
+    /// the one it left owed runs here.
     pub fn detach_confirm_write(&self) {
         *self.confirm_write.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Err(e) = self.seal_owed_tip() {
+            rbitcoin_log::warn!("store: IBD tip flush failed as the confirm writer left: {e}");
+        }
     }
 
     /// Drop Class A body association for `hash` (header row kept; txs not freed).

@@ -368,6 +368,130 @@ fn rpc_wait_tip_idle_is_off_until_set() {
 }
 
 #[tokio::test]
+async fn sample_idle_retries_when_a_whole_job_overlaps_the_sample() {
+    let _lane = LanePermit::take();
+    let mut calls = 0;
+    let stable = sample_idle(|| {
+        calls += 1;
+        if calls == 1 {
+            begin_job();
+            end_job();
+        }
+        calls
+    })
+    .await;
+    assert_eq!(stable, 2);
+}
+
+/// A new request must not block on a queue scan or inherit its result.
+#[tokio::test(flavor = "current_thread")]
+async fn received_tip_wait_can_register_and_cancel_during_the_idle_scan() {
+    use rbitcoin_net::NetError;
+    use std::time::Duration;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-scan");
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let request = || hub.pending_ibd_tip_read().unwrap().unwrap();
+    let first = request();
+    let cancelled = request();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, exit) = std::sync::mpsc::channel();
+    let scan = thread::spawn(move || {
+        let mut resumed = false;
+        readers.release_if_idle(|| {
+            entered.send(()).unwrap();
+            resumed = exit.recv_timeout(Duration::from_secs(3)).is_ok();
+            true
+        });
+        (readers, resumed)
+    });
+    started.await.unwrap();
+    drop(cancelled);
+    let second = request();
+    let timed_out = request().wait(Duration::ZERO).await;
+    let _ = release.send(());
+    let (readers, resumed) = scan.join().unwrap();
+    assert!(resumed, "the scan blocked the request task");
+    assert!(matches!(timed_out, Err(NetError::Timeout)));
+    first.wait(Duration::ZERO).await.unwrap();
+    assert!(matches!(
+        second.wait(Duration::ZERO).await,
+        Err(NetError::Timeout)
+    ));
+    readers.finish();
+}
+
+#[tokio::test]
+async fn received_tip_wait_retires_only_its_own_generation() {
+    use rbitcoin_net::NetError;
+    use std::time::Duration;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-wait-drop");
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let request = || hub.pending_ibd_tip_read().unwrap().unwrap();
+    let expired = request().wait(Duration::ZERO).await;
+    assert!(matches!(expired, Err(NetError::Timeout)));
+    readers.release_if_idle(|| panic!("expired read still triggers a queue scan"));
+
+    let previous = request();
+    readers.release_if_idle(|| true);
+    let current = request();
+    drop(request());
+    previous.wait(Duration::ZERO).await.unwrap();
+    readers.release_if_idle(|| true);
+    current.wait(Duration::ZERO).await.unwrap();
+
+    let abandoned = request();
+    drop(readers);
+    hub.resume_rpc_tip_reads_for_follow();
+    hub.register_ibd_tip_readers().unwrap().finish();
+    assert!(matches!(
+        abandoned.wait(Duration::ZERO).await,
+        Err(NetError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn aborted_tip_reader_cannot_borrow_the_next_coordinator_release() {
+    use rbitcoin_net::NetError;
+    use std::time::Duration;
+
+    let _lane = LanePermit::take();
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-reader-restart");
+    let hub = Arc::new(hub);
+    hub.enable_rpc_wait_received_blocks();
+    let deadline = Duration::from_secs(5);
+    for _ in 0..8 {
+        let first = hub.register_ibd_tip_readers().unwrap();
+        let old = Arc::clone(&hub);
+        let pending = thread::spawn(move || old.wait_received_tip_for_rpc(deadline));
+        tokio::time::timeout(deadline, first.requested())
+            .await
+            .unwrap();
+
+        // Restart immediately. The first reader may still be waking up.
+        drop(first);
+        hub.resume_rpc_tip_reads_for_follow();
+        let next = hub.register_ibd_tip_readers().unwrap();
+        let fresh = Arc::clone(&hub);
+        let current = thread::spawn(move || fresh.wait_received_tip_for_rpc(deadline));
+        tokio::time::timeout(deadline, next.requested())
+            .await
+            .unwrap();
+        next.release_if_idle(|| true);
+        next.finish();
+
+        assert!(matches!(pending.join().unwrap(), Err(NetError::Cancelled)));
+        current
+            .join()
+            .unwrap()
+            .expect("new session released its own reader");
+    }
+}
+
+#[tokio::test]
 async fn lane_sync_from_current_thread_runtime() {
     let _lane = LanePermit::take();
     assert_eq!(run_on_tip_accept(|| 7), 7);

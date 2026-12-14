@@ -207,6 +207,15 @@ pub fn parse_hash32_display(hex: &str) -> Result<[u8; 32], Value> {
         .map_err(|e| rpc_error(ERR_INVALID_PARAMS, e.to_string()))
 }
 
+/// The node's consensus parameters, including operator overlays such as
+/// `--version-bits-params`, or the network defaults without a chain hub.
+pub(crate) fn ctx_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
+    ctx.chain
+        .as_ref()
+        .map(|c| c.params.clone())
+        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
+}
+
 /// Core's `ConnectBlock` returns before adding the genesis coinbase output
 /// to the coins view, and its txindex skips height 0. The coin is never
 /// unspent and the tx is not an ordinary transaction.
@@ -361,6 +370,8 @@ pub enum SubmitBlockOutcome {
     /// Local store fault, not a verdict on the block.
     /// Core `state.IsError()`: `RPC_VERIFY_ERROR`, not a BIP22 result.
     Error(String),
+    /// Catch-up owns the chain: `RPC_IN_WARMUP`, so the caller retries.
+    Warmup,
 }
 
 /// Regtest-only clock control. Implemented by the node (not a mining
@@ -475,6 +486,8 @@ pub const ERR_INVALID_IP_OR_SUBNET: i64 = -30;
 pub const ERR_VERIFY_REJECTED: i64 = -26;
 /// Core `RPC_VERIFY_ALREADY_IN_UTXO_SET`.
 pub const ERR_VERIFY_ALREADY_IN_UTXO_SET: i64 = -27;
+/// Core `RPC_IN_WARMUP`: try again later (here, while catch-up owns the chain).
+pub const ERR_IN_WARMUP: i64 = -28;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 /// Core `RPC_INTERNAL_ERROR` (undo data that does not read).
 pub const ERR_INTERNAL: i64 = -32603;
@@ -1175,7 +1188,7 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
     ),
     (
         "getdeploymentinfo",
-        "getdeploymentinfo (blockhash)\nBuried deployments from ChainParams. No BIP9.",
+        "getdeploymentinfo (blockhash)\nBuried and BIP9 deployments from ChainParams, at any stored block.",
     ),
     (
         "getblocktemplate",

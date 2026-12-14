@@ -17,7 +17,7 @@
 //! schema-12+ store is an error (wipe / recreate datadir).
 
 use crate::error::StoreError;
-use bitcoin_hashes::{sha256, Hash};
+use rbitcoin_primitives::sha256::Sha256Engine;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -149,12 +149,10 @@ impl StoreSecret {
 
     /// Keyed mix for open-hash probes: `SHA256(secret || txid)`.
     pub fn mix_txid(&self, txid: &[u8; 32]) -> [u8; 32] {
-        let mut eng = sha256::HashEngine::default();
-        use bitcoin_hashes::HashEngine;
+        let mut eng = Sha256Engine::new();
         eng.input(&self.bytes);
         eng.input(txid);
-        let d = sha256::Hash::from_engine(eng);
-        *d.as_byte_array()
+        eng.finish()
     }
 }
 

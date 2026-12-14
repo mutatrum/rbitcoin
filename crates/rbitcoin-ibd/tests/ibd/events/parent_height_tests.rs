@@ -63,7 +63,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
 /// Competing header attaches to confirmed tip−1 (not tip, not in RAM map).
 #[test]
 fn parent_height_resolves_confirmed_tip_minus_one() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-h");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-h");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let p = mine(gen, 1_600_000_100, 1);
@@ -88,5 +88,4 @@ fn parent_height_resolves_confirmed_tip_minus_one() {
     );
     let unknown = BlockHash::from_byte_array([0xab; 32]);
     assert_eq!(parent_height(&empty, &hub, unknown), None);
-    let _ = std::fs::remove_dir_all(dir);
 }

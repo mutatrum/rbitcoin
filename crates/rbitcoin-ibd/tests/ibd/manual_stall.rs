@@ -1006,5 +1006,4 @@ async fn ibd_dial_of_a_connect_target_is_manual() {
         }
     }
     seed.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }

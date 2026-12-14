@@ -93,7 +93,6 @@ fn reject_non_final_locktime_height() {
         mtp: u32::MAX,
     };
     mp.accept_tx(&tx, &utxos, tip2).expect("final at tip 500");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Finding 011: immature coinbase spend rejected.
@@ -134,7 +133,6 @@ fn reject_immature_coinbase() {
     };
     mp.accept_tx(&tx, &utxos, tip2)
         .expect("mature at tip 149 (next=150)");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Finality needs only the tip, so a non-final tx is refused before its
@@ -159,7 +157,6 @@ fn non_final_tx_is_refused_before_its_parent_is_looked_up() {
     };
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
     assert!(matches!(err, AcceptError::NotFinal), "got {err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core asks BIP68 before coinbase maturity, so a spend that fails both is
@@ -196,7 +193,6 @@ fn bip68_comes_before_coinbase_maturity() {
     };
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
     assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -247,7 +243,6 @@ fn bip68_time_lock_uses_coin_create_mtp() {
         },
     )
     .expect("time lock satisfied");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A disabled sequence on one input does not skip a relative lock on another.
@@ -311,7 +306,6 @@ fn bip68_one_disabled_sequence_does_not_skip_a_locking_input() {
         },
     )
     .expect("the locking input is final at this median");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The rolling floor starts at the configured minimum. A lower
@@ -330,7 +324,6 @@ fn lowered_min_relay_is_the_fee_floor_until_eviction() {
     mp.rolling_min_sat_kvb = 5_000;
     mp.set_min_relay_sat_kvb(10);
     assert_eq!(mp.mempool_min_fee_sat_kvb(), 5_000);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -481,7 +474,6 @@ fn mempool_under_pressure() {
         matches!(err, AcceptError::ClusterTooLarge { count: 3, .. }),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn spend_tx(op: OutPoint, out_value: u64) -> Transaction {
@@ -546,7 +538,6 @@ fn prepare_admit_negative_output_is_check_transaction_not_panic() {
         err == AcceptError::CheckTransaction("bad-txns-vout-negative".into()),
         "got {err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -571,7 +562,6 @@ fn prepare_admit_rejects_negative_fee() {
         )
         .expect_err("outputs exceed inputs");
     assert!(matches!(err, AcceptError::Policy("negative fee")));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A vout past a tested member's outputs is a missing input, not an orphan
@@ -602,7 +592,6 @@ fn prepare_admit_refuses_a_vout_past_a_tested_member() {
         )
         .expect_err("no such output");
     assert!(err == AcceptError::MissingPrevout(past), "got {err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A package dry-run member may not replace. A conflict that enters the
@@ -638,7 +627,6 @@ fn package_dry_run_member_refuses_a_conflict_that_arrives_during_scripts() {
         err == AcceptError::Policy("bip125-replacement-disallowed"),
         "got {err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Consensus script check must reject spends of real templates with empty witness.
@@ -674,7 +662,6 @@ fn reject_invalid_p2wpkh_script() {
     let (op2, _, utxos2) = chain_utxo(50_000);
     let ok = spend_tx(op2, 49_000);
     mp.accept_tx(&ok, &utxos2, TIP_OK).expect("ACS still ok");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -686,7 +673,6 @@ fn accept_tx_nonstandard_version_is_ok() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     mp.accept_tx(&tx, &utxos, TIP_OK)
         .expect("Libre P2P admits nVersion outside 1/2");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -717,7 +703,6 @@ fn dust_and_op_true_allowed() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     mp.accept_tx(&tx, &utxos, TIP_OK)
         .expect("0-value OP_RETURN ok");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn ver_tx(inputs: &[OutPoint], version: i32, outputs: Vec<TxOut>) -> Transaction {
@@ -1295,7 +1280,6 @@ fn evaluate_after_script_rbf_leaves_conflict() {
     assert!(r.replaced.contains(&low_id));
     assert!(mp.graph.contains(&low_id));
     assert!(!mp.graph.contains(&high.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// testmempoolaccept preview enforces cluster count and raw-weight vsize
@@ -1391,7 +1375,6 @@ fn commit_after_script_does_not_take_utxo_provider() {
     mp.commit_after_script(std::sync::Arc::new(tx.clone()), prep)
         .expect("commit uses prep.chain_coins");
     assert!(mp.graph.contains(&tx.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1417,7 +1400,6 @@ fn prepare_admit_stashes_txid() {
         .unwrap();
     assert_eq!(prep.txid, tx.compute_txid());
     assert_eq!(prep.wtxid, tx.compute_wtxid());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1452,7 +1434,6 @@ fn commit_after_script_parent_body_missing_is_durable() {
         matches!(err, AcceptError::Durable(ref s) if s == "parent body missing"),
         "got {err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1538,7 +1519,6 @@ fn compact_reclaims_dead_and_preserves_live() {
     mp.flush().unwrap();
     let mp2 = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(mp2.live_count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `mempool_cluster.py` cleanup mines the mempool empty and `maybe_compact`
@@ -1560,7 +1540,6 @@ fn compact_preserves_cluster_size_overlay() {
         10_000,
         "compact must keep -limitclustersize overlay"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many reject arms
@@ -1716,8 +1695,6 @@ fn accept_error_display_and_reject_paths() {
         mp.accept_tx(&fat, &utxos, TIP_OK),
         Err(AcceptError::Policy(_))
     ));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1768,7 +1745,6 @@ fn remove_txid_notes_extra_compact() {
         mp.extra_compact_txs().any(|t| t.compute_txid() == txid),
         "confirm/evict strip must keep the body for compact fill"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A durable removal whose death mark fails reports the failure. The graph
@@ -1799,7 +1775,6 @@ fn remove_txid_reports_a_failed_death_publication() {
     std::mem::forget(mp);
     let mp = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 0, "the retried death must reach disk");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1832,7 +1807,6 @@ fn remove_live_txids_deaths_survive_reopen() {
     drop(mp);
     let mp = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 4, "flushed strip must not resurrect");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1868,7 +1842,6 @@ fn remove_block_txids_confirmed_stay_gone_after_reopen() {
         4,
         "a mined tx must not come back after a restart"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1905,7 +1878,6 @@ fn remember_extra_compact_skips_coinbase() {
     );
     mp.remember_extra_compact(&spend);
     assert_eq!(mp.extra_compact_txs().count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn padded_spend(tag: u8, script_len: usize) -> Transaction {
@@ -1960,7 +1932,6 @@ fn extra_compact_bounds_total_bytes() {
     mp.remember_extra_compact(&second);
     assert_eq!(mp.extra_compact_txs().count(), 1);
     assert_eq!(mp.extra_compact_bytes, serialized_len(&second));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn spend_with_serialized_len(tag: u8, len: usize) -> Transaction {
@@ -1997,7 +1968,6 @@ fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
     mp.remember_extra_compact(&right);
     assert_eq!(mp.extra_compact_txs().count(), 2);
     assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The count cap evicts the oldest body once the pool already holds
@@ -2018,7 +1988,6 @@ fn extra_compact_keeps_at_most_the_count_cap() {
     assert!(mp
         .extra_by_txid(txs[EXTRA_COMPACT_CAP].compute_txid())
         .is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn witness_body(tag: u8, witness_len: usize) -> Transaction {
@@ -2046,7 +2015,6 @@ fn extra_compact_counts_witness_bytes() {
     assert!(kept.total_size() <= EXTRA_COMPACT_BYTES);
     mp.remember_extra_compact(&kept);
     assert_eq!(mp.extra_compact_bytes, kept.total_size());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
@@ -2281,7 +2249,6 @@ fn package_admits_its_parked_child() {
         "a failed package must leave the parked child in the orphanage"
     );
     assert!(!mp.graph.contains(&child_id));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One parent arriving must leave an orphan that still misses the other.
@@ -2340,7 +2307,6 @@ fn promote_keeps_orphan_that_still_misses_a_parent() {
         "both parents present must admit the parked child"
     );
     assert_eq!(mp.orphan_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Conflicts removed by a replacement come back after that replacement's
@@ -2452,7 +2418,6 @@ fn failed_replacement_restores_below_floor_and_cpfp_set() {
         "paying child must stay"
     );
     assert_eq!(mp.orphan_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A conflict put back after a failed replacement keeps the accept time it
@@ -2506,7 +2471,6 @@ fn failed_replacement_restore_keeps_accept_time_on_disk() {
         .find(|(t, _, _)| *t == victim_id)
         .map(|(_, _, s)| *s);
     assert_eq!(at, Some(t0), "restored conflict keeps its accept time");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A package member that replaced a conflict, followed by a member that
@@ -2552,7 +2516,6 @@ fn package_rollback_restore_keeps_accept_time_on_disk() {
         .find(|(t, _, _)| *t == low_id)
         .map(|(_, _, s)| *s);
     assert_eq!(at, Some(t0), "restored victim keeps its accept time");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn coins(specs: &[(u8, u64)]) -> MapUtxoProvider {
@@ -2701,7 +2664,6 @@ fn relay_floor_generation_and_sidecar_persist_are_the_stored_values() {
     drop(mp);
     let mp = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 1, "persist_if_dirty wrote the admit");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dead-slot quarter of the slot cap. Compacting or not leaves the same
@@ -2779,7 +2741,6 @@ fn maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains() {
         mp.maybe_compact().unwrap().is_none(),
         "one dead slot is under a quarter of a 5-slot table and under the live count"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pool pinned at its slot cap reuses the slot each admit evicts, so the
@@ -2820,7 +2781,6 @@ fn sustained_slot_reuse_compacts_the_dead_body() {
     );
     let mp = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 16, "the compacted live set reopens");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A package rollback re-inserts each replaced tx's trust mark after unlinking
@@ -2866,7 +2826,6 @@ fn restored_victims_keep_their_trust_across_a_compaction() {
     for tx in &victims {
         assert!(mp.graph.contains(&tx.compute_txid()));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prepare/commit gap. A second `sendrawtransaction` takes `accept_tx`,
@@ -2898,7 +2857,6 @@ fn duplicate_commit_after_prepare_is_duplicate() {
         .commit_after_script(std::sync::Arc::new(tx.clone()), prep)
         .unwrap_err();
     assert!(matches!(err, AcceptError::Duplicate(_)), "got {err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `IsChildWithParentsTree` for `submitpackage` when
@@ -2963,7 +2921,6 @@ fn recent_rejects_keep_every_id_under_the_cap() {
     mp.note_extra(&t2);
     assert!(mp.extra_by_txid(t1.compute_txid()).is_some());
     assert!(mp.extra_by_txid(t2.compute_txid()).is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Filling the invalid set must not erase the oldest id. A new id past
@@ -2989,7 +2946,6 @@ fn recent_invalid_keeps_the_oldest() {
     assert!(mp.recent_invalid.contains(&first));
     assert!(!mp.recent_invalid.contains(&extra));
     assert_eq!(mp.recent_invalid.len(), RECENT_INVALID_CAP);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Free-slot eviction. A session reaches it only when the slot table is
@@ -3010,7 +2966,6 @@ fn a_full_pinned_slot_table_evicts_one_chunk_then_stops() {
     mp.accept_tx(&incoming, &utxos, TIP_OK).unwrap();
     assert_eq!(mp.live_count(), 2, "one eviction frees the pinned table");
     assert!(mp.graph.contains(&incoming.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn trust_logs() -> String {
@@ -3117,7 +3072,6 @@ fn trust_kept_survives_failed_replacement_and_restart() {
         !off.trust_kept.contains(&id),
         "flag-off reopen reloaded the mark"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A script-invalid tx is not put back once the mode is off.
@@ -3178,7 +3132,6 @@ fn review_trust_flag_off_does_not_restore_bad_script() {
     assert!(matches!(err, AcceptError::Script(_)), "{err}");
     assert!(!off.graph.contains(&id));
     assert!(!off.trust_kept.contains(&id), "absent tx still marked");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A missing body makes unlink fail. The mark stays, and a reopen does not
@@ -3224,7 +3177,6 @@ fn review_trust_flag_off_unlink_failure_keeps_the_mark() {
         picked.iter().all(|(_, s)| s.txid != id),
         "a marked body was selected"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A missing child body fails before the parent is unlinked. The mark stays
@@ -3278,7 +3230,6 @@ fn review_trust_flag_off_child_unlink_keeps_the_mark() {
     let off = ActiveMempool::open_or_create(&dir).unwrap();
     assert!(off.trust_kept.contains(&id), "reopen lost the parent mark");
     assert!(off.graph.contains(&child_id), "reopen lost the child");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two LIVE slots for one warned txid. Flag-off open must not leave the
@@ -3325,7 +3276,6 @@ fn review_trust_flag_off_duplicate_live_slot_is_not_ordinary() {
         picked.iter().all(|(_, s)| s.txid != id),
         "an unmarked leftover was selected"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Copy one LIVE trust slot onto a free index. The node never writes this.
@@ -3369,7 +3319,6 @@ fn review_trust_clean_admit_is_not_marked() {
     let again = ActiveMempool::open_or_create(&dir).unwrap();
     assert!(again.graph.contains(&id));
     assert!(!again.trust_kept.contains(&id));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A warned tx put back while it is currently valid keeps the slot byte.
@@ -3401,7 +3350,6 @@ fn review_trust_restored_mark_survives_restart() {
     let again = ActiveMempool::open_or_create(&dir).unwrap();
     assert!(again.graph.contains(&id), "restart dropped the warned tx");
     assert!(again.trust_kept.contains(&id), "restart dropped the mark");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A package that fails after replacing a warned tx puts that tx back marked.
@@ -3440,7 +3388,6 @@ fn review_trust_package_rollback_keeps_warned_victim() {
         "failed package lost the warned victim"
     );
     assert!(mp.trust_kept.contains(&id));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A victim that cannot be put back does not keep its mark.
@@ -3485,7 +3432,35 @@ fn review_trust_failed_restore_drops_mark() {
     mp.restore_undone(&empty, low);
     assert!(!mp.graph.contains(&id));
     assert!(!mp.trust_kept.contains(&id), "absent tx still marked");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reorg victim whose re-accept replaces a pool tx and then fails its
+/// append put that pool tx back: `restore_victims` restores the commit's
+/// undone replacement before it moves to the next victim.
+#[test]
+fn failed_victim_reaccept_restores_the_pool_tx_it_replaced() {
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(100_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let pool_tx = spend_tx(op, 90_000);
+    let pool_id = mp.accept_tx(&pool_tx, &utxos, TIP_OK).unwrap().txid;
+    let victim = spend_tx(op, 50_000);
+    let victim_id = victim.compute_txid();
+    mp.store.fail_next_append = true;
+    let noted = mp.restore_victims(
+        &[victim],
+        &HashMap::new(),
+        &utxos,
+        TIP_OK,
+        RestoreOrphans::Defer,
+    );
+    assert!(!mp.graph.contains(&victim_id), "the append failed");
+    assert!(
+        mp.graph.contains(&pool_id),
+        "the replaced pool tx is back after the failed commit"
+    );
+    assert_eq!(noted, vec![pool_id]);
+    assert!(mp.undone_replacements.is_empty());
 }
 
 /// A marked tx is not mined, and neither is a child that needs it.
@@ -3527,7 +3502,6 @@ fn review_trust_template_skips_marked_chunk() {
         !ids.contains(&child_id),
         "child of a marked tx was selected"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Script, non-final, immature, and BIP68 faults admit when the session
@@ -3613,7 +3587,6 @@ fn trust_peer_admit_keeps_fee_and_marks() {
     let (op_n, nutxos) = waived_lock_faults_are_marked(&mut mp);
     rbitcoin_log::capture_logs(false);
     assert_duplicate_inputs_not_applied(&mut mp, &nutxos, op_n);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Non-final, immature, and BIP68 admits are marked for reorg eviction to keep.
@@ -3811,7 +3784,6 @@ fn review_trust_applied_tx_logs_after_commit() {
         "a waived script that does not commit must not log: {lost}"
     );
     rbitcoin_log::capture_logs(false);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `MAX_REPLACEMENT_CANDIDATES`: a replacement whose direct conflicts
@@ -3866,7 +3838,6 @@ fn replacement_of_more_than_100_clusters_is_refused() {
             );
             assert_eq!(mp.graph.len(), 101);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3925,7 +3896,6 @@ fn replacement_of_many_conflicts_in_few_clusters_is_allowed() {
         .accept_tx(&replacement, &utxos, TIP_OK)
         .expect("two clusters");
     assert_eq!(r.replaced.len(), 102);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 include!("accept_life_journey.rs");
@@ -3982,7 +3952,6 @@ fn promote_keeps_the_announcer_of_a_multi_parent_orphan() {
         !mp.orphanage.contains(&child_id),
         "a disconnect of the only announcer must drop the orphan"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4042,7 +4011,6 @@ fn disconnect_while_the_orphan_is_out_is_not_reparked() {
         "the last live announcer disconnecting while the orphan is out drops it on repark"
     );
     let _ = utxos;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4103,7 +4071,6 @@ fn older_promote_forget_does_not_clear_a_newer_take() {
         "a forget from the first promote must not drop the second promote's disconnect"
     );
     let _ = utxos;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4136,7 +4103,6 @@ fn package_admit_drops_the_inflight_row() {
         !mp.orphanage.has_announcer(4),
         "the package must not leave the peer in the in-flight map"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed package leaves its parked member parked, under its peer, with
@@ -4173,7 +4139,6 @@ fn package_rollback_leaves_the_parked_member() {
         !mp.orphanage.has_announcer(4),
         "the package must not leave the peer in the in-flight map"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4228,7 +4193,6 @@ fn package_reject_leaves_the_parked_member() {
         !mp.orphanage.has_announcer(4),
         "a rejected package must not keep its peer in flight"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]
@@ -4485,4 +4449,67 @@ mod accept_mutant_pins {
         );
         assert!(mp.dust_spender(&parent, 1, |_| false).is_none());
     }
+}
+
+/// Two parents and one child that spends both is a child-with-parents
+/// package. The min-relay check that package relay runs takes it: every
+/// test package so far had at most two members.
+#[test]
+fn two_parents_and_a_child_meet_package_min_relay() {
+    let dir = tmp_dir();
+    let mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let pa = spend_tx(ops[0], 99_000);
+    let pb = spend_tx(ops[1], 99_000);
+    let mut child = spend_tx(
+        OutPoint {
+            txid: pa.compute_txid(),
+            vout: 0,
+        },
+        150_000,
+    );
+    child.input.push(TxIn {
+        previous_output: OutPoint {
+            txid: pb.compute_txid(),
+            vout: 0,
+        },
+        ..child.input[0].clone()
+    });
+    let pkg = [pa, pb, child];
+    assert!(ActiveMempool::package_is_child_with_parents(&pkg));
+    assert!(mp.package_meets_min_relay(&pkg, &utxos, policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB, 0));
+}
+
+/// One dead slot against one live slot compacts on the slot count alone.
+/// The dead payload is smaller than the live one, so the body-bytes trigger
+/// (`body_compaction_due`) does not decide it, unlike the equal-size pair in
+/// `maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains`.
+#[test]
+fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 80_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut big = spend_tx(ops[0], 75_000);
+    for _ in 0..20 {
+        big.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        });
+    }
+    mp.accept_tx(&big, &utxos, TIP_OK).unwrap();
+    let small = mp
+        .accept_tx(&spend_tx(ops[1], 70_000), &utxos, TIP_OK)
+        .unwrap();
+    mp.store.mark_slot_dead(small.slot).unwrap();
+    let (_f, live, dead) = mp.store.slot_stats();
+    assert_eq!((live, dead), (1, 1));
+    assert!(
+        mp.store.meta().slot_cap >= 8,
+        "dead * 4 >= cap must not decide"
+    );
+    assert!(!mp.store.body_compaction_due().unwrap());
+    assert!(
+        mp.maybe_compact().unwrap().is_some(),
+        "dead slots caught up with live slots"
+    );
 }

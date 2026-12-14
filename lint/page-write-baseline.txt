@@ -6,9 +6,6 @@ crates/rbitcoin-store/src/bdz.rs	write_all	5
 crates/rbitcoin-store/src/bulk_io.rs	pwrite	1
 crates/rbitcoin-store/src/bulk_io.rs	pwrite_batch	1
 crates/rbitcoin-store/src/chain.rs	truncate	2
-crates/rbitcoin-store/src/class_a_legacy.rs	pwrite	1
-crates/rbitcoin-store/src/class_a_legacy.rs	pwrite_exact	2
-crates/rbitcoin-store/src/class_a_legacy.rs	write_all	1
 crates/rbitcoin-store/src/create_loc.rs	truncate	1
 crates/rbitcoin-store/src/delta_loc.rs	truncate	1
 crates/rbitcoin-store/src/file.rs	handle_pwrite_all	3
@@ -18,7 +15,7 @@ crates/rbitcoin-store/src/file.rs	set_len	2
 crates/rbitcoin-store/src/file.rs	truncate	1
 crates/rbitcoin-store/src/file.rs	win_set_eof	1
 crates/rbitcoin-store/src/file.rs	write_all	4
-crates/rbitcoin-store/src/fuse8_filter.rs	write_all	4
+crates/rbitcoin-store/src/fuse8_filter.rs	write_all	2
 crates/rbitcoin-store/src/input.rs	truncate	1
 crates/rbitcoin-store/src/integrity.rs	truncate	1
 crates/rbitcoin-store/src/io_handle.rs	WriteFile	1
