@@ -21,24 +21,20 @@ use std::time::Duration;
 use stratum_local::server::extranonce::{ExtranonceAllocator, ExtranonceLease};
 use stratum_local::server::validation::{validate_share_protocol, ShareValidationError};
 use stratum_local::{
-    decode_frame_io, encode_frame_vec, iter_txouts, read_frame, write_frame_timeout,
-    DuplicateShareFilter, MiningJob, RegisterRequest, RegisterResponse, RegisterStatus, SetTarget,
-    ShareResponse, ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig,
+    decode_frame_io, encode_frame_vec, iter_txouts, write_frame_timeout, DuplicateShareFilter,
+    MiningJob, RegisterRequest, RegisterResponse, RegisterStatus, SetTarget, ShareResponse,
+    ShareStatus, StratumMessage, SubmitShare, TokioFrameReader, Vardiff, VardiffConfig,
     MAX_COINBASE_WEIGHT_NEED, MAX_FRAME_SIZE, MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN,
     MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN, WITNESS_SCALE_FACTOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::broadcast;
 
 /// Consensus ceiling on block sigops cost (BIP 141).
 const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
 
 /// Maximum retained accepted share hashes per generation in [`DuplicateShareFilter`].
 const MAX_DUPLICATE_GEN: usize = 4_096;
-
-/// Bounded queue depth for complete inbound frames delivered by the session reader task.
-const INBOUND_FRAME_QUEUE: usize = 16;
 
 /// Maximum cached `(prev_hash, version, scripts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
@@ -96,20 +92,20 @@ async fn run_session_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut rx_buf = Vec::with_capacity(2048);
+    let mut frame_reader = TokioFrameReader::new(MAX_FRAME_SIZE);
 
     // 1. Handshake: expect RegisterRequest within setup_timeout.
-    let reg = tokio::time::timeout(
+    let Some(reg_frame) = tokio::time::timeout(
         ctx.setup_timeout,
-        read_frame(&mut stream, &mut rx_buf, MAX_FRAME_SIZE),
+        frame_reader.read_frame(&mut stream),
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??;
-    if !reg {
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??
+    else {
         return Ok(());
-    }
+    };
 
-    let (user_identity, user_agent, nominal_hash_rate) = match decode_frame_io(&rx_buf)? {
+    let (user_identity, user_agent, nominal_hash_rate) = match decode_frame_io(reg_frame)? {
         StratumMessage::RegisterRequest(req) => parse_register(&req),
         _ => {
             return Err(io::Error::new(
@@ -199,28 +195,7 @@ where
         validated_shapes: Arc::new(Mutex::new(HashMap::new())),
     };
 
-    // Split the stream and run `read_frame` in a dedicated task so `select!`
-    // branches (job broadcasts, drought ticks) can never cancel a partial frame read.
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<io::Result<Vec<u8>>>(INBOUND_FRAME_QUEUE);
-    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
-        let mut buf = Vec::with_capacity(2048);
-        loop {
-            match read_frame(&mut reader, &mut buf, MAX_FRAME_SIZE).await {
-                Ok(true) => {
-                    let frame = std::mem::take(&mut buf);
-                    if frame_tx.send(Ok(frame)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(false) => break,
-                Err(err) => {
-                    let _ = frame_tx.send(Err(err)).await;
-                    break;
-                }
-            }
-        }
-    }));
 
     let mut drought_tick = tokio::time::interval(Duration::from_secs(15));
     drought_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -229,12 +204,11 @@ where
     // 2. Main event loop: handle incoming shares, outgoing job broadcasts, and drought step-downs.
     loop {
         tokio::select! {
-            frame_opt = frame_rx.recv() => {
-                let Some(frame_res) = frame_opt else {
+            frame_res = frame_reader.read_frame(&mut reader) => {
+                let Some(frame) = frame_res? else {
                     return Ok(());
                 };
-                let frame = frame_res?;
-                match decode_frame_io(&frame)? {
+                match decode_frame_io(frame)? {
                     StratumMessage::SubmitShare(share) => {
                         submitted_share.store(true, Ordering::Relaxed);
                         handle_submit_share(&mut writer, &share, &mut session_state, ctx).await?;
@@ -290,14 +264,6 @@ where
                 }
             }
         }
-    }
-}
-
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 

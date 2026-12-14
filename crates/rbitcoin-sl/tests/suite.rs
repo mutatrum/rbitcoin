@@ -14,9 +14,9 @@ use std::time::Duration;
 use stratum_local::server::extranonce::ExtranonceAllocator;
 use stratum_local::{
     build_block_header, build_txout, check_target, coinbase_weight_need, decode_frame_io,
-    encode_frame_vec, read_frame, stream_legacy_coinbase, target_from_difficulty,
-    write_frame_timeout, CoinbaseParts, DuplicateShareFilter, RegisterRequest, RegisterStatus,
-    ShareStatus, StratumMessage, SubmitShare, Vardiff, VardiffConfig, MAX_FRAME_SIZE,
+    encode_frame_vec, stream_legacy_coinbase, target_from_difficulty, write_frame_timeout,
+    CoinbaseParts, DuplicateShareFilter, RegisterRequest, RegisterStatus, ShareStatus,
+    StratumMessage, SubmitShare, TokioFrameReader, Vardiff, VardiffConfig, MAX_FRAME_SIZE,
     MAX_TXOUT_LEN, REGTEST_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -98,6 +98,22 @@ fn solve_job_share(
         }
     }
     panic!("failed to find regtest share within 100k nonces");
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    max_frame_size: usize,
+) -> std::io::Result<bool> {
+    let mut reader = TokioFrameReader::new(max_frame_size);
+    match reader.read_frame(stream).await? {
+        Some(frame) => {
+            buf.clear();
+            buf.extend_from_slice(frame);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
