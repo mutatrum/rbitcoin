@@ -148,7 +148,9 @@ async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let mut job_frame = Vec::new();
-    assert!(read_frame(stream, &mut job_frame, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(stream, &mut job_frame, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&job_frame).unwrap() {
         StratumMessage::MiningJob(_) => {}
         other => panic!("expected MiningJob, got {other:?}"),
@@ -256,8 +258,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     // Build a valid P2WPKH payout TxOut consuming unallocated_sats.
     let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
     let mut miner_vout_buf = [0u8; MAX_TXOUT_LEN];
-    let vout_len =
-        build_txout(job.unallocated_sats, spk.as_bytes(), &mut miner_vout_buf).unwrap();
+    let vout_len = build_txout(job.unallocated_sats, spk.as_bytes(), &mut miner_vout_buf).unwrap();
     let miner_vouts = &miner_vout_buf[..vout_len];
 
     let mut extranonce = prefix.clone();
@@ -282,7 +283,9 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 1);
@@ -294,8 +297,7 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
 
     // 2. Excess payout value must be rejected.
     let mut over_buf = [0u8; MAX_TXOUT_LEN];
-    let over_len =
-        build_txout(job.unallocated_sats + 1, spk.as_bytes(), &mut over_buf).unwrap();
+    let over_len = build_txout(job.unallocated_sats + 1, spk.as_bytes(), &mut over_buf).unwrap();
     let over_msg = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 2,
         job_id: job.job_id,
@@ -313,7 +315,9 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     write_frame_timeout(&mut stream, &over_msg, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 2);
@@ -342,7 +346,9 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 3);
@@ -396,7 +402,9 @@ async fn unix_ipc_server_managed_mode_mines_block() {
         .unwrap();
 
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 10);
@@ -408,7 +416,10 @@ async fn unix_ipc_server_managed_mode_mines_block() {
     assert_eq!(tc.chain.tip_height(), Some(2));
 
     handle.shutdown().await;
-    assert!(!sock_path.exists(), "unix socket should be unlinked on shutdown");
+    assert!(
+        !sock_path.exists(),
+        "unix socket should be unlinked on shutdown"
+    );
 }
 
 #[cfg(unix)]
@@ -518,12 +529,17 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 55);
             assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(!r.block_found, "bad-version=1 candidate must not advance tip");
+            assert!(
+                !r.block_found,
+                "bad-version=1 candidate must not advance tip"
+            );
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }
@@ -551,12 +567,17 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
     write_frame_timeout(&mut stream, &submit_ok, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 99);
             assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(r.block_found, "corrected share with job.version must mine a block");
+            assert!(
+                r.block_found,
+                "corrected share with job.version must mine a block"
+            );
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }

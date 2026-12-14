@@ -1,7 +1,6 @@
 //! Block template assembly, dynamic `coinbaseWeightNeed` reservation, job
 //! retention, and broadcast-identical `MiningJob` framing for Stratum Local.
 
-use stratum_local::encode_frame_vec;
 use crate::SlStats;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
@@ -18,6 +17,7 @@ use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use stratum_local::encode_frame_vec;
 use stratum_local::{
     compact_size_len, MiningJob, StratumMessage, MAX_COINBASE_WEIGHT_NEED, WITNESS_RESERVED_WEIGHT,
     WITNESS_SCALE_FACTOR,
@@ -448,10 +448,10 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     let height = tip.0 + 1;
     let bits = expected_next_bits(&p.chain.query, &p.chain.params, Height(height), ntime)
         .map_err(|e| io::Error::other(format!("sl: next bits: {e}")))?;
-    let testdummy = p
+    let deployments = p
         .chain
         .query
-        .testdummy_state(&p.chain.params, tip)
+        .deployment_states(&p.chain.params, tip, &prev)
         .map_err(|e| io::Error::other(format!("sl: versionbits: {e}")))?;
 
     let budget = SelectBudget {
@@ -501,15 +501,13 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     let mut script_sig_head = bip34_height_script(height);
     script_sig_head.extend_from_slice(&OPEN_MODE_SIGOP_SHIELD);
 
-    let (coinbase_locktime, coinbase_sequence) = template_coinbase_timelock(&p.chain.params, height);
+    let (coinbase_locktime, coinbase_sequence) =
+        template_coinbase_timelock(&p.chain.params, height);
     let coinbase_version = 2u32;
     let coinbase_sequence = coinbase_sequence.to_consensus_u32();
     let coinbase_locktime = coinbase_locktime.to_consensus_u32();
 
-    let non_coinbase_weight: u64 = selected
-        .iter()
-        .map(|(tx, _)| tx.weight().to_wu())
-        .sum();
+    let non_coinbase_weight: u64 = selected.iter().map(|(tx, _)| tx.weight().to_wu()).sum();
     let non_coinbase_sigops: u64 = selected.iter().map(|(_, s)| s.sigop_cost).sum();
     let tx_count_total = 1usize + selected.len();
     let header_and_count_wu =
@@ -546,7 +544,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         merkle_flat.extend_from_slice(branch);
     }
 
-    let version = p.chain.gbt_block_version(testdummy) as u32;
+    let version = p.chain.gbt_block_version(&deployments) as u32;
     let nbits = bits.to_consensus();
     let network_target_le = Target::from_compact(bits).to_le_bytes();
     let tx_count_u16 = u16::try_from(tx_count_total).unwrap_or(u16::MAX);

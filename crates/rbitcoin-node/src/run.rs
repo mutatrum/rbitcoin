@@ -24,9 +24,9 @@ use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{
     gbt_template, run_rpc, HubRegtest, RpcActive, RpcConfig, RpcContext, RpcHandle, RpcRegtest,
 };
+use rbitcoin_sl::{run_sl, SlConfig, SlHandle};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::StoreError;
-use rbitcoin_sl::{run_sl, SlConfig, SlHandle};
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -3673,7 +3673,10 @@ pub async fn start_sl(
     }
     #[cfg(unix)]
     if let Some(path) = &h.ipc_path {
-        info!("sl server listening on stratum-local+unix://{}", path.display());
+        info!(
+            "sl server listening on stratum-local+unix://{}",
+            path.display()
+        );
     }
     Ok(Some(h))
 }
