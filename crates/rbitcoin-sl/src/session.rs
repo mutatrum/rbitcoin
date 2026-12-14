@@ -538,7 +538,8 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
 /// from `ChainHub::check_block_proposal`, excluding transient store/tip errors
 /// and header-only failures (`bad-version`, `bad-diffbits`, `time-*`,
 /// `high-hash`) so they never poison the cached payout-shape table.
-fn is_consensus_proposal_reject(err: &str) -> bool {
+#[doc(hidden)]
+pub fn is_consensus_proposal_reject(err: &str) -> bool {
     if err.starts_with("bad-version")
         || err.starts_with("bad-diffbits")
         || err.starts_with("time-")
@@ -718,25 +719,5 @@ fn build_block(header: &block::Header, coinbase: &Transaction, job: &SlJob) -> B
     Block {
         header: *header,
         txdata,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_consensus_proposal_reject;
-
-    #[test]
-    fn header_only_rejects_are_not_cached_as_payout_shape_failures() {
-        assert!(!is_consensus_proposal_reject("bad-version(0x00000001)"));
-        assert!(!is_consensus_proposal_reject("bad-diffbits"));
-        assert!(!is_consensus_proposal_reject("time-too-old"));
-        assert!(!is_consensus_proposal_reject("time-too-new"));
-        assert!(!is_consensus_proposal_reject("high-hash"));
-        assert!(!is_consensus_proposal_reject("inconclusive: tip moved"));
-
-        assert!(is_consensus_proposal_reject("bad-blk-sigops"));
-        assert!(is_consensus_proposal_reject("bad-cb-amount"));
-        assert!(is_consensus_proposal_reject("bad-witness-merkle-match"));
-        assert!(is_consensus_proposal_reject("bad-blk-weight"));
     }
 }

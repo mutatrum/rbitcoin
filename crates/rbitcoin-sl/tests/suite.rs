@@ -592,3 +592,20 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn header_only_rejects_are_not_cached_as_payout_shape_failures() {
+    use rbitcoin_sl::session::is_consensus_proposal_reject;
+
+    assert!(!is_consensus_proposal_reject("bad-version(0x00000001)"));
+    assert!(!is_consensus_proposal_reject("bad-diffbits"));
+    assert!(!is_consensus_proposal_reject("time-too-old"));
+    assert!(!is_consensus_proposal_reject("time-too-new"));
+    assert!(!is_consensus_proposal_reject("high-hash"));
+    assert!(!is_consensus_proposal_reject("inconclusive: tip moved"));
+
+    assert!(is_consensus_proposal_reject("bad-blk-sigops"));
+    assert!(is_consensus_proposal_reject("bad-cb-amount"));
+    assert!(is_consensus_proposal_reject("bad-witness-merkle-match"));
+    assert!(is_consensus_proposal_reject("bad-blk-weight"));
+}
