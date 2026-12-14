@@ -243,11 +243,6 @@ impl TemplateManager {
         let _ = self.rebuild_if_needed(true).await;
 
         let mut tip_rx = self.settings.chain.subscribe_tips();
-        let mut mempool_rx = self
-            .settings
-            .chain
-            .mempool()
-            .map(|m| m.subscribe_template());
         let mut interval = tokio::time::interval(self.settings.template_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_need_rebuild = Instant::now() - NEED_REBUILD_COOLDOWN;
@@ -261,16 +256,6 @@ impl TemplateManager {
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
-                }
-                _ = async {
-                    match &mut mempool_rx {
-                        Some(rx) => {
-                            let _ = rx.changed().await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    let _ = self.rebuild_if_needed(false).await;
                 }
                 _ = self.rebuild_notify.notified() => {
                     let wait = NEED_REBUILD_COOLDOWN.saturating_sub(last_need_rebuild.elapsed());
