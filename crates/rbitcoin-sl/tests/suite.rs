@@ -467,12 +467,12 @@ fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
 }
 
 #[tokio::test]
-async fn payout_shape_consensus_rejection_is_cached_and_enforced() {
+async fn header_version_rejection_does_not_poison_valid_payout_shape() {
     let tc = regtest_chain("sl-shape-reject", 2);
     let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg.listen = Some("127.0.0.1:0".parse().unwrap());
-    // Allow version = 1 through protocol validation so check_block_proposal rejects
-    // it with a deterministic consensus error ("bad-version(...)").
+    // Allow version = 1 through protocol validation so we can verify
+    // header-only failures never poison a valid payout shape in ShapeCache.
     cfg.version_rolling_mask = 0xFFFF_FFFF;
     let handle = run_sl(cfg).await.unwrap();
     let addr = handle.local_addr.unwrap();
@@ -484,89 +484,56 @@ async fn payout_shape_consensus_rejection_is_cached_and_enforced() {
         _ => unreachable!(),
     };
 
+    // Submit a valid P2WPKH payout shape first with bad header version=1.
+    // The block candidate fails consensus with bad-version, but Layer 6a
+    // validates the proposal using job.version/job.ntime so it must NOT
+    // poison ShapeCache for this payout shape.
     let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
-    let mut miner_vout_buf = [0u8; MAX_TXOUT_LEN];
-    let vout_len = build_txout(job.unallocated_sats, spk.as_bytes(), &mut miner_vout_buf).unwrap();
-    let miner_vouts = &miner_vout_buf[..vout_len];
+    let mut good_vout_buf = [0u8; MAX_TXOUT_LEN];
+    let good_vout_len =
+        build_txout(job.unallocated_sats, spk.as_bytes(), &mut good_vout_buf).unwrap();
+    let good_vouts = &good_vout_buf[..good_vout_len];
 
-    // Solve with invalid header version = 1 (passes protocol checks, fails check_block_proposal).
-    let mut bad_job = job;
-    bad_job.version = 1;
-    let mut en1 = prefix.clone();
-    en1.extend_from_slice(&[0x01]);
-    let (nonce1, need_wu1) = solve_job_share(&bad_job, &en1, b"", 1, miner_vouts, &target_le);
-
-    let submit1 = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
-        share_id: 1,
+    let mut bad_ver_job = job;
+    bad_ver_job.version = 1;
+    let mut en_bad_ver = prefix.clone();
+    en_bad_ver.extend_from_slice(&[0x55]);
+    let (nonce_bad_ver, need_wu_bad_ver) =
+        solve_job_share(&bad_ver_job, &en_bad_ver, b"", 1, good_vouts, &target_le);
+    let submit_bad_ver = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 55,
         job_id: job.job_id,
-        nonce: nonce1,
+        nonce: nonce_bad_ver,
         ntime: job.ntime,
         version: 1,
-        miner_extranonce: &en1,
+        miner_extranonce: &en_bad_ver,
         miner_graffiti: b"",
         miner_vout_count: 1,
-        miner_vouts,
-        coinbase_weight_need: need_wu1,
+        miner_vouts: good_vouts,
+        coinbase_weight_need: need_wu_bad_ver,
         target_id,
     }))
     .unwrap();
-    write_frame_timeout(&mut stream, &submit1, Duration::from_secs(5))
+    write_frame_timeout(&mut stream, &submit_bad_ver, Duration::from_secs(5))
         .await
         .unwrap();
-
     let mut rx = Vec::new();
     assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.share_id, 1);
-            // First share with a new shape is answered while check_block_proposal runs async.
+            assert_eq!(r.share_id, 55);
             assert_eq!(r.status, ShareStatus::Accepted);
+            assert!(!r.block_found, "bad-version=1 candidate must not advance tip");
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Retry with the same payout shape until the background check stores ShapeVerdict::Invalid.
-    let mut rejected_as_invalid_coinbase = false;
-    for attempt in 2u8..=20 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let mut en = prefix.clone();
-        en.extend_from_slice(&[attempt]);
-        let (nonce, need_wu) = solve_job_share(&bad_job, &en, b"", 1, miner_vouts, &target_le);
-        let submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
-            share_id: attempt,
-            job_id: job.job_id,
-            nonce,
-            ntime: job.ntime,
-            version: 1,
-            miner_extranonce: &en,
-            miner_graffiti: b"",
-            miner_vout_count: 1,
-            miner_vouts,
-            coinbase_weight_need: need_wu,
-            target_id,
-        }))
-        .unwrap();
-        write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE).await.unwrap());
-        if let StratumMessage::ShareResponse(r) = decode_frame_io(&rx).unwrap() {
-            if r.status == ShareStatus::Rejected && r.reason == "invalid-coinbase" {
-                rejected_as_invalid_coinbase = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        rejected_as_invalid_coinbase,
-        "subsequent share with cached invalid shape must be rejected with invalid-coinbase"
-    );
-
-    // A corrected share with `job.version` and the same payout scripts must NOT be
-    // poisoned by the cached version=1 failure, and should mine a valid block.
+    // A follow-up share with job.version and the same payout scripts must
+    // reuse the valid ShapeCache verdict and mine block height 3.
     let mut en_ok = prefix.clone();
     en_ok.extend_from_slice(&[0x77]);
-    let (nonce_ok, need_wu_ok) = solve_job_share(&job, &en_ok, b"", 1, miner_vouts, &target_le);
+    let (nonce_ok, need_wu_ok) = solve_job_share(&job, &en_ok, b"", 1, good_vouts, &target_le);
     let submit_ok = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
         share_id: 99,
         job_id: job.job_id,
@@ -576,7 +543,7 @@ async fn payout_shape_consensus_rejection_is_cached_and_enforced() {
         miner_extranonce: &en_ok,
         miner_graffiti: b"",
         miner_vout_count: 1,
-        miner_vouts,
+        miner_vouts: good_vouts,
         coinbase_weight_need: need_wu_ok,
         target_id,
     }))

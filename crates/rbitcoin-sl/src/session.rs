@@ -36,10 +36,10 @@ const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
 /// Maximum retained accepted share hashes per generation in [`DuplicateShareFilter`].
 const MAX_DUPLICATE_GEN: usize = 4_096;
 
-/// Maximum cached `(prev_hash, version, scripts_hash)` consensus pre-validation entries per session.
+/// Maximum cached `(prev_hash, scripts_hash)` consensus pre-validation entries per session.
 const MAX_VALIDATED_SHAPES: usize = 64;
 
-/// Cached verdict for a `(prev_hash, version, scripts_hash)` proposal shape.
+/// Cached verdict for a `(prev_hash, scripts_hash)` payout shape.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShapeVerdict {
     Pending,
@@ -47,7 +47,7 @@ enum ShapeVerdict {
     Invalid,
 }
 
-type ShapeCache = Arc<Mutex<HashMap<([u8; 32], u32, [u8; 32]), ShapeVerdict>>>;
+type ShapeCache = Arc<Mutex<HashMap<([u8; 32], [u8; 32]), ShapeVerdict>>>;
 
 /// Shared server context passed into each client session.
 pub struct SessionContext {
@@ -410,10 +410,12 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     };
 
     // Layer 6a: Asynchronous cached consensus dry-run for new coinbase payout
-    // script shapes, keyed by `(prev_hash, version, scripts_hash)` so mempool
-    // fee updates do not re-trigger full-block validation or stall
-    // `ShareResponse`, and header-version rejections never poison valid versions.
-    let shape_key = (job.prev_hash, share.version, validated.scripts_hash);
+    // script shapes, keyed by `(prev_hash, scripts_hash)` so mempool fee
+    // updates and rolled header versions/timestamps reuse the verdict without
+    // re-running full-block validation. The proposal header uses the job's
+    // canonical `version` and `ntime` so header-specific failures (`bad-version`,
+    // `bad-diffbits`) never poison the payout-shape cache.
+    let shape_key = (job.prev_hash, validated.scripts_hash);
     let shape_verdict = {
         let mut shapes = st
             .validated_shapes
@@ -444,7 +446,10 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         .await;
     }
     if shape_verdict.is_none() {
-        let proposal = build_block(&validated.header, &validated.coinbase, &job);
+        let mut proposal_header = validated.header;
+        proposal_header.version = block::Version::from_consensus(job.version as i32);
+        proposal_header.time = job.ntime;
+        let proposal = build_block(&proposal_header, &validated.coinbase, &job);
         let chain = Arc::clone(&ctx.chain);
         let shapes = Arc::clone(&st.validated_shapes);
         let session_id = st.session_id;
@@ -533,13 +538,19 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Return `true` only for deterministic consensus rejections from
-/// `ChainHub::check_block_proposal`, so transient store/tip/inconclusive errors
-/// never poison the cached payout-shape table.
+/// Return `true` only for deterministic payout/transaction consensus rejections
+/// from `ChainHub::check_block_proposal`, excluding transient store/tip errors
+/// and header-only failures (`bad-version`, `bad-diffbits`, `time-*`,
+/// `high-hash`) so they never poison the cached payout-shape table.
 fn is_consensus_proposal_reject(err: &str) -> bool {
-    err.starts_with("bad-")
+    if err.starts_with("bad-version")
+        || err.starts_with("bad-diffbits")
         || err.starts_with("time-")
         || err.starts_with("high-hash")
+    {
+        return false;
+    }
+    err.starts_with("bad-")
         || err.starts_with("duplicate")
         || err.starts_with("non-final")
         || err.starts_with("bip34")
@@ -711,5 +722,25 @@ fn build_block(header: &block::Header, coinbase: &Transaction, job: &SlJob) -> B
     Block {
         header: *header,
         txdata,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_consensus_proposal_reject;
+
+    #[test]
+    fn header_only_rejects_are_not_cached_as_payout_shape_failures() {
+        assert!(!is_consensus_proposal_reject("bad-version(0x00000001)"));
+        assert!(!is_consensus_proposal_reject("bad-diffbits"));
+        assert!(!is_consensus_proposal_reject("time-too-old"));
+        assert!(!is_consensus_proposal_reject("time-too-new"));
+        assert!(!is_consensus_proposal_reject("high-hash"));
+        assert!(!is_consensus_proposal_reject("inconclusive: tip moved"));
+
+        assert!(is_consensus_proposal_reject("bad-blk-sigops"));
+        assert!(is_consensus_proposal_reject("bad-cb-amount"));
+        assert!(is_consensus_proposal_reject("bad-witness-merkle-match"));
+        assert!(is_consensus_proposal_reject("bad-blk-weight"));
     }
 }
