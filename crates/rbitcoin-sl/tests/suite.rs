@@ -364,10 +364,17 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
 }
 
 #[cfg(unix)]
+fn short_socket_path(tag: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(format!("/tmp/rsl-{}-{tag}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn unix_ipc_server_managed_mode_mines_block() {
     let tc = regtest_chain("sl-unix-managed", 1);
-    let sock_path = tc._dir.path().join("stratum-local.sock");
+    let sock_path = short_socket_path("m");
     let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg.ipc = Some(sock_path.clone());
     cfg.payout_script = Some(ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()));
@@ -437,7 +444,7 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
     assert_eq!(std::fs::read(&regular).unwrap(), b"important");
 
     // 2. Active socket must fail with AddrInUse and stay alive.
-    let active_sock = tc._dir.path().join("active.sock");
+    let active_sock = short_socket_path("a");
     let mut cfg1 = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg1.ipc = Some(active_sock.clone());
     let handle = run_sl(cfg1).await.unwrap();
