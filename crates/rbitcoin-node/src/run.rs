@@ -3794,6 +3794,7 @@ fn validate_sl_signet(hub: &ChainHub) -> Result<(), NodeError> {
     Ok(())
 }
 
+#[doc(hidden)]
 pub async fn start_sl(
     config: &NodeConfig,
     hub: &Arc<ChainHub>,

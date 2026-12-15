@@ -9,7 +9,7 @@ use rbitcoin_consensus::block::template_coinbase_timelock;
 use rbitcoin_consensus::{
     bip34_height_script, block_subsidy, time_too_new, witness_commitment_script, MAX_BLOCK_WEIGHT,
 };
-use rbitcoin_net::{BlockingRegion, ChainHub, SelectBudget};
+use rbitcoin_net::{BlockingRegion, ChainHub};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{expected_next_bits, next_block_mintime};
 use std::collections::HashMap;
@@ -81,6 +81,7 @@ pub struct SlJob {
     /// zero-copy across every connected session.
     pub wire_frame: Arc<Vec<u8>>,
     pub max_ntime_for_bits: Option<u32>,
+    pub segwit_active: bool,
     pub clean_jobs: bool,
     pub fees_sat: u64,
 }
@@ -493,16 +494,19 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         .deployment_states(&p.chain.params, tip, &prev)
         .map_err(|e| io::Error::other(format!("sl: versionbits: {e}")))?;
 
-    let budget = SelectBudget {
-        max_weight_wu: MAX_BLOCK_WEIGHT.saturating_sub(u64::from(p.reserved_wu)),
-        reserved_sigops: 400,
-        min_sat_kvb: p.chain.block_min_tx_fee_sat_kvb(),
-    };
-    let selected = p
+    let segwit_active = p.chain.params.segwit_active_at(height);
+    let mut selected = p
         .chain
         .mempool()
-        .map(|m| m.select_block_template(budget))
+        .map(|m| {
+            let mut budget = m.template_budget(p.chain.block_min_tx_fee_sat_kvb());
+            budget.max_weight_wu = MAX_BLOCK_WEIGHT.saturating_sub(u64::from(p.reserved_wu));
+            m.select_block_template(budget)
+        })
         .unwrap_or_default();
+    if !segwit_active {
+        selected.retain(|(tx, _)| !tx.input.iter().any(|i| !i.witness.is_empty()));
+    }
 
     // Ensure the chain/mempool parent did not advance during transaction
     // selection; otherwise discard this build and let the tip event rebuild.
@@ -527,7 +531,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     }
 
     let total_sats = (block_subsidy(height, &p.chain.params) as u64).saturating_add(fees_sat);
-    let commitment = TxOut {
+    let commitment = segwit_active.then(|| TxOut {
         value: Amount::ZERO,
         script_pubkey: ScriptBuf::from_bytes(witness_commitment_script(
             selected
@@ -535,20 +539,29 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
                 .map(|(tx, _)| tx.compute_wtxid().to_byte_array()),
             &WITNESS_RESERVED_VALUE,
         )),
-    };
+    });
 
-    let (template_vout_count, template_vouts, unallocated_sats) = match p.payout_script {
-        Some(spk) => {
-            let payout = TxOut {
-                value: Amount::from_sat(total_sats),
-                script_pubkey: spk.clone(),
-            };
-            let mut vouts = serialize(&payout);
-            vouts.extend_from_slice(&serialize(&commitment));
-            (2u16, vouts, 0u64)
-        }
-        None => (1u16, serialize(&commitment), total_sats),
-    };
+    let (template_vout_count, template_vouts, unallocated_sats) =
+        match (p.payout_script, commitment) {
+            (Some(spk), Some(commit)) => {
+                let payout = TxOut {
+                    value: Amount::from_sat(total_sats),
+                    script_pubkey: spk.clone(),
+                };
+                let mut vouts = serialize(&payout);
+                vouts.extend_from_slice(&serialize(&commit));
+                (2u16, vouts, 0u64)
+            }
+            (Some(spk), None) => {
+                let payout = TxOut {
+                    value: Amount::from_sat(total_sats),
+                    script_pubkey: spk.clone(),
+                };
+                (1u16, serialize(&payout), 0u64)
+            }
+            (None, Some(commit)) => (1u16, serialize(&commit), total_sats),
+            (None, None) => (0u16, Vec::new(), total_sats),
+        };
 
     let mut script_sig_head = bip34_height_script(height);
     script_sig_head.extend_from_slice(&OPEN_MODE_SIGOP_SHIELD);
@@ -576,8 +589,12 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         + compact_size_len(u64::from(template_vout_count))
         + template_vouts.len()
         + 4; // nLockTime
-    let base_coinbase_wu =
-        (base_legacy_len * WITNESS_SCALE_FACTOR + WITNESS_RESERVED_WEIGHT) as u32;
+    let witness_wu = if segwit_active {
+        WITNESS_RESERVED_WEIGHT
+    } else {
+        0
+    };
+    let base_coinbase_wu = (base_legacy_len * WITNESS_SCALE_FACTOR + witness_wu) as u32;
 
     let max_coinbase_in_block = MAX_BLOCK_WEIGHT
         .saturating_sub(header_and_count_wu)
@@ -673,6 +690,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         txs: selected.into_iter().map(|(tx, _)| tx).collect(),
         wire_frame,
         max_ntime_for_bits,
+        segwit_active,
         clean_jobs,
         fees_sat,
     }))

@@ -1057,7 +1057,30 @@ impl NodeConfig {
         )
         .map_err(|e| NodeError::Config(e.to_string()))?;
         self.validate_sl_payout_address()?;
-        self.validate_sl_signet()
+        self.validate_sl_signet()?;
+        self.validate_sl_ipc_collisions()
+    }
+
+    fn validate_sl_ipc_collisions(&self) -> Result<(), NodeError> {
+        #[cfg(unix)]
+        if let Some(sl_ipc) = &self.sl_ipc {
+            if let Some(rbitcoin_esplora::EsploraListen::Unix(esplora_path)) = &self.listen.esplora
+            {
+                if sl_ipc == esplora_path {
+                    return Err(NodeError::Config(format!(
+                        "sl_ipc conflicts with Unix --esplora-listen path {}",
+                        sl_ipc.display()
+                    )));
+                }
+            }
+            if self.rpc.socket && *sl_ipc == self.rpc_socket_path() {
+                return Err(NodeError::Config(format!(
+                    "sl_ipc conflicts with --rpc-socket path {}",
+                    sl_ipc.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_sl_payout_address(&self) -> Result<(), NodeError> {

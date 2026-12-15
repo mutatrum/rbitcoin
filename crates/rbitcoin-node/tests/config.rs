@@ -1468,4 +1468,22 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
     signet
         .validate()
         .expect("OP_TRUE signet challenge should pass");
+
+    // Unix --sl-ipc colliding with Unix --esplora-listen or --rpc-socket must be rejected.
+    #[cfg(unix)]
+    {
+        let mut ipc_cfg = NodeConfig::default().with_datadir(tmp());
+        ipc_cfg.network = Network::Regtest;
+        let shared = ipc_cfg.datadir.path().join("shared.sock");
+        ipc_cfg.sl_ipc = Some(shared.clone());
+        ipc_cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Unix(shared.clone()));
+        let err = ipc_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("esplora-listen"), "{err}");
+
+        ipc_cfg.listen.esplora = None;
+        ipc_cfg.rpc.socket = true;
+        ipc_cfg.rpc.socket_path = Some(shared);
+        let err = ipc_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("rpc-socket"), "{err}");
+    }
 }

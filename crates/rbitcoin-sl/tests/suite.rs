@@ -119,10 +119,17 @@ async fn read_frame<S: AsyncRead + Unpin>(
 async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> (Vec<u8>, u8, [u8; 32], Vec<u8>) {
+    run_handshake_with_hashrate(stream, 1_000_000).await
+}
+
+async fn run_handshake_with_hashrate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    nominal_hash_rate: u64,
+) -> (Vec<u8>, u8, [u8; 32], Vec<u8>) {
     let reg = encode_frame_vec(&StratumMessage::RegisterRequest(RegisterRequest {
         user_identity: "test-miner",
         user_agent: "rbitcoin-sl-test/0.1",
-        nominal_hash_rate: 1_000_000,
+        nominal_hash_rate,
     }))
     .unwrap();
     write_frame_timeout(stream, &reg, Duration::from_secs(5))
@@ -654,4 +661,142 @@ fn header_only_rejects_are_not_cached_as_payout_shape_failures() {
     assert!(is_consensus_proposal_reject("bad-cb-amount"));
     assert!(is_consensus_proposal_reject("bad-witness-merkle-match"));
     assert!(is_consensus_proposal_reject("bad-blk-weight"));
+}
+
+#[tokio::test]
+async fn min_difficulty_gap_refreshes_nbits_and_rejects_late_ntime_roll() {
+    use bitcoin::CompactTarget;
+
+    let (_dir, q) = tiny_query_labeled("sl-mindiff");
+
+    // Connect the real Testnet4 genesis (bits = 0x1d00ffff), then widen
+    // pow_limit to 0x207fffff so a >2*spacing gap drops expected_next_bits
+    // from 0x1d00ffff to 0x207fffff while shares remain fast to solve on CPU.
+    let mut params = ChainParams::testnet4();
+    let genesis = rbitcoin_consensus::genesis_block(&params);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+
+    let pow_limit_bits = 0x207f_ffffu32;
+    let parent_bits = genesis.header.bits.to_consensus();
+    let parent_time = genesis.header.time;
+    let spacing = params.btc.pow_target_spacing as u32;
+    let boundary_time = parent_time + 2 * spacing;
+
+    let limit_target = bitcoin::Target::from_compact(CompactTarget::from_consensus(pow_limit_bits));
+    params.network = Network::Regtest;
+    params.pow_limit = limit_target;
+    params.btc.max_attainable_target = limit_target;
+    let chain = Arc::new(ChainHub::new(q, params, Milestone::NONE));
+    chain.clock.set_mock(i64::from(parent_time + spacing));
+
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&chain));
+    cfg.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.payout_script = Some(ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()));
+    cfg.min_difficulty = 1e-8;
+    cfg.start_difficulty = 1e-8;
+    cfg.template_interval = Duration::from_millis(50);
+    let handle = run_sl(cfg).await.unwrap();
+    let addr = handle.local_addr.unwrap();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let (prefix, target_id, target_le, job_frame) =
+        run_handshake_with_hashrate(&mut stream, 1).await;
+    let job = match decode_frame_io(&job_frame).unwrap() {
+        StratumMessage::MiningJob(j) => j,
+        _ => unreachable!(),
+    };
+    assert_eq!(job.nbits, parent_bits);
+
+    // 1. Share rolled to exact boundary (parent + 2 * spacing) is accepted.
+    let mut boundary_job = job;
+    boundary_job.ntime = boundary_time;
+    let mut en1 = prefix.clone();
+    en1.extend_from_slice(&[0x01]);
+    let (nonce1, need1) = solve_job_share(&boundary_job, &en1, b"", 0, &[], &target_le);
+    let submit1 = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 1,
+        job_id: job.job_id,
+        nonce: nonce1,
+        ntime: boundary_time,
+        version: job.version,
+        miner_extranonce: &en1,
+        miner_graffiti: b"",
+        miner_vout_count: 0,
+        miner_vouts: &[],
+        coinbase_weight_need: need1,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit1, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut rx = Vec::new();
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 1);
+            assert_eq!(r.status, ShareStatus::Accepted);
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
+    // 2. Share rolled 1s past boundary (parent + 2 * spacing + 1) must be
+    //    rejected as bad-diffbits because required nBits changed to pow_limit.
+    let mut late_job = job;
+    late_job.ntime = boundary_time + 1;
+    let mut en2 = prefix.clone();
+    en2.extend_from_slice(&[0x02]);
+    let (nonce2, need2) = solve_job_share(&late_job, &en2, b"", 0, &[], &target_le);
+    let submit2 = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 2,
+        job_id: job.job_id,
+        nonce: nonce2,
+        ntime: boundary_time + 1,
+        version: job.version,
+        miner_extranonce: &en2,
+        miner_graffiti: b"",
+        miner_vout_count: 0,
+        miner_vouts: &[],
+        coinbase_weight_need: need2,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit2, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 2);
+            assert_eq!(r.status, ShareStatus::Rejected);
+            assert_eq!(r.reason, "bad-diffbits");
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
+    // 3. Advance clock past boundary; the next interval tick must publish a
+    //    new job with pow_limit_bits even though fees and tip did not change.
+    chain.clock.set_mock(i64::from(boundary_time + 1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for pow_limit job");
+        let got = tokio::time::timeout(remaining, read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        assert!(got);
+        if let StratumMessage::MiningJob(j) = decode_frame_io(&rx).unwrap() {
+            if j.nbits == pow_limit_bits {
+                assert_ne!(j.job_id, job.job_id);
+                break;
+            }
+        }
+    }
+
+    handle.shutdown().await;
 }

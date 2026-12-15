@@ -56,6 +56,7 @@ pub struct SessionContext {
     pub extranonce: Arc<ExtranonceAllocator>,
     pub stats: Arc<SlStats>,
     pub pending_accepts: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pub proposal_sem: Arc<tokio::sync::Semaphore>,
     pub server_identity: String,
     pub server_agent: String,
     pub network_magic: u32,
@@ -443,49 +444,62 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         .await;
     }
     if shape_verdict.is_none() {
-        let mut proposal_header = validated.header;
-        proposal_header.version = block::Version::from_consensus(job.version as i32);
-        proposal_header.time = job.ntime;
-        let proposal = build_block(&proposal_header, &validated.coinbase, &job);
-        let chain = Arc::clone(&ctx.chain);
-        let shapes = Arc::clone(&st.validated_shapes);
-        let stats = Arc::clone(&ctx.stats);
-        let session_id = st.session_id;
-        let share_id = share.share_id;
-        tokio::task::spawn_blocking(move || {
-            let _g = BlockingRegion::enter();
-            let verdict = match chain.check_block_proposal(&proposal) {
-                Ok(_) => Some(ShapeVerdict::Valid),
-                Err(err) if is_consensus_proposal_reject(&err) => {
-                    rbitcoin_log::debug!(
-                        Sl,
-                        "session {session_id} share {share_id} failed check_block_proposal: {err}"
-                    );
-                    Some(ShapeVerdict::Invalid)
+        if let Ok(permit) = Arc::clone(&ctx.proposal_sem).try_acquire_owned() {
+            let mut proposal_header = validated.header;
+            proposal_header.version = block::Version::from_consensus(job.version as i32);
+            proposal_header.time = job.ntime;
+            let proposal = build_block(&proposal_header, &validated.coinbase, &job);
+            let chain = Arc::clone(&ctx.chain);
+            let shapes = Arc::clone(&st.validated_shapes);
+            let stats = Arc::clone(&ctx.stats);
+            let session_id = st.session_id;
+            let share_id = share.share_id;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _g = BlockingRegion::enter();
+                let verdict = match chain.check_block_proposal(&proposal) {
+                    Ok(_) => Some(ShapeVerdict::Valid),
+                    Err(err) if is_consensus_proposal_reject(&err) => {
+                        rbitcoin_log::debug!(
+                            Sl,
+                            "session {session_id} share {share_id} failed check_block_proposal: {err}"
+                        );
+                        Some(ShapeVerdict::Invalid)
+                    }
+                    Err(err) => {
+                        rbitcoin_log::debug!(
+                            Sl,
+                            "session {session_id} share {share_id} inconclusive check_block_proposal: {err}"
+                        );
+                        None
+                    }
+                };
+                let mut map = shapes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.get(&shape_key) == Some(&ShapeVerdict::Pending) {
+                    match verdict {
+                        Some(v) => {
+                            map.insert(shape_key, v);
+                        }
+                        None => {
+                            map.remove(&shape_key);
+                        }
+                    }
                 }
-                Err(err) => {
-                    rbitcoin_log::debug!(
-                        Sl,
-                        "session {session_id} share {share_id} inconclusive check_block_proposal: {err}"
-                    );
-                    None
-                }
-            };
-            let mut map = shapes
+                stats
+                    .proposal_checks_completed
+                    .fetch_add(1, Ordering::Release);
+            });
+        } else {
+            let mut map = st
+                .validated_shapes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match verdict {
-                Some(v) => {
-                    map.insert(shape_key, v);
-                }
-                None => {
-                    map.remove(&shape_key);
-                }
+            if map.get(&shape_key) == Some(&ShapeVerdict::Pending) {
+                map.remove(&shape_key);
             }
-            stats
-                .proposal_checks_completed
-                .fetch_add(1, Ordering::Release);
-        });
+        }
     }
 
     // Record accepted share hash in two-generation duplicate filter.
@@ -752,7 +766,11 @@ fn build_coinbase_tx(
             previous_output: OutPoint::null(),
             script_sig: ScriptBuf::from_bytes(script_sig),
             sequence: Sequence(job.coinbase_sequence),
-            witness: Witness::from_slice(&[WITNESS_RESERVED_VALUE]),
+            witness: if job.segwit_active {
+                Witness::from_slice(&[WITNESS_RESERVED_VALUE])
+            } else {
+                Witness::new()
+            },
         }],
         output: outputs,
     })

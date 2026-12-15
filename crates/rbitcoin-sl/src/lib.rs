@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
 pub mod session;
+#[doc(hidden)]
 pub mod template;
 
 use bitcoin::ScriptBuf;
@@ -32,13 +34,13 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 /// Default maximum concurrent Stratum Local sessions.
-pub const DEFAULT_MAX_SESSIONS: usize = 64;
+const DEFAULT_MAX_SESSIONS: usize = 64;
 
 /// Default handshake timeout for `RegisterRequest`.
-pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default socket write timeout.
-pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default fee delta (satoshis) before broadcasting a same-tip template update.
 pub const DEFAULT_FEE_DELTA: u64 = 1_000;
@@ -46,8 +48,8 @@ pub const DEFAULT_FEE_DELTA: u64 = 1_000;
 /// Default mempool poll interval for same-tip template updates.
 pub const DEFAULT_TEMPLATE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Default retention window for superseded jobs (Spec §2.3 requires >= 120s).
-pub const DEFAULT_STALE_JOB_RETENTION: Duration = Duration::from_secs(120);
+/// Minimum and default retention window for superseded jobs (Spec §2.3 requires >= 120s).
+const DEFAULT_STALE_JOB_RETENTION: Duration = Duration::from_secs(120);
 
 /// Default maximum coinbase weight reservation (WU).
 pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
@@ -56,14 +58,19 @@ pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
 pub const DEFAULT_GRAFFITI_BUDGET: u8 = 16;
 
 /// Default BIP 320 16-bit version rolling mask.
+#[doc(hidden)]
 pub const DEFAULT_VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
 
 /// Default target share interval for per-session vardiff.
-pub const DEFAULT_TARGET_SHARE_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_TARGET_SHARE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Default Unix socket file permissions (`0600`).
 #[cfg(unix)]
-pub const DEFAULT_IPC_MODE: u32 = 0o600;
+const DEFAULT_IPC_MODE: u32 = 0o600;
+
+/// Maximum concurrent asynchronous Layer 6a `check_block_proposal` tasks across
+/// all Stratum Local sessions.
+const MAX_CONCURRENT_PROPOSAL_CHECKS: usize = 4;
 
 /// Configuration for [`run_sl`].
 pub struct SlConfig {
@@ -305,6 +312,27 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
             format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
         ));
     }
+    if cfg.stale_job_retention < DEFAULT_STALE_JOB_RETENTION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: stale_job_retention must be >= {}s",
+                DEFAULT_STALE_JOB_RETENTION.as_secs()
+            ),
+        ));
+    }
+    if cfg
+        .chain
+        .params
+        .signet_challenge
+        .as_ref()
+        .is_some_and(|c| c.as_bytes() != [rbitcoin_primitives::OP_TRUE])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sl: signet challenge needs a block signature that SL cannot supply",
+        ));
+    }
     validate_sl_limits(
         cfg.max_coinbase_weight,
         cfg.template_graffiti.len(),
@@ -356,6 +384,7 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         extranonce: Arc::new(ExtranonceAllocator::new(QUARANTINE_DURATION)),
         stats: Arc::clone(&stats),
         pending_accepts: Arc::clone(&pending_accepts),
+        proposal_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROPOSAL_CHECKS)),
         server_identity: config.server_identity,
         server_agent: config.server_agent,
         network_magic,
