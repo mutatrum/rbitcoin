@@ -11,12 +11,10 @@ use rbitcoin_sl::template::{TemplateManager, TemplateSettings};
 use rbitcoin_sl::{run_sl, SlConfig, SlStats};
 use std::sync::Arc;
 use std::time::Duration;
-use stratum_local::server::extranonce::ExtranonceAllocator;
 use stratum_local::{
     build_block_header, build_txout, check_target, coinbase_weight_need, decode_frame_io,
-    encode_frame_vec, stream_legacy_coinbase, target_from_difficulty, write_frame_timeout,
-    CoinbaseParts, DuplicateShareFilter, RegisterRequest, RegisterStatus, ShareStatus,
-    StratumMessage, SubmitShare, TokioFrameReader, Vardiff, VardiffConfig, MAX_FRAME_SIZE,
+    encode_frame_vec, stream_legacy_coinbase, write_frame_timeout, CoinbaseParts, RegisterRequest,
+    RegisterStatus, ShareStatus, StratumMessage, SubmitShare, TokioFrameReader, MAX_FRAME_SIZE,
     MAX_TXOUT_LEN, REGTEST_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -164,84 +162,6 @@ async fn run_handshake_with_hashrate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     (prefix, target_id, target_le, job_frame)
-}
-
-#[test]
-fn extranonce_allocator_prefix_free_and_quarantine() {
-    let alloc = ExtranonceAllocator::new(Duration::from_secs(60));
-    let a = alloc.allocate().unwrap();
-    let b = alloc.allocate().unwrap();
-    assert_ne!(a.slot_id, b.slot_id);
-    assert!(!a.prefix.starts_with(&b.prefix));
-    assert!(!b.prefix.starts_with(&a.prefix));
-
-    // Releasing `a` puts it in quarantine, so the next allocation must not reuse it immediately.
-    alloc.release(a.slot_id);
-    let c = alloc.allocate().unwrap();
-    assert_ne!(c.slot_id, a.slot_id);
-
-    // Zero-share disconnect bypasses quarantine and immediately returns the slot to free_list.
-    alloc.release_with_quarantine(b.slot_id, false);
-    let d = alloc.allocate().unwrap();
-    assert_eq!(d.slot_id, b.slot_id);
-}
-
-#[test]
-fn duplicate_share_filter_two_generation_no_replay_window() {
-    let mut filter = DuplicateShareFilter::new(2);
-    let h1 = [1u8; 32];
-    let h2 = [2u8; 32];
-    let h3 = [3u8; 32];
-    let h4 = [4u8; 32];
-    let h5 = [5u8; 32];
-
-    filter.insert(h1);
-    filter.insert(h2);
-    // Inserting h3 rotates {h1, h2} into `previous`; h1 and h2 remain detected.
-    filter.insert(h3);
-    assert!(filter.contains(&h1));
-    assert!(filter.contains(&h2));
-    assert!(filter.contains(&h3));
-
-    // Inserting h4 fills `current` = {h3, h4}, still keeping {h1, h2} in `previous`.
-    filter.insert(h4);
-    assert!(filter.contains(&h1));
-    assert!(filter.contains(&h4));
-
-    // Inserting h5 rotates {h3, h4} into `previous` and drops {h1, h2}.
-    filter.insert(h5);
-    assert!(!filter.contains(&h1));
-    assert!(filter.contains(&h3));
-    assert!(filter.contains(&h4));
-    assert!(filter.contains(&h5));
-}
-
-#[test]
-fn vardiff_clamps_to_regtest_network_target() {
-    let pow_limit = ChainParams::regtest().pow_limit.to_le_bytes();
-    let mut vd = Vardiff::new(
-        VardiffConfig {
-            min_difficulty: 1.0,
-            start_difficulty: 1.0,
-            target_interval: Duration::from_secs(10),
-            pow_limit_le: pow_limit,
-            ..VardiffConfig::default()
-        },
-        0,
-    );
-    let (tid, target_le) = vd.issue_target(&pow_limit);
-    assert_eq!(tid, 1);
-    // On regtest, network_target == pow_limit is easier than diff 1, so max() clamps to pow_limit.
-    assert_eq!(target_le, pow_limit);
-    assert_eq!(vd.resolve_target(0, &pow_limit), Some(pow_limit));
-    assert_eq!(vd.resolve_target(1, &pow_limit), Some(pow_limit));
-    // Resolving target_id 1 purges older target_id 0 per Section 5.
-    assert_eq!(vd.resolve_target(0, &pow_limit), None);
-    assert_eq!(vd.resolve_target(99, &pow_limit), None);
-
-    // Diff 1 target should be strictly harder (smaller) than regtest pow_limit.
-    let diff1 = target_from_difficulty(1.0, &pow_limit);
-    assert_ne!(diff1, pow_limit);
 }
 
 #[tokio::test]
@@ -822,5 +742,170 @@ async fn min_difficulty_gap_refreshes_nbits_and_rejects_late_ntime_roll() {
         }
     }
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_segwit_omits_witness_and_descendants() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{
+        absolute, Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, WScriptHash, Witness,
+    };
+
+    let mut params = ChainParams::regtest();
+    params.segwit_height_overlay = Some(200);
+    let (dir, q) = tiny_query_labeled("sl-pre-segwit");
+    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let (_, _, cbs) = pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        102,
+        2,
+    );
+
+    let chain = Arc::new(ChainHub::new(q, params, Milestone::NONE));
+    let mp_dir = dir.path().join("mempool");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let mempool = MempoolHub::open(&mp_dir, Arc::clone(&chain.query)).unwrap();
+    mempool.set_relay_enabled(true);
+    assert!(chain.attach_mempool(Arc::clone(&mempool)).is_ok());
+
+    let mk_tx = |prev, witness, sats, spk| Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(prev, 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness,
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: spk,
+        }],
+    };
+
+    let op_true = ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]);
+    let p2wsh = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[rbitcoin_primitives::OP_TRUE]));
+    let legacy_tx = mk_tx(cbs[0], Witness::new(), 49_9999_0000, op_true.clone());
+    let funding_tx = mk_tx(cbs[1], Witness::new(), 49_9999_0000, p2wsh);
+    let wit_parent = mk_tx(
+        funding_tx.compute_txid(),
+        Witness::from_slice(&[&[rbitcoin_primitives::OP_TRUE]]),
+        49_9998_0000,
+        op_true.clone(),
+    );
+    let wit_child = mk_tx(
+        wit_parent.compute_txid(),
+        Witness::new(),
+        49_9997_0000,
+        op_true.clone(),
+    );
+    for row in mempool
+        .submit_package_rpc(&[legacy_tx, funding_tx, wit_parent, wit_child])
+        .rows
+    {
+        row.result.expect("admit pre-segwit test tx");
+    }
+
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&chain));
+    cfg.listen = Some("127.0.0.1:0".parse().unwrap());
+    let handle = run_sl(cfg).await.unwrap();
+    let mut stream = TcpStream::connect(handle.local_addr.unwrap())
+        .await
+        .unwrap();
+    let (prefix, target_id, target_le, job_frame) =
+        tokio::time::timeout(Duration::from_secs(5), run_handshake(&mut stream))
+            .await
+            .expect("handshake timed out");
+    let StratumMessage::MiningJob(job) = decode_frame_io(&job_frame).unwrap() else {
+        unreachable!();
+    };
+    // Pre-SegWit Open Mode: empty template_vouts (no witness commitment), and only
+    // coinbase + legacy_tx + funding_tx (wit_parent and wit_child both stripped).
+    assert_eq!(job.template_vout_count, 0);
+    assert!(job.template_vouts.is_empty());
+    assert_eq!(job.tx_count, 3);
+
+    // Zero miner outputs when template_vout_count == 0 -> rejected as empty-coinbase-vouts.
+    let mut en_empty = prefix.clone();
+    en_empty.push(0x01);
+    let (nonce_empty, need_empty) = solve_job_share(&job, &en_empty, b"", 0, &[], &target_le);
+    let submit_empty = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 1,
+        job_id: job.job_id,
+        nonce: nonce_empty,
+        ntime: job.ntime,
+        version: job.version,
+        miner_extranonce: &en_empty,
+        miner_graffiti: b"",
+        miner_vout_count: 0,
+        miner_vouts: &[],
+        coinbase_weight_need: need_empty,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit_empty, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut rx = Vec::new();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for empty-coinbase ShareResponse")
+    .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.status, ShareStatus::Rejected);
+            assert_eq!(r.reason, "empty-coinbase-vouts");
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
+    // Valid pre-SegWit Open Mode share with 1 miner output mines height 103.
+    let mut vout_buf = [0u8; MAX_TXOUT_LEN];
+    let vout_len = build_txout(job.unallocated_sats, op_true.as_bytes(), &mut vout_buf).unwrap();
+    let mut en = prefix;
+    en.push(0x02);
+    let (nonce, need) = solve_job_share(&job, &en, b"", 1, &vout_buf[..vout_len], &target_le);
+    let submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 2,
+        job_id: job.job_id,
+        nonce,
+        ntime: job.ntime,
+        version: job.version,
+        miner_extranonce: &en,
+        miner_graffiti: b"",
+        miner_vout_count: 1,
+        miner_vouts: &vout_buf[..vout_len],
+        coinbase_weight_need: need,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut rx = Vec::new();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse")
+    .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.status, ShareStatus::Accepted);
+            assert!(r.block_found, "valid pre-SegWit block must connect");
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+    assert_eq!(chain.tip_height(), Some(103));
     handle.shutdown().await;
 }

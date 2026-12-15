@@ -1491,5 +1491,21 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
         ipc_cfg.rpc.socket_path = Some(shared);
         let err = ipc_cfg.validate().unwrap_err().to_string();
         assert!(err.contains("rpc-socket"), "{err}");
+
+        // Symlink + `..` alias: link -> target_dir/nested, so link/../s.sock == target_dir/s.sock.
+        let sym_root = rbitcoin_store::testutil::TempDir::new().unwrap();
+        let target_dir = sym_root.path().join("real");
+        let nested = target_dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = sym_root.path().join("link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        let mut sym_cfg = NodeConfig::default().with_datadir(tmp());
+        sym_cfg.network = Network::Regtest;
+        sym_cfg.sl_ipc = Some(target_dir.join("s.sock"));
+        sym_cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Unix(
+            link.join("..").join("s.sock"),
+        ));
+        let err = sym_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("esplora-listen"), "{err}");
     }
 }

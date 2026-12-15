@@ -2574,42 +2574,34 @@ impl NodeConfig {
 }
 
 #[cfg(unix)]
-fn normalize_lexical(path: &std::path::Path) -> PathBuf {
+fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                let _ = resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
                 }
             }
-            other => out.push(other.as_os_str()),
         }
     }
-    out
-}
-
-#[cfg(unix)]
-fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        normalize_lexical(path)
-    } else if let Ok(cwd) = std::env::current_dir() {
-        normalize_lexical(&cwd.join(path))
-    } else {
-        normalize_lexical(path)
-    };
-    let Some(name) = abs.file_name() else {
-        return abs;
-    };
-    let Some(parent) = abs.parent() else {
-        return abs;
-    };
-    match std::fs::canonicalize(parent) {
-        Ok(real_parent) => real_parent.join(name),
-        Err(_) => abs,
-    }
+    resolved
 }
 
 #[cfg(unix)]
