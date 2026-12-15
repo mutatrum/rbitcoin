@@ -189,7 +189,13 @@ impl TemplateManager {
         let Some(entry) = store.jobs.get(&job_id) else {
             return JobLookup::StaleJob;
         };
-        if store.current_prev_hash == Some(entry.job.prev_hash) {
+        let active_prev = self
+            .settings
+            .chain
+            .tip_hash()
+            .map(|h| h.to_byte_array())
+            .or(store.current_prev_hash);
+        if active_prev == Some(entry.job.prev_hash) {
             JobLookup::Found(Arc::clone(&entry.job))
         } else {
             JobLookup::StalePrevHash
