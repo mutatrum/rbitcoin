@@ -758,6 +758,9 @@ fn build_coinbase_tx(
     // Append templateVouts after minerVouts.
     let template_outputs = parse_miner_vouts(&job.template_vouts, job.template_vout_count)?;
     outputs.extend(template_outputs);
+    if outputs.is_empty() {
+        return None;
+    }
 
     Some(Transaction {
         version: TxVersion(job.coinbase_version as i32),

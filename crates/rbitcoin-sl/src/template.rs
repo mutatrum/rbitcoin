@@ -440,6 +440,29 @@ struct BuildParams<'a> {
     force: bool,
 }
 
+fn strip_witness_and_descendants(selected: &mut Vec<(Arc<Transaction>, rbitcoin_net::Selected)>) {
+    let mut removed = std::collections::HashSet::new();
+    loop {
+        let before = removed.len();
+        selected.retain(|(tx, s)| {
+            let has_witness = tx.input.iter().any(|i| !i.witness.is_empty());
+            let spends_removed = tx
+                .input
+                .iter()
+                .any(|i| removed.contains(&i.previous_output.txid));
+            if has_witness || spends_removed {
+                removed.insert(s.txid);
+                false
+            } else {
+                true
+            }
+        });
+        if removed.len() == before {
+            break;
+        }
+    }
+}
+
 fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     let Some(prev) = p
         .chain
@@ -505,7 +528,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         })
         .unwrap_or_default();
     if !segwit_active {
-        selected.retain(|(tx, _)| !tx.input.iter().any(|i| !i.witness.is_empty()));
+        strip_witness_and_descendants(&mut selected);
     }
 
     // Ensure the chain/mempool parent did not advance during transaction

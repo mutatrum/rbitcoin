@@ -1066,14 +1066,14 @@ impl NodeConfig {
         if let Some(sl_ipc) = &self.sl_ipc {
             if let Some(rbitcoin_esplora::EsploraListen::Unix(esplora_path)) = &self.listen.esplora
             {
-                if sl_ipc == esplora_path {
+                if same_socket_path(sl_ipc, esplora_path) {
                     return Err(NodeError::Config(format!(
                         "sl_ipc conflicts with Unix --esplora-listen path {}",
                         sl_ipc.display()
                     )));
                 }
             }
-            if self.rpc.socket && *sl_ipc == self.rpc_socket_path() {
+            if self.rpc.socket && same_socket_path(sl_ipc, &self.rpc_socket_path()) {
                 return Err(NodeError::Config(format!(
                     "sl_ipc conflicts with --rpc-socket path {}",
                     sl_ipc.display()
@@ -2571,4 +2571,48 @@ impl NodeConfig {
             Some(min) => tip_work_be >= min,
         }
     }
+}
+
+#[cfg(unix)]
+fn normalize_lexical(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        normalize_lexical(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical(&cwd.join(path))
+    } else {
+        normalize_lexical(path)
+    };
+    let Some(name) = abs.file_name() else {
+        return abs;
+    };
+    let Some(parent) = abs.parent() else {
+        return abs;
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(real_parent) => real_parent.join(name),
+        Err(_) => abs,
+    }
+}
+
+#[cfg(unix)]
+fn same_socket_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    canonical_socket_key(a) == canonical_socket_key(b)
 }

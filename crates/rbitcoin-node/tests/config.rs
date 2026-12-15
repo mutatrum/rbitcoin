@@ -1475,8 +1475,14 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
         let mut ipc_cfg = NodeConfig::default().with_datadir(tmp());
         ipc_cfg.network = Network::Regtest;
         let shared = ipc_cfg.datadir.path().join("shared.sock");
+        let aliased = ipc_cfg
+            .datadir
+            .path()
+            .join("sub")
+            .join("..")
+            .join("shared.sock");
         ipc_cfg.sl_ipc = Some(shared.clone());
-        ipc_cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Unix(shared.clone()));
+        ipc_cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Unix(aliased));
         let err = ipc_cfg.validate().unwrap_err().to_string();
         assert!(err.contains("esplora-listen"), "{err}");
 

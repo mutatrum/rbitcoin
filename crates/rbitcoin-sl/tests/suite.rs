@@ -290,9 +290,13 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse 1")
+    .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 1);
@@ -410,9 +414,13 @@ async fn unix_ipc_server_managed_mode_mines_block() {
         .unwrap();
 
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse 1")
+    .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 10);
@@ -538,9 +546,13 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse 1")
+    .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 55);
@@ -699,8 +711,12 @@ async fn min_difficulty_gap_refreshes_nbits_and_rejects_late_ntime_roll() {
     let addr = handle.local_addr.unwrap();
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let (prefix, target_id, target_le, job_frame) =
-        run_handshake_with_hashrate(&mut stream, 1).await;
+    let (prefix, target_id, target_le, job_frame) = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_handshake_with_hashrate(&mut stream, 1),
+    )
+    .await
+    .expect("handshake timed out");
     let job = match decode_frame_io(&job_frame).unwrap() {
         StratumMessage::MiningJob(j) => j,
         _ => unreachable!(),
@@ -731,9 +747,13 @@ async fn min_difficulty_gap_refreshes_nbits_and_rejects_late_ntime_roll() {
         .await
         .unwrap();
     let mut rx = Vec::new();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse 1")
+    .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 1);
@@ -766,9 +786,13 @@ async fn min_difficulty_gap_refreshes_nbits_and_rejects_late_ntime_roll() {
     write_frame_timeout(&mut stream, &submit2, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for ShareResponse 2")
+    .unwrap());
     match decode_frame_io(&rx).unwrap() {
         StratumMessage::ShareResponse(r) => {
             assert_eq!(r.share_id, 2);
