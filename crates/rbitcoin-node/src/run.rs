@@ -3687,6 +3687,20 @@ fn log_sl_listeners(h: &SlHandle) {
     }
 }
 
+fn validate_sl_signet(hub: &ChainHub) -> Result<(), NodeError> {
+    if hub
+        .params
+        .signet_challenge
+        .as_ref()
+        .is_some_and(|c| c.as_bytes() != [rbitcoin_primitives::OP_TRUE])
+    {
+        return Err(NodeError::Config(
+            "sl: signet challenge needs a block signature that SL cannot supply".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn start_sl(
     config: &NodeConfig,
     hub: &Arc<ChainHub>,
@@ -3694,6 +3708,7 @@ pub async fn start_sl(
     if !sl_enabled(config) {
         return Ok(None);
     }
+    validate_sl_signet(hub)?;
     let payout_script =
         parse_sl_payout_script(config.sl_payout_address.as_deref(), hub.params.network)?;
     let cfg = build_sl_config(config, hub, payout_script);

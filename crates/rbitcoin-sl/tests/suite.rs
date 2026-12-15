@@ -364,17 +364,11 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
 }
 
 #[cfg(unix)]
-fn short_socket_path(tag: &str) -> std::path::PathBuf {
-    let p = std::path::PathBuf::from(format!("/tmp/rsl-{}-{tag}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&p);
-    p
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn unix_ipc_server_managed_mode_mines_block() {
     let tc = regtest_chain("sl-unix-managed", 1);
-    let sock_path = short_socket_path("m");
+    let sock_dir = TempDir::for_socket().unwrap();
+    let sock_path = sock_dir.path().join("m.sock");
     let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg.ipc = Some(sock_path.clone());
     cfg.payout_script = Some(ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()));
@@ -444,7 +438,8 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
     assert_eq!(std::fs::read(&regular).unwrap(), b"important");
 
     // 2. Active socket must fail with AddrInUse and stay alive.
-    let active_sock = short_socket_path("a");
+    let sock_dir = TempDir::for_socket().unwrap();
+    let active_sock = sock_dir.path().join("a.sock");
     let mut cfg1 = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg1.ipc = Some(active_sock.clone());
     let handle = run_sl(cfg1).await.unwrap();
@@ -550,7 +545,58 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
         }
         other => panic!("expected ShareResponse, got {other:?}"),
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for the asynchronous proposal check to store its verdict.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while handle
+        .stats
+        .proposal_checks_completed
+        .load(std::sync::atomic::Ordering::Acquire)
+        < 1
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Layer 6a proposal check to complete"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // A second version-1 share with a fresh extranonce must still be accepted
+    // (not rejected as invalid-coinbase), proving bad-version was not cached.
+    let mut en_bad_ver_2 = prefix.clone();
+    en_bad_ver_2.extend_from_slice(&[0x66]);
+    let (nonce_bad_ver_2, need_wu_bad_ver_2) =
+        solve_job_share(&bad_ver_job, &en_bad_ver_2, b"", 1, good_vouts, &target_le);
+    let submit_bad_ver_2 = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 56,
+        job_id: job.job_id,
+        nonce: nonce_bad_ver_2,
+        ntime: job.ntime,
+        version: 1,
+        miner_extranonce: &en_bad_ver_2,
+        miner_graffiti: b"",
+        miner_vout_count: 1,
+        miner_vouts: good_vouts,
+        coinbase_weight_need: need_wu_bad_ver_2,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &submit_bad_ver_2, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+        .await
+        .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 56);
+            assert_eq!(r.status, ShareStatus::Accepted);
+            assert!(
+                !r.block_found,
+                "second bad-version=1 candidate must not advance tip"
+            );
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
 
     // A follow-up share with job.version and the same payout scripts must
     // reuse the valid ShapeCache verdict and mine block height 3.

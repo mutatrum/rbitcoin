@@ -147,6 +147,7 @@ impl SlConfig {
 }
 
 /// Live telemetry counters for the Stratum Local server.
+#[doc(hidden)]
 #[derive(Default)]
 pub struct SlStats {
     pub builds: RequestMeter,
@@ -154,6 +155,7 @@ pub struct SlStats {
     pub shares_rejected: AtomicU64,
     pub blocks_found: AtomicU64,
     pub active_sessions: AtomicUsize,
+    pub proposal_checks_completed: AtomicU64,
 }
 
 /// Handle to a running Stratum Local server.
@@ -161,15 +163,20 @@ pub struct SlHandle {
     pub local_addr: Option<SocketAddr>,
     #[cfg(unix)]
     pub ipc_path: Option<PathBuf>,
+    #[cfg(unix)]
+    ipc_socket_id: Option<(u64, u64)>,
     pub stats: Arc<SlStats>,
     template_task: JoinHandle<()>,
     accept_tasks: Vec<JoinHandle<()>>,
     sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    pending_accepts: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl SlHandle {
-    /// Stop accepting new connections, abort active sessions, and unlink any
-    /// bound Unix domain socket file.
+    /// Stop accepting new connections, abort active sessions, await any
+    /// already-queued block accepts on the tip-accept lane, and unlink any
+    /// bound Unix domain socket file if it still refers to the socket bound by
+    /// this handle.
     pub async fn shutdown(self) {
         for task in self.accept_tasks {
             task.abort();
@@ -185,8 +192,28 @@ impl SlHandle {
         }
         self.template_task.abort();
         let _ = self.template_task.await;
+        let accept_handles: Vec<JoinHandle<()>> = {
+            let mut pending = self
+                .pending_accepts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.drain(..).collect()
+        };
+        for task in accept_handles {
+            let _ = task.await;
+        }
         #[cfg(unix)]
-        if let Some(path) = self.ipc_path {
+        if let (Some(path), Some(expected_id)) = (self.ipc_path, self.ipc_socket_id) {
+            unlink_if_same_socket(&path, expected_id);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unlink_if_same_socket(path: &std::path::Path, expected_id: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if (meta.dev(), meta.ino()) == expected_id {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -204,38 +231,22 @@ fn network_magic_u32(params: &ChainParams) -> u32 {
     u32::from_le_bytes(params.network.magic().to_bytes())
 }
 
-fn validate_config(cfg: &SlConfig) -> io::Result<()> {
-    #[cfg(unix)]
-    let has_listener = cfg.listen.is_some() || cfg.ipc.is_some();
-    #[cfg(not(unix))]
-    let has_listener = cfg.listen.is_some();
-
-    if !has_listener {
+/// Validate Stratum Local numeric and scriptSig budget parameters shared
+/// between early node config validation and `run_sl`.
+pub fn validate_sl_limits(
+    max_coinbase_weight: u32,
+    template_graffiti_len: usize,
+    graffiti_budget: u8,
+    template_interval: Duration,
+) -> io::Result<()> {
+    if template_interval.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "sl: at least one of listen (TCP) or ipc (Unix socket) must be set",
+            "sl: template_interval must be > 0",
         ));
     }
-    if cfg.max_sessions == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "sl: max_sessions must be >= 1",
-        ));
-    }
-    if cfg.server_identity.len() > MAX_SERVER_IDENTITY_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"),
-        ));
-    }
-    if cfg.server_agent.len() > MAX_SERVER_AGENT_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
-        ));
-    }
-    if cfg.max_coinbase_weight < MIN_COINBASE_RESERVE_WU
-        || cfg.max_coinbase_weight > stratum_local::MAX_COINBASE_WEIGHT_NEED
+    if !(MIN_COINBASE_RESERVE_WU..=stratum_local::MAX_COINBASE_WEIGHT_NEED)
+        .contains(&max_coinbase_weight)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -251,19 +262,55 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
     let worst_scriptsig = 6
         + OPEN_MODE_SIGOP_SHIELD.len()
         + MAX_MINER_EXTRANONCE_LEN
-        + cfg.template_graffiti.len()
-        + usize::from(cfg.graffiti_budget);
+        + template_graffiti_len
+        + usize::from(graffiti_budget);
     if worst_scriptsig > MAX_SCRIPTSIG_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "sl: template_graffiti ({}) + graffiti_budget ({}) exceeds 100-byte scriptSig headroom",
-                cfg.template_graffiti.len(),
-                cfg.graffiti_budget
+                "sl: template_graffiti ({template_graffiti_len}) + graffiti_budget ({graffiti_budget}) exceeds 100-byte scriptSig headroom",
             ),
         ));
     }
     Ok(())
+}
+
+fn validate_config(cfg: &SlConfig) -> io::Result<()> {
+    #[cfg(unix)]
+    let has_listener = cfg.listen.is_some() || cfg.ipc.is_some();
+    #[cfg(not(unix))]
+    let has_listener = cfg.listen.is_some();
+
+    if !has_listener {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sl: at least one of listen (TCP) or ipc (Unix socket) must be set",
+        ));
+    }
+    if cfg.max_sessions == 0 || cfg.max_sessions > Semaphore::MAX_PERMITS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: max_sessions must be in 1..={}", Semaphore::MAX_PERMITS),
+        ));
+    }
+    if cfg.server_identity.len() > MAX_SERVER_IDENTITY_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"),
+        ));
+    }
+    if cfg.server_agent.len() > MAX_SERVER_AGENT_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
+        ));
+    }
+    validate_sl_limits(
+        cfg.max_coinbase_weight,
+        cfg.template_graffiti.len(),
+        cfg.graffiti_budget,
+        cfg.template_interval,
+    )
 }
 
 fn set_tcp_keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
@@ -302,11 +349,13 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         Arc::clone(&stats),
     );
 
+    let pending_accepts: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let ctx = Arc::new(SessionContext {
         chain: Arc::clone(&config.chain),
         templates: Arc::clone(&templates),
         extranonce: Arc::new(ExtranonceAllocator::new(QUARANTINE_DURATION)),
         stats: Arc::clone(&stats),
+        pending_accepts: Arc::clone(&pending_accepts),
         server_identity: config.server_identity,
         server_agent: config.server_agent,
         network_magic,
@@ -334,8 +383,8 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
 
     #[cfg(unix)]
     let unix_listener = if let Some(path) = config.ipc {
-        let listener = bind_unix_checked(&path, config.ipc_mode)?;
-        Some((listener, path))
+        let (listener, socket_id) = bind_unix_checked(&path, config.ipc_mode).await?;
+        Some((listener, path, socket_id))
     } else {
         None
     };
@@ -354,17 +403,20 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
     });
 
     #[cfg(unix)]
-    let ipc_path = unix_listener.map(|(listener, path)| {
-        let task = spawn_unix_accept(
-            listener,
-            Arc::clone(&ctx),
-            Arc::clone(&sem),
-            Arc::clone(&next_session_id),
-            Arc::clone(&sessions),
-        );
-        accept_tasks.push(task);
-        path
-    });
+    let (ipc_path, ipc_socket_id) = match unix_listener {
+        Some((listener, path, socket_id)) => {
+            let task = spawn_unix_accept(
+                listener,
+                Arc::clone(&ctx),
+                Arc::clone(&sem),
+                Arc::clone(&next_session_id),
+                Arc::clone(&sessions),
+            );
+            accept_tasks.push(task);
+            (Some(path), Some(socket_id))
+        }
+        None => (None, None),
+    };
 
     let template_task = templates.spawn_loop();
 
@@ -372,16 +424,44 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         local_addr,
         #[cfg(unix)]
         ipc_path,
+        #[cfg(unix)]
+        ipc_socket_id,
         stats,
         template_task,
         accept_tasks,
         sessions,
+        pending_accepts,
     })
 }
 
 #[cfg(unix)]
-fn bind_unix_checked(path: &std::path::Path, mode: u32) -> io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+const UNIX_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+async fn probe_existing_unix_socket(path: &std::path::Path) -> io::Result<()> {
+    match tokio::time::timeout(UNIX_PROBE_TIMEOUT, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(_)) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("sl: ipc socket {} is already in use", path.display()),
+        )),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "sl: ipc socket {} probe timed out; leaving existing socket intact",
+                path.display()
+            ),
+        )),
+    }
+}
+
+#[cfg(unix)]
+async fn bind_unix_checked(
+    path: &std::path::Path,
+    mode: u32,
+) -> io::Result<(tokio::net::UnixListener, (u64, u64))> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -397,18 +477,7 @@ fn bind_unix_checked(path: &std::path::Path, mode: u32) -> io::Result<tokio::net
                     format!("sl: ipc path {} exists and is not a socket", path.display()),
                 ));
             }
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        format!("sl: ipc socket {} is already in use", path.display()),
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    std::fs::remove_file(path)?;
-                }
-                Err(e) => return Err(e),
-            }
+            probe_existing_unix_socket(path).await?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -419,7 +488,8 @@ fn bind_unix_checked(path: &std::path::Path, mode: u32) -> io::Result<tokio::net
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
-    Ok(listener)
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((listener, (meta.dev(), meta.ino())))
 }
 
 const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);

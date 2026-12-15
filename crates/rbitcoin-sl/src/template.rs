@@ -80,7 +80,7 @@ pub struct SlJob {
     /// Pre-serialized self-framed `MiningJob` Cap'n Proto frame, shared
     /// zero-copy across every connected session.
     pub wire_frame: Arc<Vec<u8>>,
-    pub created_at: Instant,
+    pub max_ntime_for_bits: Option<u32>,
     pub clean_jobs: bool,
     pub fees_sat: u64,
 }
@@ -108,11 +108,18 @@ pub struct TemplateSettings {
     pub max_coinbase_weight: u32,
 }
 
+struct RetainedJob {
+    job: Arc<SlJob>,
+    superseded_at: Option<Instant>,
+}
+
 struct JobStore {
+    current_job_id: Option<u32>,
     current_prev_hash: Option<[u8; 32]>,
+    last_nbits: Option<u32>,
     last_fees_sat: u64,
     last_reserved_wu: u32,
-    jobs: HashMap<u32, Arc<SlJob>>,
+    jobs: HashMap<u32, RetainedJob>,
 }
 
 struct NeedTracker {
@@ -142,7 +149,9 @@ impl TemplateManager {
             stats,
             next_job_id: AtomicU32::new(1),
             store: Mutex::new(JobStore {
+                current_job_id: None,
                 current_prev_hash: None,
+                last_nbits: None,
                 last_fees_sat: 0,
                 last_reserved_wu: MIN_COINBASE_RESERVE_WU,
                 jobs: HashMap::new(),
@@ -176,11 +185,11 @@ impl TemplateManager {
     /// Look up `job_id`, distinguishing `stale-prevhash` from `stale-job`.
     pub fn lookup_job(&self, job_id: u32) -> JobLookup {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(job) = store.jobs.get(&job_id).cloned() else {
+        let Some(entry) = store.jobs.get(&job_id) else {
             return JobLookup::StaleJob;
         };
-        if store.current_prev_hash == Some(job.prev_hash) {
-            JobLookup::Found(job)
+        if store.current_prev_hash == Some(entry.job.prev_hash) {
+            JobLookup::Found(Arc::clone(&entry.job))
         } else {
             JobLookup::StalePrevHash
         }
@@ -278,11 +287,12 @@ impl TemplateManager {
         let reserved_wu = self.current_reserved_wu();
         let prev_state = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                store.current_prev_hash,
-                store.last_fees_sat,
-                store.last_reserved_wu,
-            )
+            PrevTemplateState {
+                prev_hash: store.current_prev_hash,
+                last_nbits: store.last_nbits,
+                last_fees: store.last_fees_sat,
+                last_reserved: store.last_reserved_wu,
+            }
         };
 
         let chain = Arc::clone(&self.settings.chain);
@@ -329,16 +339,31 @@ impl TemplateManager {
 
         let job = Arc::new(job);
         {
+            let now = Instant::now();
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_id) = store.current_job_id {
+                if let Some(prev_entry) = store.jobs.get_mut(&prev_id) {
+                    prev_entry.superseded_at.get_or_insert(now);
+                }
+            }
+            store.current_job_id = Some(job.job_id);
             store.current_prev_hash = Some(job.prev_hash);
+            store.last_nbits = Some(job.nbits);
             store.last_fees_sat = job.fees_sat;
             store.last_reserved_wu = reserved_wu;
-            store.jobs.insert(job.job_id, Arc::clone(&job));
+            store.jobs.insert(
+                job.job_id,
+                RetainedJob {
+                    job: Arc::clone(&job),
+                    superseded_at: None,
+                },
+            );
             let current_prev = store.current_prev_hash;
             prune_expired_jobs(
                 &mut store.jobs,
                 current_prev,
                 self.settings.stale_job_retention,
+                now,
             );
         }
 
@@ -360,28 +385,28 @@ impl TemplateManager {
 }
 
 fn prune_expired_jobs(
-    jobs: &mut HashMap<u32, Arc<SlJob>>,
+    jobs: &mut HashMap<u32, RetainedJob>,
     current_prev_hash: Option<[u8; 32]>,
     retention: Duration,
+    now: Instant,
 ) {
-    let now = Instant::now();
-    // Always keep at least the newest job even if retention is tiny.
+    // Always keep at least the active (unsuperseded) job.
     if jobs.len() <= 1 {
         return;
     }
-    let newest_id = jobs.keys().copied().max();
-    jobs.retain(|&id, job| {
-        Some(id) == newest_id || now.saturating_duration_since(job.created_at) < retention
+    jobs.retain(|_, entry| match entry.superseded_at {
+        None => true,
+        Some(superseded) => now.saturating_duration_since(superseded) < retention,
     });
 
-    // Enforce hard upper bound, evicting oldest prior-tip jobs first.
+    // Enforce hard upper bound, evicting oldest prior-tip superseded jobs first.
     while jobs.len() > MAX_RETAINED_JOBS {
         let victim = jobs
             .iter()
-            .filter(|(&id, _)| Some(id) != newest_id)
-            .min_by_key(|(&id, job)| {
-                let on_tip = current_prev_hash == Some(job.prev_hash);
-                (on_tip, job.created_at, id)
+            .filter(|(_, entry)| entry.superseded_at.is_some())
+            .min_by_key(|(&id, entry)| {
+                let on_tip = current_prev_hash == Some(entry.job.prev_hash);
+                (on_tip, entry.superseded_at, id)
             })
             .map(|(&id, _)| id);
         match victim {
@@ -393,6 +418,14 @@ fn prune_expired_jobs(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PrevTemplateState {
+    prev_hash: Option<[u8; 32]>,
+    last_nbits: Option<u32>,
+    last_fees: u64,
+    last_reserved: u32,
+}
+
 struct BuildParams<'a> {
     chain: &'a ChainHub,
     payout_script: Option<&'a ScriptBuf>,
@@ -401,7 +434,7 @@ struct BuildParams<'a> {
     version_rolling_mask: u32,
     reserved_wu: u32,
     job_id: u32,
-    prev_state: (Option<[u8; 32]>, u64, u32),
+    prev_state: PrevTemplateState,
     fee_delta: u64,
     force: bool,
 }
@@ -433,7 +466,12 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         return Ok(None);
     }
 
-    let (prev_hash_opt, last_fees, last_reserved) = p.prev_state;
+    let PrevTemplateState {
+        prev_hash: prev_hash_opt,
+        last_nbits,
+        last_fees,
+        last_reserved,
+    } = p.prev_state;
     let tip_changed = prev_hash_opt != Some(prev);
     let reserve_changed = p.reserved_wu != last_reserved;
 
@@ -448,6 +486,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     let height = tip.0 + 1;
     let bits = expected_next_bits(&p.chain.query, &p.chain.params, Height(height), ntime)
         .map_err(|e| io::Error::other(format!("sl: next bits: {e}")))?;
+    let bits_changed = last_nbits != Some(bits.to_consensus());
     let deployments = p
         .chain
         .query
@@ -464,11 +503,24 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         .mempool()
         .map(|m| m.select_block_template(budget))
         .unwrap_or_default();
+
+    // Ensure the chain/mempool parent did not advance during transaction
+    // selection; otherwise discard this build and let the tip event rebuild.
+    let post_prev = p
+        .chain
+        .mempool()
+        .and_then(|m| m.template_prev())
+        .or_else(|| p.chain.tip_hash().map(|h| h.to_byte_array()));
+    if post_prev != Some(prev) {
+        return Ok(None);
+    }
+
     let fees_sat: u64 = selected.iter().map(|(_, s)| s.fee_sat).sum();
 
     if !p.force
         && !tip_changed
         && !reserve_changed
+        && !bits_changed
         && fees_sat.saturating_sub(last_fees) < p.fee_delta
     {
         return Ok(None);
@@ -576,6 +628,23 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
     });
     let wire_frame = Arc::new(encode_frame_vec(&wire_msg)?);
 
+    let interval = p.chain.params.btc.difficulty_adjustment_interval() as u32;
+    let pow_limit_bits = p.chain.params.pow_limit.to_compact_lossy().to_consensus();
+    let max_ntime_for_bits = if p.chain.params.allow_min_difficulty_blocks()
+        && interval > 0
+        && height % interval != 0
+        && nbits != pow_limit_bits
+    {
+        let gap = p.chain.params.btc.pow_target_spacing.saturating_mul(2);
+        Some(
+            header
+                .time
+                .saturating_add(gap.min(u64::from(u32::MAX)) as u32),
+        )
+    } else {
+        None
+    };
+
     Ok(Some(SlJob {
         job_id: p.job_id,
         height,
@@ -603,7 +672,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         merkle_path,
         txs: selected.into_iter().map(|(tx, _)| tx).collect(),
         wire_frame,
-        created_at: Instant::now(),
+        max_ntime_for_bits,
         clean_jobs,
         fees_sat,
     }))

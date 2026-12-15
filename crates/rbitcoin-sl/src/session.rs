@@ -55,6 +55,7 @@ pub struct SessionContext {
     pub templates: Arc<TemplateManager>,
     pub extranonce: Arc<ExtranonceAllocator>,
     pub stats: Arc<SlStats>,
+    pub pending_accepts: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub server_identity: String,
     pub server_agent: String,
     pub network_magic: u32,
@@ -236,7 +237,7 @@ where
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 };
-                if last_sent_job_id == Some(job.job_id) {
+                if !is_newer_job_id(job.job_id, last_sent_job_id) {
                     continue;
                 }
                 if let Some((tid, target_le)) = session_state
@@ -448,6 +449,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         let proposal = build_block(&proposal_header, &validated.coinbase, &job);
         let chain = Arc::clone(&ctx.chain);
         let shapes = Arc::clone(&st.validated_shapes);
+        let stats = Arc::clone(&ctx.stats);
         let session_id = st.session_id;
         let share_id = share.share_id;
         tokio::task::spawn_blocking(move || {
@@ -480,6 +482,9 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                     map.remove(&shape_key);
                 }
             }
+            stats
+                .proposal_checks_completed
+                .fetch_add(1, Ordering::Release);
         });
     }
 
@@ -490,13 +495,29 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     ctx.templates
         .report_coinbase_weight_need(st.session_id, share.coinbase_weight_need);
 
-    // Layer 6b: If network target is met, submit the block to ChainHub.
+    // Layer 6b: If network target is met, submit the block to ChainHub on a
+    // tracked task so SlHandle::shutdown drains already-queued accepts before
+    // the node checkpoints and flushes the store.
     let mut block_found = false;
     if validated.meets_network {
         let block = build_block(&validated.header, &validated.coinbase, &job);
         let hash = block.block_hash();
-        match ctx.chain.accept_block_async(block).await {
-            Ok(outcome) => {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let chain = Arc::clone(&ctx.chain);
+        let accept_handle = tokio::spawn(async move {
+            let res = chain.accept_block_async(block).await;
+            let _ = tx.send(res);
+        });
+        {
+            let mut pending = ctx
+                .pending_accepts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.retain(|h| !h.is_finished());
+            pending.push(accept_handle);
+        }
+        match rx.await {
+            Ok(Ok(outcome @ rbitcoin_net::chain::AcceptOutcome::Accepted { .. })) => {
                 block_found = true;
                 ctx.stats.blocks_found.fetch_add(1, Ordering::Relaxed);
                 rbitcoin_log::info!(
@@ -504,9 +525,21 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                     job.height
                 );
             }
-            Err(err) => {
+            Ok(Ok(outcome)) => {
+                rbitcoin_log::info!(
+                    "sl: block candidate height={} hash={hash} already known/weaker: {outcome:?}",
+                    job.height
+                );
+            }
+            Ok(Err(err)) => {
                 rbitcoin_log::warn!(
                     "sl: block candidate height={} hash={hash} rejected: {err}",
+                    job.height
+                );
+            }
+            Err(_) => {
+                rbitcoin_log::warn!(
+                    "sl: block candidate height={} hash={hash} accept task dropped",
                     job.height
                 );
             }
@@ -532,6 +565,14 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
     }
     Ok(())
+}
+
+fn is_newer_job_id(candidate: u32, last_sent: Option<u32>) -> bool {
+    let Some(last) = last_sent else {
+        return true;
+    };
+    let delta = candidate.wrapping_sub(last);
+    delta != 0 && delta < (u32::MAX / 2)
 }
 
 /// Return `true` only for deterministic payout/transaction consensus rejections
@@ -575,6 +616,11 @@ fn validate_share_sync(
     }
     if time_too_new(share.ntime, ctx.chain.clock.now_secs()) {
         return Err((ShareStatus::Rejected, "time-too-new"));
+    }
+    if let Some(max_ntime) = job.max_ntime_for_bits {
+        if share.ntime > max_ntime {
+            return Err((ShareStatus::Rejected, "bad-diffbits"));
+        }
     }
     if share.coinbase_weight_need == 0 || share.coinbase_weight_need > MAX_COINBASE_WEIGHT_NEED {
         return Err((ShareStatus::Rejected, "invalid-coinbase-weight-need"));

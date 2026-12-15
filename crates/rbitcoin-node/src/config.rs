@@ -1037,7 +1037,56 @@ impl NodeConfig {
         self.validate_v1_bind()?;
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
+        self.validate_sl()?;
         self.validate_rpc_cookie()
+    }
+
+    fn validate_sl(&self) -> Result<(), NodeError> {
+        #[cfg(unix)]
+        let enabled = self.sl_listen.is_some() || self.sl_ipc.is_some();
+        #[cfg(not(unix))]
+        let enabled = self.sl_listen.is_some();
+        if !enabled {
+            return Ok(());
+        }
+        rbitcoin_sl::validate_sl_limits(
+            self.sl_max_coinbase_weight,
+            self.sl_graffiti.len(),
+            self.sl_graffiti_budget,
+            self.sl_template_interval,
+        )
+        .map_err(|e| NodeError::Config(e.to_string()))?;
+        self.validate_sl_payout_address()?;
+        self.validate_sl_signet()
+    }
+
+    fn validate_sl_payout_address(&self) -> Result<(), NodeError> {
+        let Some(raw) = &self.sl_payout_address else {
+            return Ok(());
+        };
+        let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
+            .parse()
+            .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+        let _ = parsed
+            .require_network(self.chain_params()?.network)
+            .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+        Ok(())
+    }
+
+    fn validate_sl_signet(&self) -> Result<(), NodeError> {
+        if self.network != Network::Signet {
+            return Ok(());
+        }
+        let op_true = self
+            .signet_challenge
+            .as_ref()
+            .is_some_and(|c| c.as_bytes() == [rbitcoin_primitives::OP_TRUE]);
+        if !op_true {
+            return Err(NodeError::Config(
+                "sl: signet challenge needs a block signature that SL cannot supply".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Keep the wallet's v1 listener separate from node and API listeners
