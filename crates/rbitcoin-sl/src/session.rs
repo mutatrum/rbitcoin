@@ -68,6 +68,21 @@ pub struct SessionContext {
     pub write_timeout: Duration,
 }
 
+struct SessionGuard<'a> {
+    ctx: &'a SessionContext,
+    session_id: u64,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.templates.clear_session_need(self.session_id);
+        self.ctx
+            .stats
+            .active_sessions
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Serve one Stratum Local client session until disconnect or error.
 pub async fn run_session<S>(
     stream: S,
@@ -79,10 +94,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     ctx.stats.active_sessions.fetch_add(1, Ordering::Relaxed);
-    let result = run_session_inner(stream, session_id, &peer_label, &ctx).await;
-    ctx.templates.clear_session_need(session_id);
-    ctx.stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
-    result
+    let _guard = SessionGuard {
+        ctx: &ctx,
+        session_id,
+    };
+    run_session_inner(stream, session_id, &peer_label, &ctx).await
 }
 
 async fn run_session_inner<S>(
