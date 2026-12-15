@@ -3624,31 +3624,39 @@ pub async fn start_sv2_tp(
     Ok(Some(h))
 }
 
-pub async fn start_sl(
+fn sl_enabled(config: &NodeConfig) -> bool {
+    #[cfg(unix)]
+    {
+        config.sl_listen.is_some() || config.sl_ipc.is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        config.sl_listen.is_some()
+    }
+}
+
+fn parse_sl_payout_script(
+    raw: Option<&str>,
+    network: bitcoin::Network,
+) -> Result<Option<bitcoin::ScriptBuf>, NodeError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
+        .parse()
+        .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+    let checked = parsed
+        .require_network(network)
+        .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+    Ok(Some(checked.script_pubkey()))
+}
+
+fn build_sl_config(
     config: &NodeConfig,
     hub: &Arc<ChainHub>,
-) -> Result<Option<SlHandle>, NodeError> {
-    #[cfg(unix)]
-    let enabled = config.sl_listen.is_some() || config.sl_ipc.is_some();
-    #[cfg(not(unix))]
-    let enabled = config.sl_listen.is_some();
-    if !enabled {
-        return Ok(None);
-    }
-
-    let payout_script = match &config.sl_payout_address {
-        Some(raw) => {
-            let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
-                .parse()
-                .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
-            let checked = parsed
-                .require_network(hub.params.network)
-                .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
-            Some(checked.script_pubkey())
-        }
-        None => None,
-    };
-
+    payout_script: Option<bitcoin::ScriptBuf>,
+) -> SlConfig {
+    let min_diff = f64::from_bits(config.sl_min_difficulty_bits);
     let mut cfg = SlConfig::with_defaults(Arc::clone(hub));
     cfg.listen = config.sl_listen;
     #[cfg(unix)]
@@ -3658,16 +3666,15 @@ pub async fn start_sl(
     cfg.payout_script = payout_script;
     cfg.template_graffiti = config.sl_graffiti.as_bytes().to_vec();
     cfg.graffiti_budget = config.sl_graffiti_budget;
-    let min_diff = f64::from_bits(config.sl_min_difficulty_bits);
     cfg.min_difficulty = min_diff;
     cfg.start_difficulty = min_diff;
     cfg.max_coinbase_weight = config.sl_max_coinbase_weight;
     cfg.fee_delta = config.sl_fee_delta;
     cfg.template_interval = config.sl_template_interval;
+    cfg
+}
 
-    let h = run_sl(cfg)
-        .await
-        .map_err(|e| NodeError::Config(format!("sl start: {e}")))?;
+fn log_sl_listeners(h: &SlHandle) {
     if let Some(addr) = h.local_addr {
         info!("sl server listening on stratum-local://{addr}");
     }
@@ -3678,6 +3685,22 @@ pub async fn start_sl(
             path.display()
         );
     }
+}
+
+pub async fn start_sl(
+    config: &NodeConfig,
+    hub: &Arc<ChainHub>,
+) -> Result<Option<SlHandle>, NodeError> {
+    if !sl_enabled(config) {
+        return Ok(None);
+    }
+    let payout_script =
+        parse_sl_payout_script(config.sl_payout_address.as_deref(), hub.params.network)?;
+    let cfg = build_sl_config(config, hub, payout_script);
+    let h = run_sl(cfg)
+        .await
+        .map_err(|e| NodeError::Config(format!("sl start: {e}")))?;
+    log_sl_listeners(&h);
     Ok(Some(h))
 }
 
