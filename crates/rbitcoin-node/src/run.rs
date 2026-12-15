@@ -1091,6 +1091,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         addrman.add_addr(*c);
     }
     let mut proxy_seeds_queued = false;
+    let replies_before_seeds = node.peers.addrfetch_replies();
     // A known book tries its own peers first. The DNS seeds wait on
     // `dns_seeds_when_needed` in the background once the book is shared.
     let known_book = addrman.len();
@@ -1136,12 +1137,25 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     } else if config.signet_challenge.is_some()
         && !config.listen.has_pinned_connect()
+        && config.listen.seednodes.is_empty()
         && addrman.is_empty()
     {
         warn!("custom signet has no peers; use --connect ADDR or reuse a datadir with known peers");
     }
     let shared_peers = std::sync::Arc::new(std::sync::Mutex::new(addrman.clone()));
     node.peers.set_addrman(std::sync::Arc::clone(&shared_peers));
+    let mut seed_nodes = Vec::new();
+    if addrman.is_empty() && seednodes_allowed(&config.listen) && !shutdown.requested() {
+        let listen = &config.listen;
+        seed_nodes = dial_seednodes(
+            &node.peers,
+            &listen.seednodes,
+            config.network,
+            listen.proxy.is_some(),
+            true,
+        )
+        .await;
+    }
     if dns_seeds_deferred {
         if !shutdown.requested() {
             let peers = Arc::clone(&node.peers);
@@ -1176,14 +1190,18 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if proxy_seeds_queued && addrman.is_empty() {
         info!("ibd: waiting for a SOCKS seed addrfetch answer…");
-        if let Some(book) = await_proxy_seed_book(
-            &node.peers,
-            config.network,
+        let answered = || seed_book_answered(&node.peers, &seed_nodes, replies_before_seeds);
+        let requeue = || {
+            requeue_proxy_seeds(&node.peers, config.network)
+                + redial_seed_nodes(&node.peers, &seed_nodes)
+        };
+        if let Some(book) = await_seed_book(
             &shared_peers,
             &shutdown,
-            || node.peers.addrfetch_replies(),
-            PROXY_SEED_RETRY,
-            PROXY_SEED_WAIT,
+            answered,
+            SEED_ANSWER_RETRY,
+            SEED_ANSWER_WAIT,
+            requeue,
         )
         .await
         {
@@ -1195,22 +1213,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
 
-    let max_out = config.listen.max_outbound.max(1) as usize;
-    let candidate_n = max_out.saturating_mul(2).clamp(16, 48);
-    let occupied = node.peers.live_outbound_full_relay_nets();
-    let mut pinned = config.listen.connect.clone();
-    pinned.extend(dns_resolved);
-    let trust_peer = config.trust_peer_set();
-    let follow_type = follow_dial_type(&pinned);
-    let ibd_targets = outbound_dial_targets(trust_peer, &pinned, &addrman, candidate_n, &occupied);
-    let mut awaiting_dialable = false;
-    if addrman.is_empty() {
-        if reachability_removed_rows {
-            awaiting_dialable = true;
-        } else if proxy_seeds_queued {
-            awaiting_dialable = true;
-        }
-    }
     let mut rpc_handle: Option<RpcHandle> = None;
     status.enter(Phase::CatchUp);
     let peerless = main_catch_up_peerless(
@@ -1233,6 +1235,44 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 }
                 sd.request();
             });
+        }
+    }
+    if addrman.is_empty()
+        && seed_nodes_wait(&seed_nodes, peerless, proxy_seeds_queued)
+        && !shutdown.requested()
+    {
+        let redial = || redial_seed_nodes(&node.peers, &seed_nodes);
+        if let Some(book) = await_seed_book(
+            &shared_peers,
+            &shutdown,
+            || seed_book_answered(&node.peers, &seed_nodes, replies_before_seeds),
+            SEED_ANSWER_RETRY,
+            SEED_ANSWER_WAIT,
+            redial,
+        )
+        .await
+        {
+            addrman = book;
+            info!(
+                "ibd: seed node addrfetch filled the book (book={})",
+                addrman.len()
+            );
+        }
+    }
+    let max_out = config.listen.max_outbound.max(1) as usize;
+    let candidate_n = max_out.saturating_mul(2).clamp(16, 48);
+    let occupied = node.peers.live_outbound_full_relay_nets();
+    let mut pinned = config.listen.connect.clone();
+    pinned.extend(dns_resolved);
+    let trust_peer = config.trust_peer_set();
+    let follow_type = follow_dial_type(&pinned);
+    let ibd_targets = outbound_dial_targets(trust_peer, &pinned, &addrman, candidate_n, &occupied);
+    let mut awaiting_dialable = false;
+    if addrman.is_empty() {
+        if reachability_removed_rows {
+            awaiting_dialable = true;
+        } else if proxy_seeds_queued {
+            awaiting_dialable = true;
         }
     }
     let catch_up = run_ibd_or_skip(
@@ -1328,6 +1368,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
         if enter_filters {
             let index_entry = rbitcoin_query::index_tip_entry(&node.hub.query);
+            let trim_hub = Arc::clone(&node.hub);
+            let trim_side = !index_entry.spawn;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _region = BlockingRegion::enter();
+                trim_prealloc_at_tip(&trim_hub, trim_side);
+            })
+            .await;
             if index_entry.advertise_filters {
                 info!("blockfilter: already at tip; advertising NODE_COMPACT_FILTERS");
                 node.peers.set_compact_filters_service(true);
@@ -1377,26 +1424,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         end_incomplete_catch_up(node.tip_height(), config.max_run_secs, &shutdown);
     }
 
-    let mut seednode_now = false;
-    if tip_follow_ready {
-        if !shutdown.requested() {
-            if addrman.is_empty() {
-                if seednodes_allowed(&config.listen) {
-                    seednode_now = true;
-                }
-            }
-        }
-    }
-    if seednode_now {
-        dial_seednodes(
-            &node.peers,
-            &config.listen.seednodes,
-            config.network,
-            config.listen.proxy.is_some(),
-            true,
-        )
-        .await;
-    }
     let mut follow_now = false;
     if tip_follow_ready {
         if !shutdown.requested() {
@@ -2082,14 +2109,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let _ = h.join();
     }
     let writebehind = lap();
-    // In-flight tip accepts hold the hub. Drain them before the store flush.
+    // Stop P2P sessions before draining tip-accept and flushing the store so
+    // no live peer can enqueue a late block connect during the shutdown flush.
     let hub = std::sync::Arc::clone(&node.hub);
+    node.shutdown().await;
+    let p2p_stop = lap();
+    // Close the chain to new tip connects and drain every running or queued
+    // tip-accept job via a FIFO barrier before the final spend checkpoint and
+    // store flush.
+    let idle_hub = std::sync::Arc::clone(&hub);
     let idle = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
-        hub.wait_tip_accept_idle();
+        idle_hub.drain_tip_accept_for_shutdown();
     })
     .await;
-    // The flush still takes the tip commit lock.
+    // The flush still holds `connect_lock` and `tip_commit`.
     shutdown.or_fail(idle.map_err(|e| NodeError::Config(format!("tip-accept idle: {e}"))));
     let tip_accept = lap();
     // One spend checkpoint at the snapshot, then Class C. Not `Store::flush`.
@@ -2097,7 +2131,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let spend_checkpoint = lap();
     // Host-friendly: fsync tip tables; MS_ASYNC Class A.
     // Full multi‑GiB fdatasync froze the desktop for 1–2+ minutes on exit.
-    flush_store_for_exit(&node.hub.query, &shutdown);
+    flush_store_for_exit(&hub, &shutdown);
     let store_flush = lap();
     let flushed = mempool_blocking(&mempool, |mp| {
         mp.flush().map(|()| (mp.generation(), mp.live_count()))
@@ -2124,8 +2158,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             peers_path.display()
         );
     }
-    node.shutdown().await;
-    let peers = lap();
+    let peers = p2p_stop + lap();
     info!(
         "node: shutdown steps since_request={:?} tail={:?} listeners={listeners:?} \
          writebehind={writebehind:?} tip_accept={tip_accept:?} \
@@ -2162,13 +2195,23 @@ fn log_settle_waits() {
 /// The store flush of the shutdown tail. A store that did not reach the
 /// disk fails the stop, so the process exits non-zero.
 #[doc(hidden)]
-pub fn flush_store_for_exit(query: &Query, shutdown: &Shutdown) {
-    match query.flush_for_shutdown() {
+pub fn flush_store_for_exit(hub: &rbitcoin_net::ChainHub, shutdown: &Shutdown) {
+    match hub.flush_for_shutdown() {
         Ok(()) => info!("node: store flushed (shutdown-friendly)"),
         Err(e) => {
             warn!("node: flush warning: {e}");
             shutdown.fail(NodeError::Store(e));
         }
+    }
+}
+
+/// Release excess preallocated file headroom once catch-up reaches the tip.
+#[doc(hidden)]
+pub fn trim_prealloc_at_tip(hub: &rbitcoin_net::ChainHub, trim_side_indexes: bool) {
+    match hub.trim_prealloc_for_tip(trim_side_indexes) {
+        Ok(0) => {}
+        Ok(bytes) => info!("node: tip prealloc trim released={bytes} B"),
+        Err(e) => warn!("node: tip prealloc trim skipped: {e}"),
     }
 }
 
@@ -2322,15 +2365,16 @@ pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbit
     .unwrap_or_default()
 }
 
-/// Dial `--seed-node` rows as addr-fetch. `empty_book` is the Core log for a
-/// book with no peers; the other log is the 10s fallback.
+/// Dial `--seed-node` rows as addr-fetch and return the resolved addresses.
+/// `empty_book` is the Core log for a book with no peers; the other log is
+/// the 10s fallback.
 async fn dial_seednodes(
     peers: &rbitcoin_net::PeerHub,
     raws: &[String],
     network: Network,
     proxied: bool,
     empty_book: bool,
-) {
+) -> Vec<NetAddr> {
     let raws = raws.to_vec();
     let resolved = tokio::task::spawn_blocking(move || {
         raws.into_iter()
@@ -2342,6 +2386,7 @@ async fn dial_seednodes(
     })
     .await
     .unwrap_or_default();
+    let mut seeds = Vec::new();
     for (raw, addr) in resolved {
         let addr = match addr {
             Ok(addr) => addr,
@@ -2360,7 +2405,30 @@ async fn dial_seednodes(
         if let Err(e) = peers.dial_net(addr, PeerConnType::AddrFetch) {
             warn!("seednode dial {addr}: {e}");
         }
+        seeds.push(addr);
     }
+    seeds
+}
+
+/// Ask the `--seed-node` addresses again as addr-fetch, skipping a seed with
+/// a dial queued, connecting, or live; how many were queued.
+#[doc(hidden)]
+pub fn redial_seed_nodes(peers: &rbitcoin_net::PeerHub, seed_nodes: &[NetAddr]) -> usize {
+    seed_nodes
+        .iter()
+        .filter(|addr| peers.dial_once(**addr, PeerConnType::AddrFetch))
+        .count()
+}
+
+/// Core dials `-seednode` at startup when the book is empty. Catch-up picks
+/// its peers once, so under [`Peerless::Redial`] it waits for a seed's
+/// `getaddr` answer rather than starting with no target. A catch-up that
+/// gives up without peers does not wait; tip follow dials what the seeds
+/// answer. A `--proxy` seed wait already asked the seed nodes too, so this
+/// one does not follow it.
+#[doc(hidden)]
+pub fn seed_nodes_wait(seed_nodes: &[NetAddr], peerless: Peerless, proxy_waited: bool) -> bool {
+    !seed_nodes.is_empty() && !proxy_waited && matches!(peerless, Peerless::Redial { .. })
 }
 
 #[doc(hidden)]
@@ -2373,6 +2441,21 @@ pub fn queue_proxy_seed_addrfetch(peers: &Arc<rbitcoin_net::PeerHub>, network: N
         }
     }
     n
+}
+
+/// Re-queue the `--proxy` DNS seeds when no addr-fetch session is live.
+/// A seed domain has no dial claim, so a live session is what keeps a
+/// second dial of it from stacking.
+#[doc(hidden)]
+pub fn requeue_proxy_seeds(peers: &Arc<rbitcoin_net::PeerHub>, network: Network) -> usize {
+    let answering = peers
+        .snapshot()
+        .iter()
+        .any(|p| p.conn_type == PeerConnType::AddrFetch);
+    if answering {
+        return 0;
+    }
+    queue_proxy_seed_addrfetch(peers, network)
 }
 
 /// Core `DNSSEEDS_DELAY_FEW_PEERS`: a known book tries its own peers this
@@ -2428,56 +2511,66 @@ pub async fn dns_seeds_when_needed(
     tokio::task::spawn_blocking(resolve).await.ok()
 }
 
-/// A SOCKS seed answer that lost its circuit is not retried by the dial
-/// queue, so the wait re-queues the seeds on this period.
-const PROXY_SEED_RETRY: Duration = Duration::from_secs(60);
-
-/// How long catch-up waits for a `--proxy` seed answer. Past it the empty
-/// book falls through to the `awaiting_dialable` path.
-const PROXY_SEED_WAIT: Duration = Duration::from_secs(180);
-
-/// The shared book once an addr-fetch `getaddr` reply has been learned
-/// since the wait began (`replies` counts them; a self-announce does not),
-/// or `None` on shutdown or after `wait`. Re-queues the seeds every `retry`
-/// while no addr-fetch session is live.
+/// Whether a seed has answered: a `getaddr` reply of more than one address
+/// since `replies_before`, or any row from a `--seed-node`'s own addr-fetch
+/// session. A row from an inbound peer, or a DNS seed's one-row
+/// self-announce, is in the book but is not an answer.
 #[doc(hidden)]
-pub async fn await_proxy_seed_book(
-    peers: &Arc<rbitcoin_net::PeerHub>,
-    network: Network,
+pub fn seed_book_answered(
+    peers: &rbitcoin_net::PeerHub,
+    seed_nodes: &[NetAddr],
+    replies_before: u64,
+) -> bool {
+    peers.addrfetch_replies() > replies_before
+        || seed_nodes.iter().any(|a| peers.addrfetch_answered_by(*a))
+}
+
+/// A seed answer that lost its connection is not retried by the dial
+/// queue, so the wait re-queues the seeds on this period.
+const SEED_ANSWER_RETRY: Duration = Duration::from_secs(60);
+
+/// How long catch-up waits for a seed's addr-fetch answer on an empty book.
+/// Past it a `--proxy` book falls through to the `awaiting_dialable` path,
+/// and a `--seed-node` book to the serve-only path.
+const SEED_ANSWER_WAIT: Duration = Duration::from_secs(180);
+
+/// The shared book once `answered` holds and the book has a row, or `None`
+/// on shutdown or after `wait`. Calls `requeue` every `retry`; it returns
+/// how many seeds it queued, and skips a seed already live or in flight.
+///
+/// A `--proxy` DNS seed answers with many rows, and a one-row `addr` from it
+/// may be a self-announce, so that wait counts `getaddr` replies. Any row a
+/// `--seed-node` gives is a peer of its network, and a seed of a small
+/// network has only one to give. [`seed_book_answered`] holds both rules.
+#[doc(hidden)]
+pub async fn await_seed_book(
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     shutdown: &Shutdown,
-    replies: impl Fn() -> u64,
+    answered: impl Fn() -> bool,
     retry: Duration,
     wait: Duration,
+    requeue: impl Fn() -> usize,
 ) -> Option<AddrMan> {
-    let start = replies();
     let deadline = tokio::time::sleep(wait);
     tokio::pin!(deadline);
     let mut poll = tokio::time::interval(Duration::from_millis(250));
-    let mut requeue = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
+    let mut retry_tick = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return None,
             _ = &mut deadline => {
-                warn!(
-                    "ibd: no SOCKS seed addrfetch answer in {}s — catch-up stays open",
-                    wait.as_secs()
-                );
+                warn!("ibd: no seed addrfetch answer in {}s", wait.as_secs());
                 return None;
             }
-            _ = requeue.tick() => {
-                let answering = peers
-                    .snapshot()
-                    .iter()
-                    .any(|p| p.conn_type == PeerConnType::AddrFetch);
-                if !answering {
-                    let n = queue_proxy_seed_addrfetch(peers, network);
-                    info!("ibd: no seed answer yet — re-queued {n} seed hostnames via SOCKS addrfetch");
+            _ = retry_tick.tick() => {
+                let n = requeue();
+                if n > 0 {
+                    info!("ibd: no seed answer yet — re-queued {n} seed(s) via addrfetch");
                 }
             }
             _ = poll.tick() => {
-                if replies() > start {
+                if answered() {
                     let book = shared_peers.lock().unwrap_or_else(|e| e.into_inner());
                     if !book.is_empty() {
                         return Some(book.clone());
@@ -2570,7 +2663,7 @@ pub async fn wait_for_dialable_targets(
         }
     };
     queue_seeds();
-    let mut requeue = tokio::time::interval(PROXY_SEED_RETRY);
+    let mut requeue = tokio::time::interval(SEED_ANSWER_RETRY);
     requeue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     requeue.tick().await;
     loop {
@@ -4385,7 +4478,7 @@ fn queue_outbound_full_relay(
 ) {
     let mut queued = Vec::new();
     for addr in picked {
-        if peers.dial_outbound_full_relay(*addr) {
+        if peers.dial_once(*addr, PeerConnType::OutboundFullRelay) {
             queued.push(*addr);
         }
     }

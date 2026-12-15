@@ -190,9 +190,10 @@ connect=shrincsnet.com:38333
 ```
 
 `connect=` makes SHRINCSnet's public node the catch-up and outbound peer, as
-Core's `-connect` does. A `seed_node=` alone would not do: a fresh datadir
-has no known peers, so catch-up has no target, and a seed node is only asked
-for addresses after that.
+Core's `-connect` does. On an empty address book, a `seed_node=` is asked
+for addresses before catch-up picks its peers, and catch-up waits up to 180 s
+for its first row. SHRINCSnet has one public node, so `connect=` is the
+direct route to it.
 
 Use `p2mr@1850`, not the `p2mr@1` of SHRINCSnet's own `bitcoin.conf`. Here one
 height turns on both P2MR and `OP_CHECKSHRINCS*`. SHRINCSnet's node turns on

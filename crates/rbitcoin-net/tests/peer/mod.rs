@@ -14857,7 +14857,8 @@ mod log_text_tests;
 /// Core `ProcessMessage` ADDR/ADDRV2: the `getaddr` an addr-fetch session
 /// sends buys `MAX_ADDR_TO_SEND` more addresses. The reply, v1 or v2, is
 /// learned and not relayed (`m_getaddr_sent`). More than one address ends the
-/// session without misbehavior; a one-address self-announce does not.
+/// session without misbehavior; a one-address self-announce does not. Any
+/// row marks the session's target as having answered.
 #[tokio::test]
 async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
@@ -14894,6 +14895,7 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     let (out_tx, _out_rx) = peer_out_channel();
     assert!(maybe_queue_addrfetch_getaddr(&out_tx, &seed));
     let time = seed.clock_now() as u32;
+    assert!(!peers.addrfetch_answered_by(seed.net));
     let mut follow = PeerFollowState::new();
     push(
         &hub,
@@ -14909,6 +14911,14 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     )
     .await;
     assert_eq!(book_len(), 1, "a self-announce is learned");
+    assert!(
+        peers.addrfetch_answered_by(seed.net),
+        "a row from an addr-fetch session is kept by its target"
+    );
+    assert!(
+        !peers.addrfetch_answered_by(neighbor.net),
+        "a peer that gave no addr-fetch row is not"
+    );
     assert_eq!(
         peers.addrfetch_replies(),
         0,
@@ -14976,6 +14986,60 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     assert!(
         relayed.try_recv().is_err(),
         "a v1 addr-fetch reply is not relayed"
+    );
+
+    let empty_seed = register(18462, rbitcoin_net::peers::PeerConnType::AddrFetch);
+    assert!(maybe_queue_addrfetch_getaddr(&out_tx, &empty_seed));
+    let before = book_len();
+    let private = |last: u8| {
+        let addr = std::net::SocketAddr::from(([10, 0, 0, last], 18444));
+        (time, Address::new(&addr, ServiceFlags::NETWORK))
+    };
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(empty_seed.as_ref()),
+        NetworkMessage::Addr(vec![private(1), private(2)]),
+    )
+    .await;
+    assert_eq!(book_len(), before, "unroutable rows are not stored");
+    assert!(
+        empty_seed.stop.load(Ordering::SeqCst),
+        "a reply with nothing to store still ends addr-fetch"
+    );
+    assert_eq!(
+        peers.addrfetch_replies(),
+        2,
+        "a reply that stored nothing is not a learned reply"
+    );
+    assert!(!peers.addrfetch_answered_by(empty_seed.net));
+
+    let i2p_seed = register(18463, rbitcoin_net::peers::PeerConnType::AddrFetch);
+    assert!(maybe_queue_addrfetch_getaddr(&out_tx, &i2p_seed));
+    let i2p = |b: u8| AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::I2p([b; 32]),
+        port: 18444,
+    };
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(i2p_seed.as_ref()),
+        NetworkMessage::AddrV2(vec![i2p(1), i2p(2)]),
+    )
+    .await;
+    assert_eq!(book_len(), before, "undialable rows are not stored");
+    assert_eq!(
+        peers.addrfetch_replies(),
+        2,
+        "a reply the book could not dial is not a learned reply"
+    );
+    assert!(
+        !peers.addrfetch_answered_by(i2p_seed.net),
+        "rows the book dropped are not an answer"
     );
 }
 

@@ -1045,6 +1045,8 @@ pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
     gbt_render(ctx, sketch)
 }
 
+/// A per-template position index trades one hash table entry per selected
+/// transaction for a single lookup per input when rendering `depends`.
 fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let GbtSketch {
         prev_hex,
@@ -1062,13 +1064,16 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let selected = mempool_block_txs(ctx);
     let mut fees = 0u64;
     let mut tx_json = Vec::with_capacity(selected.len());
-    let ids: Vec<Txid> = selected.iter().map(|(_, s)| s.txid).collect();
+    let mut positions = std::collections::HashMap::with_capacity(selected.len());
+    for (i, (_, sel)) in selected.iter().enumerate() {
+        positions.entry(sel.txid).or_insert(i as u64 + 1);
+    }
     for (tx, sel) in &selected {
         fees = fees.saturating_add(sel.fee_sat);
         let mut depends = Vec::new();
         for inp in &tx.input {
-            if let Some(pos) = ids.iter().position(|t| *t == inp.previous_output.txid) {
-                depends.push(pos as u64 + 1);
+            if let Some(&pos) = positions.get(&inp.previous_output.txid) {
+                depends.push(pos);
             }
         }
         tx_json.push(json!({
@@ -1315,11 +1320,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         // idle lane means nothing is reorging, and the next sample can start.
         wait_chain_tip(ctx);
     };
-    let pooledtx = ctx
-        .mempool
-        .as_ref()
-        .map(|m| m.list_live_meta().len())
-        .unwrap_or(0);
+    let pooledtx = ctx.mempool.as_ref().map_or(0, |m| m.live_count());
     let work = |bits: u32| {
         let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
         (

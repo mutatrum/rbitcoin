@@ -959,6 +959,14 @@ pub struct ChainHub {
     pub tip_tx: broadcast::Sender<TipEvent>,
     /// Serializes tip connect / reorg so multi-peer accept cannot double Class A+C.
     pub connect_lock: std::sync::Mutex<()>,
+    /// Set once shutdown begins draining tip accepts or flushes the store so no
+    /// queued or late connect mutates the chain after the final checkpoint.
+    shutdown_closed: AtomicBool,
+    /// Debug-only counter incremented when `trim_prealloc_for_tip` or
+    /// `flush_for_shutdown` observes `connect_lock` already held (used by
+    /// contention tests).
+    #[cfg(debug_assertions)]
+    connect_lock_waiters: std::sync::atomic::AtomicU64,
     /// A tip-pair script race (and its single-block commit) is running.
     /// Readers see the old tip and do not join the lane job.
     pub script_phase: AtomicBool,
@@ -1212,6 +1220,9 @@ impl ChainHub {
             notify: Arc::new(Notify::new()),
             tip_tx,
             connect_lock: std::sync::Mutex::new(()),
+            shutdown_closed: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            connect_lock_waiters: std::sync::atomic::AtomicU64::new(0),
             generate_lock: tokio::sync::Mutex::new(()),
             #[cfg(debug_assertions)]
             generate_fail_before: AtomicU32::new(0),
@@ -1711,13 +1722,37 @@ impl ChainHub {
         self.query.ibd_mode()
     }
 
-    /// `connect_lock` for a tip connect, refused while catch-up owns the chain.
+    /// `connect_lock` for a tip connect, refused while catch-up owns the chain
+    /// or once shutdown has closed the chain.
     fn tip_connect_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, NetError> {
         let guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.catch_up_owns_chain() {
             return Err(NetError::CatchUpOwnsChain);
         }
+        if self.shutdown_closed.load(Ordering::Acquire) {
+            return Err(NetError::Cancelled);
+        }
         Ok(guard)
+    }
+
+    fn lock_connect_with_contention_note(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(debug_assertions)]
+        {
+            match self.connect_lock.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.connect_lock_waiters.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+        self.connect_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn connect_lock_waiters_for_tests(&self) -> u64 {
+        self.connect_lock_waiters.load(Ordering::Acquire)
     }
 
     /// Relay-inhibited: tip too old **or** work below the min-chain-work floor.
@@ -1790,6 +1825,9 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn ensure_genesis_inner(&self) -> Result<(), NetError> {
         let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_closed.load(Ordering::Acquire) {
+            return Err(NetError::Cancelled);
+        }
         if self.tip_height().is_some() {
             return Ok(());
         }
@@ -4482,6 +4520,9 @@ impl ChainHub {
         wait: bool,
         expect: Option<(u32, BlockHash)>,
     ) -> Result<bool, NetError> {
+        if self.shutdown_closed.load(Ordering::Acquire) {
+            return Err(NetError::Cancelled);
+        }
         let tip = self.tip_height().unwrap_or(0);
         if keep_height > tip {
             // A caller that named the tip it selected treats a tip now below
@@ -4631,9 +4672,32 @@ impl ChainHub {
         self.self_weak.get().and_then(|w| w.upgrade())
     }
 
-    /// Block until the tip-accept thread has no job running.
-    pub fn wait_tip_accept_idle(&self) {
+    /// Reject subsequent tip connects and wait until every running or queued
+    /// `tip-accept` job has drained before the final shutdown checkpoint/flush.
+    pub fn drain_tip_accept_for_shutdown(&self) {
+        self.shutdown_closed.store(true, Ordering::Release);
         crate::tip_accept::wait_idle();
+        crate::tip_accept::drain_queued();
+    }
+
+    /// Release excess preallocated tail on quiescent append tables at tip entry
+    /// and switch Slab tables to tight growth. Holds `connect_lock` so no
+    /// tip-accept connect or disconnect overlaps the trim.
+    pub fn trim_prealloc_for_tip(
+        &self,
+        trim_side_indexes: bool,
+    ) -> Result<u64, rbitcoin_query::QueryError> {
+        let _guard = self.lock_connect_with_contention_note();
+        self.query.trim_prealloc_for_tip(trim_side_indexes)
+    }
+
+    /// Flush and seal the store for clean shutdown while holding `connect_lock`
+    /// so no queued or late tip-accept connect overlaps the flush or prealloc
+    /// trim.
+    pub fn flush_for_shutdown(&self) -> Result<(), rbitcoin_query::QueryError> {
+        let _guard = self.lock_connect_with_contention_note();
+        self.shutdown_closed.store(true, Ordering::Release);
+        self.query.flush_for_shutdown()
     }
 
     /// Peer-session accept: same work as [`Self::accept_received_block`], awaited

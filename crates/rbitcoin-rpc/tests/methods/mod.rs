@@ -1843,6 +1843,7 @@ fn cluster_entries_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid) -> (T
     let verbose = dispatch(ctx, "getrawmempool", vec![json!(true)]).unwrap();
     assert_eq!(verbose[&parent_hex], parent_entry);
     assert_eq!(verbose[&child_hex], child_entry);
+    let _ = mp.sample_reset_perf();
     let ancestors = dispatch(
         ctx,
         "getmempoolancestors",
@@ -1850,6 +1851,14 @@ fn cluster_entries_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid) -> (T
     )
     .unwrap();
     assert_eq!(ancestors[&parent_hex], parent_entry);
+    let descendants = dispatch(
+        ctx,
+        "getmempooldescendants",
+        vec![json!(parent_hex), json!(true)],
+    )
+    .unwrap();
+    assert_eq!(descendants[&child_hex], child_entry);
+    assert_eq!(mp.sample_reset_perf().list_live_meta, 0);
     (parent.compute_txid(), child_hex)
 }
 
@@ -1924,6 +1933,30 @@ fn mempool_graph_fields_follow_cluster_and_unbroadcast() {
     let _ = dispatch(&ctx, "getmempoolentry", vec![json!(child_hex)]).unwrap();
     let s = mp.sample_reset_perf();
     assert_eq!(s.list_live_meta, 0, "graph fields must not list_live_meta");
+}
+
+#[test]
+fn verbose_descendants_keep_both_rows_when_the_branch_expires_during_render() {
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_id = send_tx(&ctx, &root);
+    let child_id = send_tx(&ctx, &child);
+    let grandchild_id = send_tx(&ctx, &grandchild);
+
+    let mp = ctx.mempool.clone().unwrap();
+    let expired = child.compute_txid();
+    after_next_relative(move || assert_eq!(mp.remove_expired_roots(&[expired]), 2));
+    let rows = dispatch(
+        &ctx,
+        "getmempooldescendants",
+        vec![json!(root_id), json!(true)],
+    )
+    .unwrap();
+    assert_eq!(ctx.mempool.as_ref().unwrap().live_count(), 1);
+    assert_eq!(rows[child_id]["weight"], child.weight().to_wu());
+    assert_eq!(rows[grandchild_id]["weight"], grandchild.weight().to_wu());
 }
 
 #[test]
@@ -8788,6 +8821,30 @@ fn getmininginfo_gives_up_on_a_chain_that_keeps_reorging() {
     assert_eq!(samples.load(Ordering::Relaxed), 8, "{err}");
 }
 
+#[test]
+fn getblocktemplate_depends_lists_one_based_positions_in_input_order() {
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let each = (generated_coinbase_value(&ctx, 1) - 1_000) / 2;
+    let root = parent_paying(&ctx, 1, each, true_spk(), true_spk());
+    let root_id = root.compute_txid();
+    let mut parent = spend_outpoints(&[(root_id, 0)], (each - 1_000) / 2);
+    parent.output.push(parent.output[0].clone());
+    let parent_id = parent.compute_txid();
+    let child = spend_outpoints(
+        &[(parent_id, 0), (root_id, 1), (parent_id, 1)],
+        2 * each - 2_000,
+    );
+    for tx in [&root, &parent, &child] {
+        send_tx(&ctx, tx);
+    }
+
+    let tmpl = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+    let txs = &tmpl["transactions"];
+    assert_eq!(txs[0]["depends"], json!([]));
+    assert_eq!(txs[1]["depends"], json!([1]));
+    assert_eq!(txs[2]["depends"], json!([2, 1, 2]));
+}
+
 /// Core `BlockAssembler::m_last_block_weight` / `m_last_block_num_txs`: the
 /// reserved 8000 plus the selected transactions of the last block a template
 /// or `generate` assembled.
@@ -8799,7 +8856,11 @@ fn getmininginfo_reports_the_last_assembled_block() {
     let weight = 8_000 + spend.weight().to_wu();
 
     dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+    let mp = ctx.mempool.as_ref().unwrap();
+    let _ = mp.sample_reset_perf();
     let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
+    assert_eq!(info["pooledtx"], 1);
+    assert_eq!(mp.sample_reset_perf().list_live_meta, 0);
     assert_eq!(info["currentblockweight"], weight, "{info}");
     assert_eq!(info["currentblocktx"], 1, "{info}");
 
@@ -9635,7 +9696,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
             .await;
             let text = String::from_utf8_lossy(&bytes);
             assert!(
-                text.contains("params must be array or object"),
+                text.contains("Params must be an array or object"),
                 "{status} {text}"
             );
             let (status, bytes) = raw(json!({
@@ -9687,7 +9748,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
             let v2_params = String::from_utf8_lossy(&bytes);
             assert_eq!(status, axum::http::StatusCode::OK, "{v2_params}");
             assert!(
-                v2_params.contains("params must be array or object"),
+                v2_params.contains("Params must be an array or object"),
                 "{v2_params}"
             );
             let (status, bytes) = raw(json!([

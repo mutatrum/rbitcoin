@@ -2282,9 +2282,14 @@ pub struct PeerHub {
     /// redial pass skips these, so a slow connect is not stacked every 2 s.
     pub dials_in_flight: Arc<Mutex<HashMap<String, InFlightCount>>>,
     outbound_maintenance: Mutex<OutboundMaintenance>,
-    /// Addr-fetch `getaddr` replies (more than one address) learned into the
-    /// book. A self-announce does not count.
+    /// Addr-fetch `getaddr` replies (more than one address) that gave the
+    /// book a row. A self-announce, or a reply with nothing to store, does
+    /// not count.
     addrfetch_replies: AtomicU64,
+    /// Addr-fetch sessions that gave the book at least one row, by target.
+    /// A `--seed-node` wait reads its own seeds here, so a row from another
+    /// peer does not end it.
+    addrfetch_answered: Mutex<HashSet<crate::NetAddr>>,
     /// One stored permit when an addr-fetch reply is learned, so tip-follow
     /// can dial a book that was empty at catch-up.
     addrfetch_learned: Notify,
@@ -2669,6 +2674,7 @@ impl PeerHub {
             dials_in_flight: Arc::new(Mutex::new(HashMap::new())),
             outbound_maintenance: Mutex::new(OutboundMaintenance::default()),
             addrfetch_replies: AtomicU64::new(0),
+            addrfetch_answered: Mutex::new(HashSet::new()),
             addrfetch_learned: Notify::new(),
             dial_parked: Notify::new(),
             connect_default_port: AtomicU16::new(0),
@@ -3231,6 +3237,21 @@ impl PeerHub {
         self.addrfetch_replies.load(Ordering::Acquire)
     }
 
+    /// Whether an addr-fetch session to `addr` has given the book a row.
+    pub fn addrfetch_answered_by(&self, addr: crate::NetAddr) -> bool {
+        self.addrfetch_answered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&addr)
+    }
+
+    pub(crate) fn note_addrfetch_rows(&self, source: crate::NetAddr) {
+        self.addrfetch_answered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(source);
+    }
+
     pub(crate) fn note_addrfetch_reply(&self) {
         self.addrfetch_replies.fetch_add(1, Ordering::Release);
         self.addrfetch_learned.notify_one();
@@ -3268,18 +3289,21 @@ impl PeerHub {
     /// clearnet is not stored. Relaying is separate and drops the same rows.
     /// `source` is the sending peer; its netgroup bounds how much of a full
     /// book it may replace. `now` is the node clock, used to reject a
-    /// gossiped time outside Core's window.
+    /// gossiped time outside Core's window. Returns how many of the rows the
+    /// book holds afterwards: a row it already had counts, and a row it
+    /// dropped (undialable, or a full book) does not.
     pub fn learn_addrv2(
         &self,
         source: crate::NetAddr,
         list: &[bitcoin::p2p::address::AddrV2Message],
         now: u64,
-    ) {
+    ) -> usize {
         let own = self.own_addrs();
         let g = self.addrman.lock().unwrap_or_else(|e| e.into_inner());
         let Some(am) = g.as_ref() else {
-            return;
+            return 0;
         };
+        let mut held = 0;
         let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
         for a in list {
             if let Some(addr) = crate::NetAddr::from_addrv2(a) {
@@ -3289,8 +3313,12 @@ impl PeerHub {
                     continue;
                 }
                 book.add_gossiped_addr(addr, source, a.time, now, crate::seeds::MAX_ADDR_MAN);
+                if book.entry_of(&addr).is_some() {
+                    held += 1;
+                }
             }
         }
+        held
     }
 
     pub(crate) fn retain_i2p_source(&self, addr: crate::NetAddr) {
@@ -4979,13 +5007,13 @@ impl PeerHub {
             .collect()
     }
 
-    /// Queue one `outbound-full-relay` dial.
+    /// Queue one `typ` dial of `addr`.
     ///
     /// False when that target is already live, already in flight, or the
     /// dialer is gone. [`Self::claim_dial`] is the only gate, so a second
     /// call does not stack a connect.
     #[doc(hidden)]
-    pub fn dial_outbound_full_relay(&self, addr: crate::NetAddr) -> bool {
+    pub fn dial_once(&self, addr: crate::NetAddr, typ: PeerConnType) -> bool {
         let target = DialTarget::from_net(addr);
         let Some(claim) = self.claim_dial(&target) else {
             return false;
@@ -4996,13 +5024,8 @@ impl PeerHub {
         let Ok(ready) = self.dial_ready() else {
             return false;
         };
-        self.enqueue_dial(
-            &ready.tx,
-            target,
-            PeerConnType::OutboundFullRelay,
-            Some(claim),
-        )
-        .is_ok()
+        self.enqueue_dial(&ready.tx, target, typ, Some(claim))
+            .is_ok()
     }
 
     #[doc(hidden)]

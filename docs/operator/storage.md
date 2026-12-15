@@ -150,6 +150,10 @@ Reuse `logging include ["store"]` to turn the detail on at a lower level.
 
 After 60 failed checkpoints in a row (the sync thread retries about once a second at the cap), that wait returns a store error and confirm stops instead of stalling.
 
+## Preallocation trim
+
+During IBD, append-only tables (`txout.body`, `seqsigwit.body`, `txid.body`, `input.body`, `txstat.body`, `header.body`, `spent.ovf`, Class C arrays, and side-index bodies) preallocate in slabs up to 1 GiB ahead to limit `fallocate` churn. Once catch-up reaches tip follow, when `rbtc-idx-wb` finishes catching up, and on a clean shutdown flush, the node truncates excess preallocated tails to a 4 KiB boundary without rewriting file headers and switches those tables to 1 MiB growth for tip follow. `input.loc` and `input.off` use 1 MiB growth throughout, matching `create.loc` and `seqsigwit.loc`.
+
 ## Schema upgrade
 
 Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`).
@@ -255,7 +259,7 @@ Matrix: [`docs/lightning.md`](../../docs/lightning.md).
 
 An unpaged Electrum history or full stats join with more than N creates is refused before Class A expand: Esplora **503** / Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (<creates> creates, cap <N>)`. **0** is unlimited.
 
-A create is a transaction that pays the script, not an output: the index keeps one transaction key per create, so two outputs to the script in one transaction count once.
+A create is a transaction that pays the script: the index keeps one transaction key per create, so that first check counts two outputs to the script in one transaction once. The same cap also counts the outputs that pay the script while the join expands them, one wave at a time, and refuses once they pass N: Esplora **503** / Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)`. A script paid fewer than N times by transactions but with more than N outputs paying it is refused. The count is checked after each wave, so a refused join holds the outputs counted before that wave plus the wave itself, never the rest of its list. One wave decodes at most N outputs, counting every output of its transactions; when N is 0 or above a fixed internal ceiling, waves stop at that ceiling, and a transaction larger than one wave but within N is decoded alone. A transaction paying the script with more than N outputs in total, whether or not they all pay the script, is refused before it is decoded (its `n_out` is read from index metadata first): Esplora **503** / Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)`. The Esplora history walk and a newest-first page no longer than its limit are served whatever their outputs. They decode in the same waves, but they refuse nothing, so a transaction with more outputs than one wave is decoded alone in a wave of its own.
 
 A height-ascending page is served when it closes before reading every create. A newest-first page (Esplora's 25) of a script with no more creates than the page limit is served.
 
@@ -279,7 +283,7 @@ For as long as the response is open the node keeps that sorted create list (a he
 
 Each wave holds the `--heavy-sh-creates` turn and the store-read budget only while it reads, not while it waits on the reader. A reader that leaves a chunk unread for the listener idle timeout ends the response, and its body fails.
 
-`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one unpaged join with more than N creates run at a time across the node.
+`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one unpaged join with more than N creates, or more than N outputs paying the script, run at a time across the node. A join admitted on its create count takes the turn once its expanded outputs pass N, and holds it until the read returns.
 
 One join near a raised cap of 100000 was measured at 2.1 GiB peak RSS, so several at once can push a small box into swap.
 

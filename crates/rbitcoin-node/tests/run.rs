@@ -2321,7 +2321,12 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
-    flush_store_for_exit(&q, &shutdown);
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    flush_store_for_exit(&hub, &shutdown);
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2675,14 +2680,16 @@ async fn proxy_seed_wait_ends_on_a_learned_reply_shutdown_or_deadline() {
     };
     let answering = peers.register(at, at, &ver, false, PeerConnType::AddrFetch);
     let counted = Arc::clone(&replies);
-    let timed_out = await_proxy_seed_book(
-        &peers,
-        signet,
+    let timed_out = await_seed_book(
         &shared,
         &sd,
-        move || counted.load(Ordering::SeqCst),
+        {
+            let since = replies.load(Ordering::SeqCst);
+            move || counted.load(Ordering::SeqCst) > since
+        },
         short,
         Duration::from_millis(400),
+        || requeue_proxy_seeds(&peers, signet),
     )
     .await;
     assert!(
@@ -2710,14 +2717,16 @@ async fn proxy_seed_wait_ends_on_a_learned_reply_shutdown_or_deadline() {
     let counted = Arc::clone(&replies);
     let book = tokio::time::timeout(
         Duration::from_secs(5),
-        await_proxy_seed_book(
-            &peers,
-            signet,
+        await_seed_book(
             &shared,
             &sd,
-            move || counted.load(Ordering::SeqCst),
+            {
+                let since = replies.load(Ordering::SeqCst);
+                move || counted.load(Ordering::SeqCst) > since
+            },
             short,
             Duration::from_secs(60),
+            || requeue_proxy_seeds(&peers, signet),
         ),
     )
     .await
@@ -2728,17 +2737,158 @@ async fn proxy_seed_wait_ends_on_a_learned_reply_shutdown_or_deadline() {
 
     sd.request();
     let counted = Arc::clone(&replies);
-    let book = await_proxy_seed_book(
-        &peers,
-        signet,
+    let book = await_seed_book(
         &shared,
         &sd,
-        move || counted.load(Ordering::SeqCst),
+        {
+            let since = replies.load(Ordering::SeqCst);
+            move || counted.load(Ordering::SeqCst) > since
+        },
         Duration::from_secs(60),
         Duration::from_secs(60),
+        || requeue_proxy_seeds(&peers, signet),
     )
     .await;
     assert!(book.is_none(), "shutdown ends the wait with no book");
+}
+
+/// A live addr-fetch session to another target, such as a DNS seed that
+/// sent only its self-announce, does not hold back the seed node retry.
+#[tokio::test(start_paused = true)]
+async fn seed_node_retry_runs_while_another_addrfetch_is_live() {
+    let peers = rbitcoin_net::PeerHub::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
+    peers.set_dialer(tx);
+    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    let at = SocketAddr::from(([127, 0, 0, 1], 38333));
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: bitcoin::p2p::PROTOCOL_VERSION,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: 0,
+        user_agent: "/dnsseed:0/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let _dns_seed = peers.register(at, at, &ver, false, PeerConnType::AddrFetch);
+    let seed: rbitcoin_net::NetAddr = "1.2.3.4:38333".parse().unwrap();
+    let book = await_seed_book(
+        &shared,
+        &Shutdown::new(),
+        || false,
+        Duration::from_millis(50),
+        Duration::from_millis(400),
+        || redial_seed_nodes(&peers, &[seed]),
+    )
+    .await;
+    assert!(book.is_none());
+    let req = rx.try_recv().expect("the seed node is asked again");
+    assert_eq!(req.typ, PeerConnType::AddrFetch);
+    assert_eq!(req.target, rbitcoin_net::DialTarget::from_net(seed));
+    assert!(rx.try_recv().is_err(), "a seed in flight is not stacked");
+}
+
+/// The seed node retry asks a seed again only when no dial of it is queued,
+/// connecting, or live. A seed still connecting at the retry tick is not
+/// dialed a second time.
+#[test]
+fn seed_node_retry_skips_a_seed_already_dialing() {
+    let peers = rbitcoin_net::PeerHub::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
+    peers.set_dialer(tx);
+    let seed: rbitcoin_net::NetAddr = "1.2.3.4:38333".parse().unwrap();
+    let connecting = peers
+        .claim_dial(&rbitcoin_net::peers::DialTarget::from_net(seed))
+        .expect("first dial of the seed");
+    assert_eq!(redial_seed_nodes(&peers, &[seed]), 0);
+    assert!(
+        rx.try_recv().is_err(),
+        "a connecting seed is not dialed again"
+    );
+    drop(connecting);
+    assert_eq!(redial_seed_nodes(&peers, &[seed]), 1);
+    let req = rx.try_recv().expect("a seed with no dial is asked again");
+    assert_eq!(req.typ, PeerConnType::AddrFetch);
+}
+
+/// A `--proxy` seed wait on an empty book also asks the seed nodes, so the
+/// seed node wait does not run after it: one 180 s wait, not two.
+#[test]
+fn seed_node_wait_is_skipped_after_a_proxy_seed_wait() {
+    let seeds: Vec<rbitcoin_net::NetAddr> = vec!["1.2.3.4:38333".parse().unwrap()];
+    let redial = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_secs(60),
+    };
+    assert!(seed_nodes_wait(&seeds, redial, false));
+    assert!(!seed_nodes_wait(&seeds, redial, true));
+    assert!(!seed_nodes_wait(
+        &seeds,
+        rbitcoin_ibd::Peerless::GiveUp,
+        false
+    ));
+    assert!(!seed_nodes_wait(&[], redial, false));
+}
+
+/// A seed wait ends on a `--seed-node`'s own answer. A row from an
+/// inbound peer, or a one-row self-announce from a DNS seed's addr-fetch
+/// session, is in the book but is not that answer.
+#[tokio::test]
+async fn seed_wait_ends_on_a_seed_node_row_only() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::{on_addrv2, PeerFollowState};
+
+    let peers = Arc::new(rbitcoin_net::PeerHub::new());
+    let book = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    peers.set_addrman(Arc::clone(&book));
+    let register = |last: u8, inbound: bool, typ: PeerConnType| {
+        let at = SocketAddr::from(([11, 0, 0, last], 38333));
+        let ver = VersionMessage {
+            version: bitcoin::p2p::PROTOCOL_VERSION,
+            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            timestamp: 0,
+            receiver: Address::new(&at, ServiceFlags::NONE),
+            sender: Address::new(&at, ServiceFlags::NONE),
+            nonce: 0,
+            user_agent: "/seed:0/".into(),
+            start_height: 0,
+            relay: true,
+        };
+        peers.register(at, at, &ver, inbound, typ)
+    };
+    let one_row = |peer: &rbitcoin_net::LivePeer, last: u8| {
+        let row = AddrV2Message {
+            time: peer.clock_now() as u32,
+            services: ServiceFlags::NETWORK,
+            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(9, 9, 9, last)),
+            port: 38333,
+        };
+        on_addrv2(&mut PeerFollowState::new(), Some(peer), &[row]).unwrap();
+    };
+    let seed_node = register(1, false, PeerConnType::AddrFetch);
+    let seeds = [seed_node.net];
+    let before = peers.addrfetch_replies();
+
+    one_row(&register(2, true, PeerConnType::Inbound), 2);
+    assert_eq!(book.lock().unwrap().len(), 1);
+    assert!(
+        !seed_book_answered(&peers, &seeds, before),
+        "an inbound peer's row is not the seed node's answer"
+    );
+    one_row(&register(3, false, PeerConnType::AddrFetch), 3);
+    assert_eq!(book.lock().unwrap().len(), 2);
+    assert!(
+        !seed_book_answered(&peers, &seeds, before),
+        "a DNS seed's self-announce is not the seed node's answer"
+    );
+    one_row(&seed_node, 1);
+    assert!(
+        seed_book_answered(&peers, &seeds, before),
+        "one row from the seed node is its answer"
+    );
 }
 
 /// Core's `ThreadDNSAddressSeed`: an empty book asks the DNS seeds at
@@ -4034,7 +4184,7 @@ fn diversity_capacity_survives_concurrent_registration() {
         };
         let mut violation = None;
         for iteration in 0..10_000 {
-            assert!(peers.dial_outbound_full_relay(i2p));
+            assert!(peers.dial_once(i2p, PeerConnType::OutboundFullRelay));
             handoff_tx.send(rx.try_recv().unwrap()).unwrap();
             peers.set_mock_now(peers.now_secs() + 86_400);
             start.wait();
@@ -4834,6 +4984,33 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         status.success(),
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
     );
+}
+
+#[test]
+fn trim_prealloc_at_tip_releases_slab_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("node-tip-trim").unwrap();
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    trim_prealloc_at_tip(&hub, true);
+    let len = std::fs::metadata(dir.path().join("store/txout.body"))
+        .unwrap()
+        .len();
+    assert!(len < 64 * 1024, "txout.body not trimmed: {len}");
+    // Second call with nothing to trim is a no-op.
+    trim_prealloc_at_tip(&hub, true);
 }
 
 #[tokio::test]

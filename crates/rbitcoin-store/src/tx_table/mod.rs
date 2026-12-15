@@ -4554,4 +4554,43 @@ impl TxTable {
         self.head.flush_async()?;
         Ok(())
     }
+
+    pub(crate) fn trim_prealloc(
+        &self,
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        if tighten_slab {
+            for file in self.class_a_files() {
+                file.tighten_slab();
+            }
+        }
+        loop {
+            self.refuse_if_class_a_failed()?;
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            let _one = self.class_a_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                continue;
+            }
+            self.refuse_if_class_a_failed()?;
+            let mut first_err: Option<StoreError> = None;
+            for file in self.class_a_files() {
+                match file.trim_prealloc() {
+                    Ok(n) => *released = released.saturating_add(n),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            return first_err.map_or(Ok(()), Err);
+        }
+    }
 }

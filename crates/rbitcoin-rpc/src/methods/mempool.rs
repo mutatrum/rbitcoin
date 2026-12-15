@@ -1533,6 +1533,19 @@ pub fn getmempooldescendants(ctx: &RpcContext, params: &RpcParams) -> Result<Val
     mempool_relatives(ctx, hex, verbose, false)
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static AFTER_RELATIVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run once after rendering the first verbose relative on this thread.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_relative(f: impl FnOnce() + 'static) {
+    AFTER_RELATIVE.set(Some(Box::new(f)));
+}
+
 pub fn mempool_relatives(
     ctx: &RpcContext,
     hex: &str,
@@ -1562,14 +1575,15 @@ pub fn mempool_relatives(
             .collect();
         return Ok(json!(hexes));
     }
-    let live = mp.list_live_meta();
     let mut map = serde_json::Map::new();
-    for id in ids {
-        if let Some((_, fee, weight)) = live.iter().find(|(t, _, _)| *t == id) {
-            map.insert(
-                hash_hex_display(&id.to_byte_array()),
-                mempool_graph_json(mp, &id, *fee, *weight),
-            );
+    for (id, fee, weight) in mp.live_meta_for(&ids) {
+        map.insert(
+            hash_hex_display(&id.to_byte_array()),
+            mempool_graph_json(mp, &id, fee, weight),
+        );
+        #[cfg(debug_assertions)]
+        if let Some(f) = AFTER_RELATIVE.take() {
+            f();
         }
     }
     Ok(Value::Object(map))

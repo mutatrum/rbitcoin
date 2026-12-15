@@ -2135,7 +2135,9 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
     assert!(!node.peers.is_target_live(&target));
     assert!(node.peers.in_flight_nets().is_empty());
 
-    assert!(node.peers.dial_outbound_full_relay(target.net_addr()));
+    assert!(node
+        .peers
+        .dial_once(target.net_addr(), PeerConnType::OutboundFullRelay));
     let (retry, _) = local_io(remote.accept()).await.unwrap();
     let remote_handshake = local_io(connect_and_handshake_timed(
         Duration::from_secs(5),
