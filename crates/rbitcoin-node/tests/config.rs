@@ -1417,3 +1417,55 @@ fn version_bits_params_set_a_deployment() {
         "{err}"
     );
 }
+
+#[test]
+fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
+    let regtest_addr = bitcoin::Address::p2wpkh(
+        &bitcoin::CompressedPublicKey::from_slice(&[
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ])
+        .unwrap(),
+        bitcoin::Network::Regtest,
+    )
+    .to_string();
+
+    // Disabled SL skips SL checks.
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    cfg.network = Network::Regtest;
+    cfg.sl_max_coinbase_weight = 1;
+    cfg.validate().expect("disabled SL should skip SL checks");
+
+    // Enabled SL rejects bad coinbase weight, graffiti budget overflow, and wrong-network payout.
+    cfg.sl_listen = Some("127.0.0.1:0".parse().unwrap());
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("max_coinbase_weight"), "{err}");
+
+    cfg.sl_max_coinbase_weight = 80_000;
+    cfg.sl_graffiti_budget = 90;
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("scriptSig headroom"), "{err}");
+
+    cfg.sl_graffiti_budget = 16;
+    cfg.sl_payout_address = Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into());
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("sl_payout_address"), "{err}");
+
+    cfg.sl_payout_address = Some(regtest_addr);
+    cfg.validate().expect("valid regtest SL config should pass");
+
+    // Default Signet (signature-requiring challenge) must be rejected; OP_TRUE is allowed.
+    let mut signet = NodeConfig::default().with_datadir(tmp());
+    signet.network = Network::Signet;
+    signet.sl_listen = Some("127.0.0.1:0".parse().unwrap());
+    let err = signet.validate().unwrap_err().to_string();
+    assert!(err.contains("signet challenge"), "{err}");
+
+    signet.signet_challenge = Some(bitcoin::ScriptBuf::from_bytes(vec![
+        rbitcoin_primitives::OP_TRUE,
+    ]));
+    signet
+        .validate()
+        .expect("OP_TRUE signet challenge should pass");
+}
