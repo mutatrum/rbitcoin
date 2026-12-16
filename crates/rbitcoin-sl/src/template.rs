@@ -46,9 +46,9 @@ const NEED_REBUILD_COOLDOWN: Duration = Duration::from_millis(250);
 /// Broadcast channel capacity for newly built `SlJob`s.
 const JOB_BROADCAST_CAP: usize = 32;
 
-/// Hard cap on retained jobs per `TemplateManager` to bound memory under rapid
-/// mempool or `coinbaseWeightNeed` churn.
-const MAX_RETAINED_JOBS: usize = 64;
+/// Safety cap on retained jobs per `TemplateManager` (well above the 120s
+/// default retention window) to bound worst-case retained `txs` Vec memory.
+const MAX_RETAINED_JOBS: usize = 512;
 
 /// Immutable snapshot of one broadcast Stratum Local `MiningJob`.
 pub struct SlJob {
@@ -212,13 +212,20 @@ impl TemplateManager {
         let raised = {
             let mut tracker = self.needs.lock().unwrap_or_else(|e| e.into_inner());
             let before = tracker.fleet_max;
+            let before_reserved = before
+                .saturating_add(COINBASE_NEED_MARGIN_WU)
+                .clamp(MIN_COINBASE_RESERVE_WU, self.settings.max_coinbase_weight);
             let prev = tracker.per_session.insert(session_id, clamped);
             if clamped > tracker.fleet_max {
                 tracker.fleet_max = clamped;
             } else if prev == Some(before) && clamped < before {
                 tracker.fleet_max = tracker.per_session.values().copied().max().unwrap_or(0);
             }
-            tracker.fleet_max > before
+            let after_reserved = tracker
+                .fleet_max
+                .saturating_add(COINBASE_NEED_MARGIN_WU)
+                .clamp(MIN_COINBASE_RESERVE_WU, self.settings.max_coinbase_weight);
+            after_reserved > before_reserved
         };
         if raised {
             self.rebuild_notify.notify_one();
@@ -406,7 +413,7 @@ fn prune_expired_jobs(
         Some(superseded) => now.saturating_duration_since(superseded) < retention,
     });
 
-    // Enforce hard upper bound, evicting oldest prior-tip superseded jobs first.
+    // Enforce safety upper bound, evicting oldest prior-tip superseded jobs first.
     while jobs.len() > MAX_RETAINED_JOBS {
         let victim = jobs
             .iter()

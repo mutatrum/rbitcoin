@@ -1049,6 +1049,9 @@ impl NodeConfig {
         if !enabled {
             return Ok(());
         }
+        if self.sl_fee_delta == 0 {
+            return Err(NodeError::Config("sl: fee_delta must be > 0".into()));
+        }
         rbitcoin_sl::validate_sl_limits(
             self.sl_max_coinbase_weight,
             self.sl_graffiti.len(),

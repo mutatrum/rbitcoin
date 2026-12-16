@@ -51,6 +51,9 @@ pub const DEFAULT_TEMPLATE_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum and default retention window for superseded jobs (Spec §2.3 requires >= 120s).
 const DEFAULT_STALE_JOB_RETENTION: Duration = Duration::from_secs(120);
 
+/// Maximum retention window for superseded jobs (30 min) to bound retained job memory.
+const MAX_STALE_JOB_RETENTION: Duration = Duration::from_secs(1_800);
+
 /// Default maximum coinbase weight reservation (WU).
 pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
 
@@ -312,12 +315,19 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
             format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
         ));
     }
-    if cfg.stale_job_retention < DEFAULT_STALE_JOB_RETENTION {
+    if cfg.fee_delta == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sl: fee_delta must be > 0",
+        ));
+    }
+    if !(DEFAULT_STALE_JOB_RETENTION..=MAX_STALE_JOB_RETENTION).contains(&cfg.stale_job_retention) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "sl: stale_job_retention must be >= {}s",
-                DEFAULT_STALE_JOB_RETENTION.as_secs()
+                "sl: stale_job_retention must be in {}..={}s",
+                DEFAULT_STALE_JOB_RETENTION.as_secs(),
+                MAX_STALE_JOB_RETENTION.as_secs(),
             ),
         ));
     }
@@ -412,8 +422,8 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
 
     #[cfg(unix)]
     let unix_listener = if let Some(path) = config.ipc {
-        let (listener, socket_id) = bind_unix_checked(&path, config.ipc_mode).await?;
-        Some((listener, path, socket_id))
+        let (listener, socket_id, required_uid) = bind_unix_checked(&path, config.ipc_mode).await?;
+        Some((listener, path, socket_id, required_uid))
     } else {
         None
     };
@@ -433,9 +443,10 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
 
     #[cfg(unix)]
     let (ipc_path, ipc_socket_id) = match unix_listener {
-        Some((listener, path, socket_id)) => {
+        Some((listener, path, socket_id, required_uid)) => {
             let task = spawn_unix_accept(
                 listener,
+                required_uid,
                 Arc::clone(&ctx),
                 Arc::clone(&sem),
                 Arc::clone(&next_session_id),
@@ -489,7 +500,7 @@ async fn probe_existing_unix_socket(path: &std::path::Path) -> io::Result<()> {
 async fn bind_unix_checked(
     path: &std::path::Path,
     mode: u32,
-) -> io::Result<(tokio::net::UnixListener, (u64, u64))> {
+) -> io::Result<(tokio::net::UnixListener, (u64, u64), Option<u32>)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     if let Some(parent) = path.parent() {
@@ -518,7 +529,10 @@ async fn bind_unix_checked(
         return Err(e);
     }
     let meta = std::fs::symlink_metadata(path)?;
-    Ok((listener, (meta.dev(), meta.ino())))
+    // When owner-only mode is requested, also enforce owner UID on accepted
+    // peers so connections queued between bind() and chmod() cannot bypass it.
+    let required_uid = (mode & 0o077 == 0).then_some(meta.uid());
+    Ok((listener, (meta.dev(), meta.ino()), required_uid))
 }
 
 const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -570,6 +584,7 @@ fn spawn_tcp_accept(
 #[cfg(unix)]
 fn spawn_unix_accept(
     listener: tokio::net::UnixListener,
+    required_uid: Option<u32>,
     ctx: Arc<SessionContext>,
     sem: Arc<Semaphore>,
     next_id: Arc<AtomicU64>,
@@ -592,6 +607,22 @@ fn spawn_unix_accept(
                     continue;
                 }
             };
+            if let Some(uid) = required_uid {
+                match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == uid => {}
+                    Ok(cred) => {
+                        rbitcoin_log::warn!(
+                            "sl: unix reject peer uid={} (expected owner uid={uid})",
+                            cred.uid()
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        rbitcoin_log::warn!("sl: unix reject peer_cred error: {err}");
+                        continue;
+                    }
+                }
+            }
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                 rbitcoin_log::debug!(Sl, "unix reject: at max sessions");
                 continue;
