@@ -388,8 +388,8 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
     handle.shutdown().await;
 }
 
-#[test]
-fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
+#[tokio::test]
+async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     let tc = regtest_chain("sl-need-lower", 1);
     let mgr = TemplateManager::new(
         TemplateSettings {
@@ -399,19 +399,87 @@ fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
             graffiti_budget: 16,
             version_rolling_mask: rbitcoin_sl::DEFAULT_VERSION_ROLLING_MASK,
             fee_delta: 1_000,
-            template_interval: Duration::from_secs(5),
+            template_interval: Duration::from_secs(2),
             stale_job_retention: Duration::from_secs(120),
             max_coinbase_weight: 80_000,
         },
         Arc::new(SlStats::default()),
     );
 
+    let mut rx = mgr.subscribe_jobs();
+    let loop_task = mgr.spawn_loop();
+    let initial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("initial job timeout")
+        .unwrap();
+
+    // A need under the 4000 WU floor must not trigger a rebuild.
+    mgr.report_coinbase_weight_need(1, 2_000);
+    assert_eq!(mgr.current_reserved_wu(), 4_000);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "sub-floor need must not publish a new job"
+    );
+
+    // Raising above the floor must notify and publish immediately (before 2s interval).
     mgr.report_coinbase_weight_need(1, 20_000);
     assert_eq!(mgr.current_reserved_wu(), 20_332);
+    let raised = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("raised need must publish immediately")
+        .unwrap();
+    assert_ne!(raised.job_id, initial.job_id);
 
-    // Lowering the max-holding session recomputes fleet_max immediately.
+    // Lowering recomputes fleet_max immediately without immediate notify,
+    // then publishes on the scheduled interval.
     mgr.report_coinbase_weight_need(1, 1_500);
-    assert_eq!(mgr.current_reserved_wu(), 4_000); // clamped to MIN_COINBASE_RESERVE_WU
+    assert_eq!(mgr.current_reserved_wu(), 4_000);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err(),
+        "lowering need must wait for interval"
+    );
+    let lowered = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("lowered need must publish on interval")
+        .unwrap();
+    assert_ne!(lowered.job_id, raised.job_id);
+    loop_task.abort();
+}
+
+#[tokio::test]
+async fn config_rejects_zero_fee_delta_and_out_of_range_retention() {
+    let tc = regtest_chain("sl-cfg-bounds", 1);
+
+    let mut bad_fee = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    bad_fee.listen = Some("127.0.0.1:0".parse().unwrap());
+    bad_fee.fee_delta = 0;
+    assert_eq!(
+        run_sl(bad_fee).await.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::InvalidInput)
+    );
+
+    for bad_secs in [119u64, 1_801u64] {
+        let mut bad_ret = SlConfig::with_defaults(Arc::clone(&tc.chain));
+        bad_ret.listen = Some("127.0.0.1:0".parse().unwrap());
+        bad_ret.stale_job_retention = Duration::from_secs(bad_secs);
+        assert_eq!(
+            run_sl(bad_ret).await.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for stale_job_retention={bad_secs}s"
+        );
+    }
+
+    for ok_secs in [120u64, 1_800u64] {
+        let mut ok_ret = SlConfig::with_defaults(Arc::clone(&tc.chain));
+        ok_ret.listen = Some("127.0.0.1:0".parse().unwrap());
+        ok_ret.stale_job_retention = Duration::from_secs(ok_secs);
+        let handle = run_sl(ok_ret).await.expect("boundary retention must start");
+        handle.shutdown().await;
+    }
 }
 
 #[tokio::test]

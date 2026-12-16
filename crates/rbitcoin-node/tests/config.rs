@@ -1453,6 +1453,12 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
     assert!(err.contains("sl_payout_address"), "{err}");
 
     cfg.sl_payout_address = Some(regtest_addr);
+    cfg.sl_fee_delta = 0;
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("fee_delta"), "{err}");
+
+    cfg.sl_fee_delta = rbitcoin_sl::DEFAULT_FEE_DELTA;
+    cfg.validate().expect("default sl_fee_delta should pass");
     cfg.validate().expect("valid regtest SL config should pass");
 
     // Default Signet (signature-requiring challenge) must be rejected; OP_TRUE is allowed.
