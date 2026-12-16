@@ -433,11 +433,12 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     assert_ne!(raised.job_id, initial.job_id);
 
     // Lowering recomputes fleet_max immediately without immediate notify,
-    // then publishes on the scheduled interval.
+    // then publishes on the scheduled interval. Use a quiet window well past
+    // NEED_REBUILD_COOLDOWN (250 ms) so a mistaken notify would fire here.
     mgr.report_coinbase_weight_need(1, 1_500);
     assert_eq!(mgr.current_reserved_wu(), 4_000);
     assert!(
-        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+        tokio::time::timeout(Duration::from_millis(600), rx.recv())
             .await
             .is_err(),
         "lowering need must wait for interval"
