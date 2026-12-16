@@ -2583,8 +2583,15 @@ fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
+    // Resolve the parent directory with symlink-aware traversal, then append
+    // the final filename unchanged: on Unix, unlink/bind operates on the leaf
+    // directory entry itself, not a symlink's target.
+    let (dir, leaf) = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => (parent, Some(name)),
+        _ => (abs.as_path(), None),
+    };
     let mut resolved = PathBuf::new();
-    for comp in abs.components() {
+    for comp in dir.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -2600,6 +2607,9 @@ fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
                 }
             }
         }
+    }
+    if let Some(name) = leaf {
+        resolved.push(name);
     }
     resolved
 }

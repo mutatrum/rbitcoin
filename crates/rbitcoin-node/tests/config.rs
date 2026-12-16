@@ -1507,5 +1507,16 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
         ));
         let err = sym_cfg.validate().unwrap_err().to_string();
         assert!(err.contains("esplora-listen"), "{err}");
+
+        // Distinct final filename: a symlink leaf S -> T unlinks S itself, not T.
+        let target_sock = target_dir.join("t.sock");
+        std::fs::write(&target_sock, b"").unwrap();
+        let sym_leaf = target_dir.join("s_link.sock");
+        std::os::unix::fs::symlink(&target_sock, &sym_leaf).unwrap();
+        sym_cfg.sl_ipc = Some(target_sock);
+        sym_cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Unix(sym_leaf));
+        sym_cfg
+            .validate()
+            .expect("symlink leaf pointing to another socket is a distinct endpoint");
     }
 }
