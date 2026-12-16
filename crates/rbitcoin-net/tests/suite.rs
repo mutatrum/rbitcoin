@@ -95,7 +95,7 @@ impl Admit for rbitcoin_net::MempoolHub {
             &self.utxo_provider(),
             origin,
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            &[],
+            0,
         )
     }
 }

@@ -2280,6 +2280,15 @@ impl MempoolHub {
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
+    /// An output or prevout electrs does not index
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
+    ///
+    /// A restored input's stored prevout hash carries no script, so it is
+    /// used only for a tx without the trust mark: such a prevout fails every
+    /// script check, and only a trusted-session script fault (which sets the
+    /// mark) admits its spend. A marked tx's confirmed inputs are read from
+    /// the store ([`Self::batch_fill_script_hashes`]), which checks the
+    /// script. That holds for a pool record of any age.
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2291,22 +2300,28 @@ impl MempoolHub {
         use rbitcoin_store::script_hash;
         let mut out = Vec::with_capacity(tx.output.len() + tx.input.len());
         for o in &tx.output {
-            out.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                out.push(script_hash(script));
+            }
         }
         let aux = mp.vin_aux(txid);
+        let marked = mp.trust_kept.contains(txid);
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
             if let Some(creator) = mp.graph.creator(&op) {
-                if let Some(s) = mp
+                if let Some(o) = mp
                     .get_tx(&creator)
                     .and_then(|t| t.output.get(op.vout as usize))
-                    .map(|o| script_hash(o.script_pubkey.as_bytes()))
                 {
-                    out.push(s);
+                    let script = o.script_pubkey.as_bytes();
+                    if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                        out.push(script_hash(script));
+                    }
                     continue;
                 }
             }
-            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash) {
+            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash).filter(|_| !marked) {
                 out.push(sh);
                 continue;
             }
@@ -2354,8 +2369,16 @@ impl MempoolHub {
     }
 
     /// Scripthashes of confirmed prevouts `ops`, read from the store. A
-    /// prevout with no row (unknown txid, or a vout past the outputs) gets
-    /// none. Any other read error is returned.
+    /// prevout with no row (unknown txid, or a vout past the outputs) or
+    /// whose script no scripthash view lists
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
+    /// other read error is returned.
+    ///
+    /// After a power loss `tx.head` can miss a connected create that
+    /// `txid.body` still holds. A txid the head lookup misses is read from
+    /// the unsynced head tail of `txid.body`, as [`Self::chain_create_fks`]
+    /// reads it, so the index keeps the spend of such a parent. That scan
+    /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
     pub fn batch_fill_script_hashes(
         &self,
@@ -2374,9 +2397,22 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let hits = self.query.store().get_fk_by_txid_batch(&txids)?;
-        for (tid, row) in hits {
-            let Some((fk, _pair)) = row else { continue };
+        let store = self.query.store();
+        // Read before the head read, so it bounds what that read probed.
+        let unsynced_from = store.head_unsynced_first_fk();
+        let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
+        let mut lost: Vec<[u8; 32]> = Vec::new();
+        for (tid, row) in store.get_fk_by_txid_batch(&txids)? {
+            match row {
+                Some((fk, _pair)) => hits.push((tid, fk)),
+                None => lost.push(tid),
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            hits.extend(store.connected_in_unsynced_head(unsynced_from, &lost, || false)?);
+        }
+        for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
@@ -2386,6 +2422,9 @@ impl MempoolHub {
                     Err(rbitcoin_store::StoreError::NotFound) => continue,
                     Err(e) => return Err(e),
                 };
+                if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
+                    continue;
+                }
                 let op = OutPoint {
                     txid: Txid::from_byte_array(tid),
                     vout,
@@ -2396,15 +2435,23 @@ impl MempoolHub {
         Ok(out)
     }
 
+    /// Index `txid` under the scripthashes of its outputs and `prevouts`,
+    /// as [`Self::collect_tx_scripthashes`] collects them.
     #[doc(hidden)]
     pub fn index_txid(&self, txid: Txid, tx: &Transaction, prevouts: &[TxOut]) {
         use rbitcoin_store::script_hash;
         let mut shs = Vec::with_capacity(tx.output.len() + prevouts.len());
         for o in &tx.output {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         for o in prevouts {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         shs.sort_unstable();
         shs.dedup();
@@ -3695,7 +3742,7 @@ impl MempoolHub {
             &self.utxo_provider(),
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            &[],
+            0,
         )
     }
 
@@ -4017,7 +4064,7 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: &[u64],
+        taken_gen: u64,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
         let t0 = Instant::now();
@@ -4070,10 +4117,10 @@ impl MempoolHub {
                     }
                     let parked = {
                         let mut g = self.lock_write();
-                        if announcers.is_empty() {
+                        if taken_gen == 0 {
                             g.park_orphan_from(tx, missing.clone(), from)
                         } else {
-                            g.park_announced(tx, missing.clone(), announcers)
+                            g.park_announced(tx, missing.clone(), taken_gen)
                         }
                     };
                     let us = t0.elapsed().as_micros() as u64;
@@ -4945,16 +4992,14 @@ impl MempoolHub {
                                         child.tx,
                                         TxOrigin::Relay(from),
                                         AcceptPath::Relay,
-                                        child.announcers,
+                                        gen,
                                         None,
                                     )
                                     .await;
                                 log_promote_failure(&txid, &wtxid, &result);
                                 let hub = Arc::clone(self);
-                                crate::reactor::off_pool(move || {
-                                    hub.forget_taken_orphan(wtxid, gen)
-                                })
-                                .await;
+                                crate::reactor::off_pool(move || hub.forget_taken_orphan(gen))
+                                    .await;
                             }
                         }
                     }
@@ -4989,12 +5034,10 @@ impl MempoolHub {
                 utxo,
                 TxOrigin::Relay(from),
                 AcceptPath::Relay,
-                &child.announcers,
+                child.taken_gen,
             );
             log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
-            // Admitted or rejected without a repark. A repark already consumed
-            // this generation. A newer take of the same wtxid keeps its own.
-            self.forget_taken_orphan(wtxid, child.taken_gen);
+            self.forget_taken_orphan(child.taken_gen);
             self.enqueue_noted_orphans(&mut queue);
         }
     }
@@ -5043,7 +5086,7 @@ impl MempoolHub {
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let result = self
-            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, Vec::new(), max_fee_sat_kvb)
+            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, 0, max_fee_sat_kvb)
             .await;
         if let (TxOrigin::Local, Ok(r)) = (origin, &result) {
             let txid = r.txid;
@@ -5178,7 +5221,7 @@ impl MempoolHub {
             tx,
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            Vec::new(),
+            0,
             None,
         )
         .await
@@ -5189,7 +5232,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
@@ -5222,7 +5265,7 @@ impl MempoolHub {
                         tx,
                         origin,
                         path,
-                        announcers,
+                        taken_gen,
                         e,
                         stages,
                         lock_us,
@@ -5337,7 +5380,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         e: AcceptError,
         stages: rbitcoin_mempool::AcceptStageUs,
         lock_us: u64,
@@ -5423,10 +5466,10 @@ impl MempoolHub {
             return crate::reactor::off_pool(move || {
                 let parked = {
                     let mut g = hub.lock_write();
-                    if announcers.is_empty() {
+                    if taken_gen == 0 {
                         g.park_orphan_from(&tx_p, missing_p, from)
                     } else {
-                        g.park_announced(&tx_p, missing_p, &announcers)
+                        g.park_announced(&tx_p, missing_p, taken_gen)
                     }
                 };
                 let us = t0.elapsed().as_micros() as u64;
@@ -6720,11 +6763,12 @@ impl MempoolHub {
         .await;
     }
 
-    fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
-        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
+    fn forget_taken_orphan(&self, gen: u64) {
+        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(gen));
     }
 
-    pub fn erase_orphans_for_peer(&self, peer: u64) {
+    /// A busy pool on a Tokio worker hands the erase to `rbtc-off-pool`.
+    pub fn erase_orphans_for_peer(self: &Arc<Self>, peer: u64) {
         self.forget_parent_anns_for_peer(peer);
         let skip = self
             .inner
@@ -6734,7 +6778,17 @@ impl MempoolHub {
         if skip {
             return;
         }
-        let _ = self.orphan_write(|g| g.orphanage.erase_for_peer(peer));
+        if self
+            .orphan_write(|g| g.orphanage.erase_for_peer(peer))
+            .is_none()
+        {
+            let hub = Arc::downgrade(self);
+            crate::reactor::queue_off_pool(move || {
+                if let Some(hub) = hub.upgrade() {
+                    hub.lock_write().orphanage.erase_for_peer(peer);
+                }
+            });
+        }
     }
 
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.

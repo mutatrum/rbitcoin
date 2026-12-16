@@ -16,7 +16,7 @@ use rbitcoin_query::{ApiSurface, ChainView, ChainViewKind, HistoryFilter, Query,
 use rbitcoin_store::StoreError;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -121,6 +121,9 @@ pub fn meter_dispatch_wall(us: u64) {
 
 /// Max simultaneous query-surface clients (Electrum / Esplora).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Max simultaneous connections one source address may hold (IPv4 `/32`,
+/// IPv6 `/64`) by default. Fulcrum's `max_clients_per_ip` is 12.
+pub const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 16;
 /// Max request payload bytes (Electrum: one JSON-RPC line incl. `\n`; Esplora: body).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_576;
 /// Max requests in one JSON-RPC batch line: the work one line can queue on
@@ -184,6 +187,13 @@ const RAW_TX_NOT_FOUND: &str =
 pub struct ServeLimits {
     /// Max concurrent clients (TCP accept or HTTP).
     pub max_connections: usize,
+    /// Max concurrent clients one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold; `0` disables the per-source cap.
+    pub max_connections_per_source: usize,
+    /// Loopback peers are exempt from the per-source cap.
+    pub exempt_loopback: bool,
+    /// Peer addresses exempt from the per-source cap (a reverse proxy).
+    pub trusted_proxies: Vec<IpAddr>,
     /// Max request payload (Electrum line or HTTP body), bytes.
     pub max_request_bytes: usize,
     /// Disconnect if no complete request within this duration.
@@ -202,9 +212,27 @@ impl ServeLimits {
     pub fn for_public_proxy() -> Self {
         Self {
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_source: DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            exempt_loopback: true,
+            trusted_proxies: Vec::new(),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    /// Whether `ip` counts against [`Self::max_connections_per_source`].
+    pub fn source_capped(&self, ip: IpAddr) -> bool {
+        if self.max_connections_per_source == 0 {
+            return false;
+        }
+        let ip = ip.to_canonical();
+        if ip.is_loopback() && self.exempt_loopback {
+            return false;
+        }
+        !self
+            .trusted_proxies
+            .iter()
+            .any(|trusted| trusted.to_canonical() == ip)
     }
 }
 
@@ -399,6 +427,7 @@ pub async fn run_electrum(
     let shutdown_c = Arc::clone(&shutdown);
     let max_conn = config.max_connections().max(1);
     let conn_sem = Arc::new(Semaphore::new(max_conn));
+    let source_shares: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let config = Arc::new(config);
     let params = Arc::new(params);
     let clients: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -450,11 +479,32 @@ pub async fn run_electrum(
                         continue;
                     }
                     let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                        rbitcoin_log::warn!(
-                            "electrum: reject {peer} (at max_connections={max_conn})"
+                        rbitcoin_log::warn_repeated(
+                            rbitcoin_log::RepeatedInfo::ElectrumAtMaxConnections,
+                            format_args!(
+                                "electrum: reject {peer} (at max_connections={max_conn})"
+                            ),
                         );
                         drop(stream);
                         continue;
+                    };
+                    let per_source = config.limits.max_connections_per_source;
+                    let source_share = if config.limits.source_capped(peer.ip()) {
+                        match rbitcoin_net::SourceShare::take(&source_shares, peer.ip(), per_source) {
+                            Some(share) => Some(share),
+                            None => {
+                                rbitcoin_log::warn_repeated(
+                                    rbitcoin_log::RepeatedInfo::ElectrumAtMaxConnections,
+                                    format_args!(
+                                        "electrum: reject {peer} (source at {per_source} connections)"
+                                    ),
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
                     };
                     rbitcoin_log::debug!(Electrum, "connect {peer}");
                     // Replies, batch slots included, are small writes the
@@ -470,6 +520,7 @@ pub async fn run_electrum(
                     let stop = shutdown_c.clone();
                     let h = tokio::spawn(async move {
                         let _connection_slot = permit;
+                        let _source_share = source_share;
                         let how = handle_client(stream, peer, q, cfg, p, tip_rx, mp, stop).await;
                         log_disconnect(peer, &how);
                     });

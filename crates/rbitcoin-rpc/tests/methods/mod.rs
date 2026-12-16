@@ -628,7 +628,7 @@ fn getorphantxs_is_hidden_and_lists_parked() {
             &mp.utxo_provider(),
             rbitcoin_net::TxOrigin::Relay(Some(3)),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            &[],
+            0,
         )
         .unwrap_err();
     assert!(
@@ -5146,7 +5146,7 @@ fn testmempoolaccept_package_keeps_fee_deltas_and_orphans() {
                 &mp.utxo_provider(),
                 rbitcoin_net::TxOrigin::Relay(Some(3)),
                 rbitcoin_net::tx_relay::AcceptPath::Relay,
-                &[],
+                0,
             ),
             Err(rbitcoin_net::AcceptError::Orphaned { .. })
         ),

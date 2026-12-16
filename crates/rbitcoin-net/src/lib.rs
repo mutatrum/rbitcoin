@@ -67,6 +67,8 @@ pub mod sha3_256;
 #[doc(hidden)]
 pub mod socks;
 #[doc(hidden)]
+pub mod source;
+#[doc(hidden)]
 pub mod test_accept;
 #[doc(hidden)]
 pub mod tip_accept;
@@ -150,6 +152,7 @@ pub use serve_perf::{
 };
 pub use service::{P2PNode, REDIAL_INTERVAL, REDIAL_INTERVAL_TEST};
 pub use socks::{Dialer, NetProxies};
+pub use source::SourceShare;
 pub use test_accept::{
     package_has_conflicts, submit_tx_version_nonstandard, TestAcceptRow, TestAcceptVerdict,
 };

@@ -4333,7 +4333,7 @@ impl PeerHub {
         }
         peer.attach_counters(counters);
         peer.mark_handshake_complete();
-        self.unregister(from.id);
+        self.drop_live(from.id);
         Some(self.insert_live(peer))
     }
 
@@ -4468,6 +4468,13 @@ impl PeerHub {
         {
             mp.erase_orphans_for_peer(id);
         }
+        self.drop_live(id);
+    }
+
+    /// Remove `id`'s row. The handshake swap calls this alone: the
+    /// provisional row never relayed a tx, and the handshaken peer keeps
+    /// the id, so an orphan erase queued here would hit the live peer.
+    fn drop_live(&self, id: u64) {
         let removed = self
             .live
             .write()

@@ -29,7 +29,7 @@ pub fn net_addr_unspecified(addr: NetAddr) -> bool {
 }
 
 /// Skip a recently dialed addr while any other candidate remains.
-pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_secs(10 * 60);
+pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_mins(10);
 
 #[doc(hidden)]
 pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {

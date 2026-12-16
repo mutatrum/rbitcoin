@@ -29,7 +29,7 @@ use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::StoreError;
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1548,6 +1548,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             config.electrum_max_subs,
             config.electrum_max_sp_subs,
             config.electrum_idle_timeout,
+            config.electrum_max_conn_per_source,
+            config.wallet_trusted_proxies.clone(),
             &shutdown,
             &node.hub,
             &params,
@@ -1581,6 +1583,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 .esplora_block_template
                 .then_some(config.mempool.blocksonly),
             config.esplora_max_inflight,
+            config.esplora_max_conn_per_source,
+            config.wallet_trusted_proxies.clone(),
             config.esplora_min_drain_rate,
             &shutdown,
             Arc::clone(&node.hub),
@@ -1747,6 +1751,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                                 config.electrum_max_subs,
                                 config.electrum_max_sp_subs,
                                 config.electrum_idle_timeout,
+                                config.electrum_max_conn_per_source,
+                                config.wallet_trusted_proxies.clone(),
                                 &shutdown,
                                 &node.hub,
                                 &params,
@@ -1772,6 +1778,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                                     .esplora_block_template
                                     .then_some(config.mempool.blocksonly),
                                 config.esplora_max_inflight,
+                                config.esplora_max_conn_per_source,
+                                config.wallet_trusted_proxies.clone(),
                                 config.esplora_min_drain_rate,
                                 &shutdown,
                                 Arc::clone(&node.hub),
@@ -3534,6 +3542,8 @@ pub async fn start_electrum_if_ready(
     electrum_max_subs: usize,
     electrum_max_sp_subs: usize,
     electrum_idle_timeout: Duration,
+    electrum_max_conn_per_source: usize,
+    trusted_proxies: Vec<IpAddr>,
     shutdown: &Shutdown,
     hub: &ChainHub,
     params: &rbitcoin_consensus::ChainParams,
@@ -3570,6 +3580,8 @@ pub async fn start_electrum_if_ready(
     ecfg.max_scripthash_subs = electrum_max_subs;
     ecfg.max_sp_subs = electrum_max_sp_subs;
     ecfg.limits.idle_timeout = electrum_idle_timeout;
+    ecfg.limits.max_connections_per_source = electrum_max_conn_per_source;
+    ecfg.limits.trusted_proxies = trusted_proxies;
     ecfg.tweaks_min_dust = tweaks_min_dust;
     ecfg.onion_tcp = Arc::clone(&onion_tcp);
     ecfg.listen_state = Some(Arc::clone(electrum_listen));
@@ -3609,6 +3621,10 @@ pub async fn start_esplora_if_ready(
     block_template: Option<bool>,
     // Requests in flight across the listener (`--esplora-max-inflight`).
     max_inflight: usize,
+    // Connections one source address may hold (`--esplora-max-conn-per-source`).
+    max_conn_per_source: usize,
+    // Reverse-proxy addresses exempt from the per-source cap.
+    trusted_proxies: Vec<IpAddr>,
     // Response write floor (`--esplora-min-drain-rate`).
     min_drain_rate: u64,
     shutdown: &Shutdown,
@@ -3628,6 +3644,8 @@ pub async fn start_esplora_if_ready(
     let btc_net = rbitcoin_rpc::methods::mine::rpc_btc_network(network);
     let mut ecfg = EsploraConfig::with_listen(listen, btc_net);
     ecfg.limits.max_connections = max_inflight;
+    ecfg.limits.max_connections_per_source = max_conn_per_source;
+    ecfg.limits.trusted_proxies = trusted_proxies;
     ecfg.min_drain_rate = min_drain_rate;
     if let Some(blocksonly) = block_template {
         let q = Arc::clone(&hub.query);

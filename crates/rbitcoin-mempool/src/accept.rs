@@ -2319,16 +2319,14 @@ impl ActiveMempool {
         while let Some(child) = queue.pop_front() {
             match self.accept_tx_with(&child.tx, utxos, tip, 0, true, None, SiblingEviction::On) {
                 Ok(r) => {
-                    self.orphanage
-                        .forget_taken_gen(&child.tx.compute_wtxid(), child.taken_gen);
+                    self.orphanage.forget_taken_gen(child.taken_gen);
                     self.push_orphan_children(r.txid, &mut queue);
                 }
                 Err(e) => {
                     if let AcceptError::Orphaned { missing, .. } = e {
-                        let _ = self.park_announced(&child.tx, missing, &child.announcers);
+                        let _ = self.park_announced(&child.tx, missing, child.taken_gen);
                     } else {
-                        self.orphanage
-                            .forget_taken_gen(&child.tx.compute_wtxid(), child.taken_gen);
+                        self.orphanage.forget_taken_gen(child.taken_gen);
                     }
                     for id in self.restore_conflicts(utxos, tip, RestoreOrphans::Defer) {
                         self.push_orphan_children(id, &mut queue);
@@ -2649,29 +2647,26 @@ impl ActiveMempool {
         Some(child.tx.clone())
     }
 
-    /// Park `tx` under `missing` and restore every announcing peer.
+    /// Park the orphan of take `gen` again under the announcers that take's
+    /// in-flight record still holds, and end the take.
     ///
-    /// The first peer is recorded by the insert. The rest are added before
-    /// this write lock returns, so a disconnect sees the full set.
+    /// A disconnect while the orphan was out edited that record. The first
+    /// peer is recorded by the insert. The rest are added before this write
+    /// lock returns, so a disconnect sees the full set. A take whose last
+    /// announcer disconnected parks nothing.
     pub fn park_announced(
         &mut self,
         tx: &Transaction,
         missing: BTreeSet<Txid>,
-        announcers: &[u64],
+        gen: u64,
     ) -> AcceptError {
         let wtxid = tx.compute_wtxid();
-        // A disconnect while this orphan was out of the orphanage edited the
-        // in-flight record. The slice from the take is already stale.
-        let live = match self.orphanage.claim_taken(&wtxid) {
-            Some(crate::orphanage::TakenClaim::Drop) => {
-                return AcceptError::Orphaned {
-                    txid: tx.compute_txid(),
-                    missing,
-                    fresh: false,
-                };
-            }
-            Some(crate::orphanage::TakenClaim::Keep(peers)) => peers,
-            None => announcers.to_vec(),
+        let Some(live) = self.orphanage.claim_taken(gen) else {
+            return AcceptError::Orphaned {
+                txid: tx.compute_txid(),
+                missing,
+                fresh: false,
+            };
         };
         let first = live.first().copied();
         let err = self.park_orphan_from(tx, missing, first);

@@ -99,6 +99,78 @@ fn snapshot_hides_fin_completed_keeps_connecting() {
     );
 }
 
+/// The handshake swap keeps the peer id, and the provisional row never
+/// relayed a tx. A mempool locked during the swap must leave no orphan erase
+/// queued for that id: an orphan the handshaken peer sends next stays parked.
+#[test]
+fn handshake_swap_leaves_no_orphan_erase_queued() {
+    use crate::Admit;
+    use rbitcoin_net::tx_relay::{MempoolHub, TxOrigin};
+    use rbitcoin_net::NetAddr;
+
+    let (store_dir, mp_dir) = (crate::tx_relay::tmp(), crate::tx_relay::tmp());
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store_dir).unwrap();
+    let mp = MempoolHub::open(&mp_dir, Arc::new(q)).unwrap();
+    mp.set_relay_enabled(true);
+    let hub = PeerHub::new();
+    hub.attach_mempool(&mp);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 8333);
+    let net = NetAddr::Ip(addr);
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let connecting =
+        hub.register_connecting_net(addr, net, bind, false, PeerConnType::OutboundFullRelay);
+    let counters = connecting.open_socket().counters();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    // Hold `rbtc-off-pool` so a queued erase cannot run before the orphan parks.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = rt.spawn(rbitcoin_net::reactor::off_pool(move || {
+        started_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    }));
+    started_rx.recv().unwrap();
+
+    let writing = mp.lock_write();
+    let swap_hub = Arc::clone(&hub);
+    let peer = rt
+        .block_on(rt.spawn(async move {
+            swap_hub.register_handshaken_net(
+                &connecting,
+                PeerEndpoint {
+                    addr,
+                    net,
+                    addrbind: NetAddr::from_socket(bind),
+                },
+                &ver("/a/"),
+                PeerConnType::OutboundFullRelay,
+                counters,
+            )
+        }))
+        .expect("handshake task")
+        .expect("endpoint is not banned");
+    drop(writing);
+    let err = mp
+        .admit_from(
+            &crate::tx_relay::parked_orphan_tx(),
+            TxOrigin::Relay(Some(peer.id)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
+        "{err}"
+    );
+    release_tx.send(()).unwrap();
+    rt.block_on(held).expect("off-pool hold");
+    rt.block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(mp.orphan_count(), 1);
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
 fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::net_totals::NetBytes {
     rbitcoin_net::net_totals::NetBytes { recv, sent }
 }

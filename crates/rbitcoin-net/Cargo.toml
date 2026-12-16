@@ -65,5 +65,9 @@ path = "tests/listener_fd.rs"
 name = "sh_rebuild_read_errors"
 path = "tests/sh_rebuild_read_errors.rs"
 
+[[test]]
+name = "source_cap"
+path = "tests/source_cap.rs"
+
 [lints]
 workspace = true
