@@ -262,8 +262,14 @@ impl TemplateManager {
     }
 
     async fn run_loop(self: Arc<Self>) {
+        // Maximum silence between broadcast MiningJob frames before forcing a
+        // same-tip ntime refresh (matches sl-server's 25s watchdog cadence).
+        const KEEPALIVE_TEMPLATE_INTERVAL: Duration = Duration::from_secs(25);
         // Build the initial template immediately if a tip is already present.
-        let _ = self.rebuild_if_needed(true).await;
+        let mut last_broadcast = Instant::now();
+        if matches!(self.rebuild_if_needed(true).await, Ok(Some(_))) {
+            last_broadcast = Instant::now();
+        }
 
         let mut tip_rx = self.settings.chain.subscribe_tips();
         let mut interval = tokio::time::interval(self.settings.template_interval);
@@ -275,7 +281,9 @@ impl TemplateManager {
                 res = tip_rx.recv() => {
                     match res {
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = self.rebuild_if_needed(true).await;
+                            if matches!(self.rebuild_if_needed(true).await, Ok(Some(_))) {
+                                last_broadcast = Instant::now();
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -286,10 +294,15 @@ impl TemplateManager {
                         tokio::time::sleep(wait).await;
                     }
                     last_need_rebuild = Instant::now();
-                    let _ = self.rebuild_if_needed(false).await;
+                    if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
+                        last_broadcast = Instant::now();
+                    }
                 }
                 _ = interval.tick() => {
-                    let _ = self.rebuild_if_needed(false).await;
+                    let keepalive = last_broadcast.elapsed() >= KEEPALIVE_TEMPLATE_INTERVAL;
+                    if matches!(self.rebuild_if_needed(keepalive).await, Ok(Some(_))) {
+                        last_broadcast = Instant::now();
+                    }
                 }
             }
         }
