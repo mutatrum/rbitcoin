@@ -60,8 +60,7 @@ pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
 /// Fixed coinbase `scriptSig` bytes reserved before `templateGraffiti` and
 /// `minerGraffiti`: BIP 34 height push (up to 6B) + sigop shield (3B) +
 /// `minerExtranonce` (16B).
-const FIXED_SCRIPTSIG_OVERHEAD: usize =
-    6 + OPEN_MODE_SIGOP_SHIELD.len() + MAX_MINER_EXTRANONCE_LEN;
+const FIXED_SCRIPTSIG_OVERHEAD: usize = 6 + OPEN_MODE_SIGOP_SHIELD.len() + MAX_MINER_EXTRANONCE_LEN;
 
 /// Maximum miner graffiti byte budget that fits within the 100-byte coinbase
 /// `scriptSig` limit alongside `template_graffiti_len` bytes of server graffiti.
@@ -524,13 +523,15 @@ async fn bind_unix_checked(
     path: &std::path::Path,
     mode: u32,
 ) -> io::Result<(tokio::net::UnixListener, (u64, u64), Option<u32>)> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
         }
-    }
+        _ => std::path::Path::new("."),
+    };
 
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -546,14 +547,44 @@ async fn bind_unix_checked(
         Err(e) => return Err(e),
     }
 
-    let listener = tokio::net::UnixListener::bind(path)?;
-    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-        let _ = std::fs::remove_file(path);
-        return Err(e);
-    }
+    let listener = if mode & 0o077 == 0 {
+        // Owner-only mode: bind directly so the full `sun_path` length stays
+        // available and concurrent binds fail atomically with `AddrInUse`.
+        // `required_uid` enforced on accept closes the bind-to-chmod window.
+        let listener = tokio::net::UnixListener::bind(path)?;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        listener
+    } else {
+        // Non-owner-only mode (e.g. 0o660): bind inside a private 0o700 sibling
+        // directory, apply final permissions, then publish via `hard_link` so no
+        // peer can connect during a bind-to-chmod window and a racing listener
+        // at `path` is never overwritten (fails atomically with `AlreadyExists`).
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let tmp_dir = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".sl.{pid}.{seq}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let tmp_sock = tmp_dir.join("s");
+        let bind_res = (|| -> io::Result<tokio::net::UnixListener> {
+            let listener = tokio::net::UnixListener::bind(&tmp_sock)?;
+            std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(mode))?;
+            std::fs::hard_link(&tmp_sock, path)?;
+            Ok(listener)
+        })();
+        let _ = std::fs::remove_file(&tmp_sock);
+        let _ = std::fs::remove_dir(&tmp_dir);
+        bind_res?
+    };
     let meta = std::fs::symlink_metadata(path)?;
-    // When owner-only mode is requested, also enforce owner UID on accepted
-    // peers so connections queued between bind() and chmod() cannot bypass it.
     let required_uid = (mode & 0o077 == 0).then_some(meta.uid());
     Ok((listener, (meta.dev(), meta.ino()), required_uid))
 }

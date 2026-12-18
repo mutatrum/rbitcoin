@@ -368,6 +368,17 @@ impl TemplateManager {
             return Ok(None);
         };
 
+        // Discard obsolete builds if the tip advanced while encoding or awaiting
+        // the blocking worker.
+        if self
+            .settings
+            .chain
+            .tip_hash()
+            .is_some_and(|h| h.to_byte_array() != job.prev_hash)
+        {
+            return Ok(None);
+        }
+
         // Commit the allocated job_id (wrap skipping 0).
         let next = if job.job_id == u32::MAX {
             1

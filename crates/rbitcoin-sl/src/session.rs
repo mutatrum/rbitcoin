@@ -28,7 +28,7 @@ use stratum_local::{
     MAX_USER_AGENT_LEN, MAX_USER_IDENTITY_LEN, WITNESS_SCALE_FACTOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Consensus ceiling on block sigops cost (BIP 141).
 const MAX_BLOCK_SIGOPS_COST: u64 = 80_000;
@@ -42,12 +42,22 @@ const MAX_VALIDATED_SHAPES: usize = 64;
 /// Cached verdict for a `(prev_hash, scripts_hash)` payout shape.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShapeVerdict {
-    Pending,
+    /// In-flight proposal check tagged with a per-session generation token so a
+    /// stale completion after cache eviction cannot alter a replacement entry.
+    Pending(u64),
     Valid,
     Invalid,
 }
 
 type ShapeCache = Arc<Mutex<HashMap<([u8; 32], [u8; 32]), ShapeVerdict>>>;
+
+/// Completion payload sent from a tracked `accept_block_async` task back to the
+/// originating session loop so job delivery is never blocked on chain acceptance.
+struct PendingBlockOutcome {
+    share_id: u8,
+    job_id: u32,
+    block_found: bool,
+}
 
 /// Shared server context passed into each client session.
 pub struct SessionContext {
@@ -203,12 +213,15 @@ where
         send_set_target(&mut stream, target_id, &target_le, ctx.write_timeout).await?;
     }
 
+    let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
     let mut session_state = ShareSessionState {
         session_id,
         lease,
         vardiff,
         duplicates: DuplicateShareFilter::new(MAX_DUPLICATE_GEN),
         validated_shapes: Arc::new(Mutex::new(HashMap::new())),
+        next_shape_token: 1,
+        accept_tx,
     };
 
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -266,6 +279,18 @@ where
                 write_frame_timeout(&mut writer, &job.wire_frame, ctx.write_timeout).await?;
                 last_sent_job_id = Some(job.job_id);
             }
+            Some(outcome) = accept_rx.recv() => {
+                send_share_response(
+                    &mut writer,
+                    outcome.share_id,
+                    outcome.job_id,
+                    ShareStatus::Accepted,
+                    outcome.block_found,
+                    "",
+                    ctx.write_timeout,
+                )
+                .await?;
+            }
             _ = drought_tick.tick() => {
                 // Only step down active miners (declared nominal > 0 or previously submitted a share)
                 // so passive observers do not receive unsolicited SetTarget frames.
@@ -302,6 +327,8 @@ struct ShareSessionState {
     vardiff: Vardiff,
     duplicates: DuplicateShareFilter,
     validated_shapes: ShapeCache,
+    next_shape_token: u64,
+    accept_tx: mpsc::UnboundedSender<PendingBlockOutcome>,
 }
 
 fn parse_register(req: &RegisterRequest<'_>) -> (String, String, u64) {
@@ -430,25 +457,27 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     // canonical `version` and `ntime` so header-specific failures (`bad-version`,
     // `bad-diffbits`) never poison the payout-shape cache.
     let shape_key = (job.prev_hash, validated.scripts_hash);
-    let shape_verdict = {
+    let shape_lookup = {
         let mut shapes = st
             .validated_shapes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match shapes.get(&shape_key).copied() {
-            Some(v) => Some(v),
+            Some(v) => Ok(v),
             None => {
                 if shapes.len() >= MAX_VALIDATED_SHAPES {
                     shapes.clear();
                 }
-                shapes.insert(shape_key, ShapeVerdict::Pending);
-                None
+                let token = st.next_shape_token;
+                st.next_shape_token = st.next_shape_token.wrapping_add(1);
+                shapes.insert(shape_key, ShapeVerdict::Pending(token));
+                Err(token)
             }
         }
     };
     // Advisory ShapeCache rejections must never drop a winning block solution;
     // Layer 6b always submits shares that meet the network target to ChainHub.
-    if shape_verdict == Some(ShapeVerdict::Invalid) && !validated.meets_network {
+    if shape_lookup == Ok(ShapeVerdict::Invalid) && !validated.meets_network {
         ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
         return send_share_response(
             writer,
@@ -461,7 +490,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
         )
         .await;
     }
-    if shape_verdict.is_none() {
+    if let Err(pending_token) = shape_lookup {
         if let Ok(permit) = Arc::clone(&ctx.proposal_sem).try_acquire_owned() {
             let mut proposal_header = validated.header;
             proposal_header.version = block::Version::from_consensus(job.version as i32);
@@ -503,7 +532,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                 let mut map = shapes
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map.get(&shape_key) == Some(&ShapeVerdict::Pending) {
+                if map.get(&shape_key) == Some(&ShapeVerdict::Pending(pending_token)) {
                     match verdict {
                         Some(v) => {
                             map.insert(shape_key, v);
@@ -522,10 +551,32 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                 .validated_shapes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.get(&shape_key) == Some(&ShapeVerdict::Pending) {
+            if map.get(&shape_key) == Some(&ShapeVerdict::Pending(pending_token)) {
                 map.remove(&shape_key);
             }
         }
+    }
+
+    // Recheck the live tip before crediting a non-winning share so a tip change
+    // during validation returns `stale-prevhash`. Winning shares still proceed
+    // to Layer 6b so ChainHub's accept lane decides their outcome.
+    if !validated.meets_network
+        && ctx
+            .chain
+            .tip_hash()
+            .is_some_and(|h| h.to_byte_array() != job.prev_hash)
+    {
+        ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
+        return send_share_response(
+            writer,
+            share.share_id,
+            share.job_id,
+            ShareStatus::Stale,
+            false,
+            "stale-prevhash",
+            ctx.write_timeout,
+        )
+        .await;
     }
 
     // Record accepted share hash in two-generation duplicate filter.
@@ -535,18 +586,48 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     ctx.templates
         .report_coinbase_weight_need(st.session_id, share.coinbase_weight_need);
 
+    // Count accepted share once at arrival so winning shares are still counted
+    // if the client disconnects while block acceptance is pending.
+    ctx.stats.shares_accepted.fetch_add(1, Ordering::Relaxed);
+
     // Layer 6b: If network target is met, submit the block to ChainHub on a
     // tracked task so SlHandle::shutdown drains already-queued accepts before
-    // the node checkpoints and flushes the store.
-    let mut block_found = false;
+    // the node checkpoints and flushes the store. The outcome is delivered back
+    // to the session loop via `accept_tx` so job delivery stays active.
     if validated.meets_network {
         let block = build_block(&validated.header, &validated.coinbase, &job);
         let hash = block.block_hash();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let height = job.height;
+        let share_id = share.share_id;
+        let job_id = share.job_id;
         let chain = Arc::clone(&ctx.chain);
+        let stats = Arc::clone(&ctx.stats);
+        let outcome_tx = st.accept_tx.clone();
         let accept_handle = tokio::spawn(async move {
-            let res = chain.accept_block_async(block).await;
-            let _ = tx.send(res);
+            let block_found = match chain.accept_block_async(block).await {
+                Ok(outcome @ rbitcoin_net::chain::AcceptOutcome::Accepted { .. }) => {
+                    stats.blocks_found.fetch_add(1, Ordering::Relaxed);
+                    rbitcoin_log::info!("sl: block found height={height} hash={hash}: {outcome:?}");
+                    true
+                }
+                Ok(outcome) => {
+                    rbitcoin_log::info!(
+                        "sl: block candidate height={height} hash={hash} already known/weaker: {outcome:?}"
+                    );
+                    false
+                }
+                Err(err) => {
+                    rbitcoin_log::warn!(
+                        "sl: block candidate height={height} hash={hash} rejected: {err}"
+                    );
+                    false
+                }
+            };
+            let _ = outcome_tx.send(PendingBlockOutcome {
+                share_id,
+                job_id,
+                block_found,
+            });
         });
         {
             let mut pending = ctx
@@ -556,43 +637,27 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
             pending.retain(|h| !h.is_finished());
             pending.push(accept_handle);
         }
-        match rx.await {
-            Ok(Ok(outcome @ rbitcoin_net::chain::AcceptOutcome::Accepted { .. })) => {
-                block_found = true;
-                ctx.stats.blocks_found.fetch_add(1, Ordering::Relaxed);
-                rbitcoin_log::info!(
-                    "sl: block found height={} hash={hash}: {outcome:?}",
-                    job.height
-                );
-            }
-            Ok(Ok(outcome)) => {
-                rbitcoin_log::info!(
-                    "sl: block candidate height={} hash={hash} already known/weaker: {outcome:?}",
-                    job.height
-                );
-            }
-            Ok(Err(err)) => {
-                rbitcoin_log::warn!(
-                    "sl: block candidate height={} hash={hash} rejected: {err}",
-                    job.height
-                );
-            }
-            Err(_) => {
-                rbitcoin_log::warn!(
-                    "sl: block candidate height={} hash={hash} accept task dropped",
-                    job.height
-                );
-            }
+        // Record in vardiff at arrival time so acceptance latency cannot skew
+        // share-rate accounting or clamp against a stale network target.
+        let net_target = ctx
+            .templates
+            .latest_job()
+            .map_or(job.network_target_le, |j| j.network_target_le);
+        if let Some((tid, target_le)) = st
+            .vardiff
+            .record_share_with_hash(&validated.header_hash_le, &net_target)
+        {
+            send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
         }
+        return Ok(());
     }
 
-    ctx.stats.shares_accepted.fetch_add(1, Ordering::Relaxed);
     send_share_response(
         writer,
         share.share_id,
         share.job_id,
         ShareStatus::Accepted,
-        block_found,
+        false,
         "",
         ctx.write_timeout,
     )

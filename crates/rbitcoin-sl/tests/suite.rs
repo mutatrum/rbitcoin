@@ -391,6 +391,7 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
 #[tokio::test]
 async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     let tc = regtest_chain("sl-need-lower", 1);
+    let template_interval = Duration::from_secs(2);
     let mgr = TemplateManager::new(
         TemplateSettings {
             chain: Arc::clone(&tc.chain),
@@ -399,7 +400,7 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
             graffiti_budget: 16,
             version_rolling_mask: rbitcoin_sl::DEFAULT_VERSION_ROLLING_MASK,
             fee_delta: 1_000,
-            template_interval: Duration::from_secs(2),
+            template_interval,
             stale_job_retention: Duration::from_secs(120),
             max_coinbase_weight: 80_000,
         },
@@ -412,6 +413,7 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
         .await
         .expect("initial job timeout")
         .unwrap();
+    let initial_at = tokio::time::Instant::now();
 
     // A need under the 4000 WU floor must not trigger a rebuild.
     mgr.report_coinbase_weight_need(1, 2_000);
@@ -433,8 +435,15 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     assert_ne!(raised.job_id, initial.job_id);
 
     // Wait past NEED_REBUILD_COOLDOWN (250 ms) so a mistaken notify on lower
-    // would fire immediately rather than being masked by the cooldown.
+    // would fire immediately rather than being masked by the cooldown, then
+    // ensure we are not right before a scheduled template_interval tick.
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let until_tick = template_interval.saturating_sub(Duration::from_nanos(
+        (initial_at.elapsed().as_nanos() % template_interval.as_nanos()) as u64,
+    ));
+    if until_tick < Duration::from_millis(700) {
+        tokio::time::sleep(until_tick + Duration::from_millis(50)).await;
+    }
 
     // Lowering recomputes fleet_max immediately without immediate notify,
     // then publishes on the scheduled interval.
