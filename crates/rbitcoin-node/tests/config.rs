@@ -52,6 +52,33 @@ fn check_blocks_apply_kv_zero_is_all() {
 }
 
 #[test]
+fn max_tip_age_rejects_a_negative_and_keeps_zero() {
+    let mut c = NodeConfig::default();
+    let err = c.apply_kv("max_tip_age", "-1").unwrap_err();
+    assert!(err.to_string().contains("max_tip_age"), "{err}");
+    assert_eq!(c.max_tip_age_secs, None);
+    assert_eq!(c.apply_kv("max_tip_age", "0").unwrap(), ConfApply::Applied);
+    assert_eq!(c.max_tip_age_secs, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_datadir_cold_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp();
+    let cold = root.join("cold");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::set_permissions(&cold, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = root.join("data");
+    let mut c = NodeConfig::default().with_datadir(&data);
+    c.apply_kv("datadir_cold", cold.to_str().unwrap()).unwrap();
+    c.ensure_datadir().unwrap();
+    let mode = std::fs::metadata(&cold).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn prefillcompact_cli_conf_default_on() {
     let mut c = NodeConfig::default();
     assert!(c.prefill_compact);
@@ -1354,6 +1381,48 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
+}
+
+/// `--peer-mempool-sync` asks only `--connect` and `--trust-peer` peers, so
+/// the node warns at startup when the flag is on and neither is set.
+#[test]
+fn peer_mempool_sync_without_a_connect_peer_asks_nobody() {
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "flag off");
+    cfg.peer_mempool_sync = true;
+    assert!(cfg.peer_mempool_sync_asks_nobody(), "no connect peer");
+    cfg.listen.connect.push("192.0.2.1:8333".parse().unwrap());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect address");
+    cfg.listen.connect.clear();
+    cfg.listen.connect_dns.push("peer.example:8333".into());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect hostname");
+    let mut trust = NodeConfig::default().with_datadir(tmp());
+    trust.peer_mempool_sync = true;
+    trust.trust_peer_host = Some("peer.example:8333".into());
+    trust.seal_trust_peer().unwrap();
+    assert!(!trust.peer_mempool_sync_asks_nobody(), "trust-peer");
+}
+
+/// `--trust-peer` becomes the one `--connect` target, by address or by name.
+/// The peer table knows a `--connect` session from that list, which is how a
+/// trusted peer gets the `--peer-mempool-sync` request.
+#[test]
+fn seal_trust_peer_makes_the_trusted_peer_the_connect_target() {
+    let addr: rbitcoin_net::NetAddr = "192.0.2.1:8333".parse().unwrap();
+    let mut by_addr = NodeConfig::default().with_datadir(tmp());
+    by_addr.trust_peer = Some(addr);
+    by_addr.seal_trust_peer().unwrap();
+    assert_eq!(by_addr.listen.connect, vec![addr]);
+    assert!(by_addr.listen.connect_dns.is_empty());
+
+    let mut by_name = NodeConfig::default().with_datadir(tmp());
+    by_name.trust_peer_host = Some("peer.example:8333".into());
+    by_name.seal_trust_peer().unwrap();
+    assert!(by_name.listen.connect.is_empty());
+    assert_eq!(
+        by_name.listen.connect_dns,
+        vec!["peer.example:8333".to_string()]
+    );
 }
 
 /// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last

@@ -2,20 +2,30 @@ use rbitcoin_log::progress::Snapshot;
 use rbitcoin_node::health::metrics::*;
 use std::time::{Duration, SystemTime};
 
-fn rpc_ctx(hub: &std::sync::Arc<rbitcoin_net::ChainHub>) -> rbitcoin_rpc::methods::RpcContext {
-    rbitcoin_rpc::methods::RpcContext {
+fn rpc_ctx(
+    hub: &std::sync::Arc<rbitcoin_net::ChainHub>,
+) -> (
+    rbitcoin_store::testutil::TempDir,
+    rbitcoin_rpc::methods::RpcContext,
+) {
+    let mp_dir = rbitcoin_store::testutil::TempDir::labeled("metrics-mp").unwrap();
+    let mp = rbitcoin_net::MempoolHub::open_with_weight(
+        mp_dir.path(),
+        std::sync::Arc::clone(&hub.query),
+        300_000_000,
+    )
+    .unwrap();
+    let ctx = rbitcoin_rpc::methods::RpcContext {
         query: std::sync::Arc::clone(&hub.query),
-        chain: Some(std::sync::Arc::clone(hub)),
-        mempool: None,
+        chain: std::sync::Arc::clone(hub),
+        mempool: mp,
         network: rbitcoin_primitives::Network::Regtest,
         start: std::time::Instant::now(),
         stop: rbitcoin_rpc::methods::StopFlag::new(false),
-        connections: Default::default(),
-        initial_block_download: Default::default(),
         subversion: String::new(),
         regtest: None,
-        peers: None,
-        addrman: None,
+        peers: rbitcoin_net::PeerHub::new(),
+        addrman: std::sync::Arc::new(std::sync::Mutex::new(rbitcoin_net::AddrMan::default())),
         logpath: String::new(),
         alert_notify: None,
         alert_fired: Default::default(),
@@ -23,7 +33,8 @@ fn rpc_ctx(hub: &std::sync::Arc<rbitcoin_net::ChainHub>) -> rbitcoin_rpc::method
         package_dialect: false,
         client_version: 190_000,
         active: Default::default(),
-    }
+    };
+    (mp_dir, ctx)
 }
 
 /// Drive a request-task future from a `spawn_blocking` thread.
@@ -32,7 +43,7 @@ fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
 }
 
 fn assert_rpc_headers(hub: &std::sync::Arc<rbitcoin_net::ChainHub>, blocks: u32, headers: u32) {
-    let ctx = rpc_ctx(hub);
+    let (_mp_dir, ctx) = rpc_ctx(hub);
     let info = rbitcoin_rpc::methods::dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
     assert_eq!(info["blocks"], blocks);
     assert_eq!(info["headers"], headers);
@@ -179,8 +190,9 @@ async fn ibd_header_height_survives_resume() {
         rbitcoin_consensus::grind_regtest_pow(&mut rejected.header);
         let rejected_hash = rejected.block_hash();
         assert!(!hub.knows_header(&rejected_hash));
+        let (_mp_dir, rpc) = rpc_ctx(&hub);
         let submitted = block_on(rbitcoin_rpc::methods::dispatch_tip_connect(
-            &Arc::new(rpc_ctx(&hub)),
+            &Arc::new(rpc),
             "submitblock",
             vec![serde_json::json!(
                 bitcoin::consensus::encode::serialize_hex(&rejected)
@@ -296,8 +308,8 @@ fn byte_metrics_equal_getnettotals_across_a_disconnect() {
     let peers = rbitcoin_net::PeerHub::new();
     let status = NodeStatus::new(rbitcoin_primitives::Network::Regtest, false);
     status.peers.set(Arc::clone(&peers)).ok().unwrap();
-    let mut ctx = rpc_ctx(&hub);
-    ctx.peers = Some(Arc::clone(&peers));
+    let (_mp_dir, mut ctx) = rpc_ctx(&hub);
+    ctx.peers = Arc::clone(&peers);
     let both = || {
         let rpc = rbitcoin_rpc::methods::dispatch(&ctx, "getnettotals", vec![]).unwrap();
         let text = render(&status);

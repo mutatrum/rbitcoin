@@ -1019,6 +1019,10 @@ pub struct ChainHub {
     /// Tip recency seconds. Default 24h.
     pub max_tip_age_secs: AtomicU64,
     pub prefill_compact: AtomicBool,
+    /// See [`Self::set_peer_mempool_sync`].
+    peer_mempool_sync: AtomicBool,
+    /// See [`Self::set_peer_mempool_max_mb`].
+    peer_mempool_max_mb: AtomicU64,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
     ibd_tip_readers: std::sync::OnceLock<ArcSwap<IbdTipGate>>,
@@ -1246,6 +1250,8 @@ impl ChainHub {
             mining: MiningKnobs::new(),
             max_tip_age_secs: AtomicU64::new(DEFAULT_MAX_TIP_AGE_SECS),
             prefill_compact: AtomicBool::new(false),
+            peer_mempool_sync: AtomicBool::new(false),
+            peer_mempool_max_mb: AtomicU64::new(crate::mempool_sync::CORE_DEFAULT_MAX_MEMPOOL_MB),
             rpc_wait_tip_idle: AtomicBool::new(false),
             ibd_tip_readers: Default::default(),
             script_phase: AtomicBool::new(false),
@@ -1356,6 +1362,31 @@ impl ChainHub {
 
     pub fn prefill_compact(&self) -> bool {
         self.prefill_compact.load(Ordering::Relaxed)
+    }
+
+    /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
+    /// that relays transactions, after tx relay turns on and again after a
+    /// relay pause (`--peer-mempool-sync`). Off by default: Core
+    /// disconnects a requester that has neither the `mempool` permission
+    /// nor our `NODE_BLOOM`.
+    pub fn set_peer_mempool_sync(&self, on: bool) {
+        self.peer_mempool_sync.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn peer_mempool_sync(&self) -> bool {
+        self.peer_mempool_sync.load(Ordering::Relaxed)
+    }
+
+    /// The peers' `-maxmempool` in MB (`--peer-mempool-max-mb`). It sets how
+    /// many entries of a `mempool` reply one session keeps waiting
+    /// (`mempool_sync::backlog_cap`).
+    pub fn set_peer_mempool_max_mb(&self, mb: u64) {
+        self.peer_mempool_max_mb.store(mb, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn peer_mempool_backlog_cap(&self) -> usize {
+        crate::mempool_sync::backlog_cap(self.peer_mempool_max_mb.load(Ordering::Relaxed))
     }
 
     /// Wait for the entire tip-accept lane on tip reads. Off by default.
@@ -2613,13 +2644,14 @@ impl ChainHub {
     /// `CheckBlock`, and `ContextualCheckBlock` against the block's parent,
     /// whether that parent is on the active chain, held, or a stored side
     /// header. Inputs and scripts wait for the branch to connect. A parent
-    /// with no header, or past the stored height walk, is left to connect.
-    pub fn check_block_on_parent(&self, block: &Block) -> Result<(), NetError> {
+    /// with no header, or past the stored height walk, is left to connect:
+    /// `Ok(false)` means no rule ran, not even the merkle root.
+    pub fn check_block_on_parent(&self, block: &Block) -> Result<bool, NetError> {
         let prev = block.header.prev_blockhash;
         let (Some(parent), Some(parent_h)) =
             (self.header_of(&prev), self.stored_header_height(&prev))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let none = HashMap::new();
         self.header_sync_contextual(&block.header, &none)?;
@@ -2629,7 +2661,9 @@ impl ChainHub {
             Height(parent_h.saturating_add(1)),
             self.milestone,
         );
-        rbitcoin_consensus::block::check_block_on_parent(block, &ctx, mtp).map_err(NetError::Rules)
+        rbitcoin_consensus::block::check_block_on_parent(block, &ctx, mtp)
+            .map_err(NetError::Rules)?;
+        Ok(true)
     }
 
     #[doc(hidden)]
@@ -5753,7 +5787,7 @@ pub fn header_work_bits(bits: u32) -> Work {
 
 /// [`ChainHub::check_block_proposal`] on explicit inputs, for a caller that
 /// holds a [`Query`] but no live hub.
-pub fn check_block_proposal_with(
+fn check_block_proposal_with(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,

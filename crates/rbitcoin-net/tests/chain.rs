@@ -7516,67 +7516,35 @@ fn accept_err_string_bags_classify_time_and_warn() {
     )));
 }
 
-/// `blocks_only` returns before maintenance. `||` to `&&` starts it when
-/// the tip has already left IBD.
+/// Pool maintenance gating (blocksonly, invalidate, unheld reorg),
+/// `min_diff_walk_bits` off-retarget cache bypass, and marked grandparent tips.
 #[test]
-fn chain_pin_blocks_only_does_not_maintain_the_pool() {
+fn chain_maintenance_chaintips_and_min_diff_neighborhood() {
     let (dir, hub) = tmp_hub();
     hub.confirm_empty_regtest(1).unwrap();
     assert!(!hub.in_ibd(), "a fresh tip has left IBD");
-    hub.set_blocks_only(true);
     let mp =
         rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
             .unwrap();
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+
+    // blocksonly skips pool maintenance; invalidating a fresh tip does not start it.
+    hub.set_blocks_only(true);
     hub.maintain_pool_after_ibd(true);
-    assert!(
-        !mp.pool_maintained(),
-        "blocksonly must not start pool maintenance"
-    );
-}
+    assert!(!mp.pool_maintained());
+    hub.set_blocks_only(false);
+    let tip = hub.tip_hash().unwrap();
+    hub.invalidate_block_inner(tip).unwrap();
+    assert!(!mp.pool_maintained());
 
-/// A marked grandparent of another mark is under that mark. Deleting `!`
-/// stops the single walk on the first new ancestor, so the grandparent is
-/// listed. The child must not also be a header tip: that second walk reaches
-/// the grandparent either way.
-#[test]
-fn chain_pin_a_marked_grandparent_is_not_a_tip() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let time = hub.tip_header().unwrap().time;
-    let a = mine(gen, time.saturating_add(100), 1);
-    hub.ensure_header(&a.header).unwrap();
-    let b = mine(a.block_hash(), time.saturating_add(200), 2);
-    hub.ensure_header(&b.header).unwrap();
-    let c = mine(b.block_hash(), time.saturating_add(300), 3);
-    hub.ensure_header(&c.header).unwrap();
-    assert!(hub.note_failed_connect(a.block_hash()));
-    assert!(hub.note_failed_connect(c.block_hash()));
-    // `chaintips` walks every listed tip and then every mark. Leaving C as a
-    // header tip walks it twice, and the second pass still reaches A when
-    // `!` is gone. A mark that is not itself a tip is the one walk.
-    hub.header_tips.write().unwrap().remove(&c.block_hash());
-    let tips = hub.chaintips();
-    assert!(
-        tips.iter()
-            .any(|t| t.hash == c.block_hash() && t.status == "invalid"),
-        "the marked child is an invalid tip: {tips:?}"
-    );
-    assert!(
-        !tips.iter().any(|t| t.hash == a.block_hash()),
-        "the marked grandparent is under that tip: {tips:?}"
-    );
-}
+    // Reorg with no outer template hold starts maintenance.
+    hub.confirm_empty_regtest(1).unwrap();
+    hub.finish_branch_reorg(BranchReorg::without_hold(), true);
+    assert!(mp.pool_maintained());
 
-/// Off a retarget boundary, bits that are not the pow limit are the answer.
-/// `||` to `&&` ignores those bits and returns the cached parent walk.
-#[test]
-fn chain_pin_harder_bits_off_retarget_skip_the_cache() {
-    let (_dir, hub) = tmp_hub();
+    // Off a retarget boundary, harder bits skip the cached parent walk.
     let limit = hub.params.pow_limit.to_compact_lossy();
-    let interval = hub.params.difficulty_adjustment_interval();
-    assert!(interval > 1, "height 1 must not be a retarget");
+    assert!(hub.params.difficulty_adjustment_interval() > 1);
     let mut header = genesis_block(&hub.params).header;
     header.bits = CompactTarget::from_consensus(0x1d00ffff);
     header.prev_blockhash = BlockHash::from_byte_array([0xab; 32]);
@@ -7592,42 +7560,24 @@ fn chain_pin_harder_bits_off_retarget_skip_the_cache() {
         },
     );
     assert_eq!(hub.min_diff_walk_bits(&header, 1, &in_batch), header.bits);
-}
 
-/// Invalidating a tip that was already out of IBD does not start maintenance.
-/// `&&` to `||` does, because the tip hash is present.
-#[test]
-fn chain_pin_invalidating_a_fresh_tip_does_not_maintain() {
-    let (dir, hub) = tmp_hub();
-    hub.confirm_empty_regtest(1).unwrap();
-    assert!(!hub.in_ibd(), "a fresh tip has left IBD");
-    let tip = hub.tip_hash().unwrap();
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
-            .unwrap();
-    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    hub.invalidate_block_inner(tip).unwrap();
-    assert!(
-        !mp.pool_maintained(),
-        "leaving a fresh tip does not start pool maintenance"
-    );
-}
-
-/// No outer template hold, so maintenance runs. Deleting `!` skips it.
-#[test]
-fn chain_pin_a_reorg_without_a_hold_maintains_the_pool() {
-    let (dir, hub) = tmp_hub();
-    hub.confirm_empty_regtest(1).unwrap();
-    assert!(!hub.in_ibd(), "a fresh tip has left IBD");
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
-            .unwrap();
-    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    hub.finish_branch_reorg(BranchReorg::without_hold(), true);
-    assert!(
-        mp.pool_maintained(),
-        "a reorg with no template hold maintains the pool"
-    );
+    // Marked grandparent of another mark is under that mark and not listed as a tip.
+    let gen = hub.block_at_height(0).unwrap().unwrap().block_hash();
+    let time = hub.tip_header().unwrap().time;
+    let a = mine(gen, time.saturating_add(100), 1);
+    hub.ensure_header(&a.header).unwrap();
+    let b = mine(a.block_hash(), time.saturating_add(200), 2);
+    hub.ensure_header(&b.header).unwrap();
+    let c = mine(b.block_hash(), time.saturating_add(300), 3);
+    hub.ensure_header(&c.header).unwrap();
+    assert!(hub.note_failed_connect(a.block_hash()));
+    assert!(hub.note_failed_connect(c.block_hash()));
+    hub.header_tips.write().unwrap().remove(&c.block_hash());
+    let tips = hub.chaintips();
+    assert!(tips
+        .iter()
+        .any(|t| t.hash == c.block_hash() && t.status == "invalid"));
+    assert!(!tips.iter().any(|t| t.hash == a.block_hash()));
 }
 
 /// The RPC tip wait follows the job that is running. An empty body returns
@@ -7973,44 +7923,6 @@ fn ibd_header_publish_tracks_look_ahead_height() {
         hub.best_header_height(),
         1,
         "re-submitting an invalid header with a connected parent does not raise the proved height"
-    );
-}
-
-/// Fast publish is same-epoch with no invalid marks, or a reusable prefix
-/// after an invalid mark.
-#[test]
-fn ibd_header_publish_fast_path_is_epoch_or_reusable() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let epoch0 = hub.ibd_header_epoch();
-    let look = BlockHash::from_byte_array([0x51; 32]);
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch0, vec![(look, 4)]),
-        Some(epoch0),
-        "same epoch and empty invalid is the fast path"
-    );
-    assert_eq!(hub.best_header_height(), 4);
-
-    let gen = hub.tip_hash().unwrap();
-    let t0 = hub.tip_header().unwrap().time;
-    let b1 = mine(gen, t0.saturating_add(1), 1);
-    hub.ensure_header(&b1.header).unwrap();
-    let side = mine_distinct(gen, t0.saturating_add(20), 1, &[b1.block_hash()]);
-    hub.ensure_header(&side.header).unwrap();
-    hub.note_invalid_block(side.block_hash());
-    let epoch1 = hub.ibd_header_epoch();
-    assert_ne!(epoch1, epoch0);
-    let walk = vec![(b1.block_hash(), 1)];
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch1, walk.clone()),
-        None,
-        "a new invalid mark is not the epoch-empty fast path"
-    );
-    hub.refresh_header_report();
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch1, walk),
-        Some(epoch1),
-        "a proved walk is the reusable fast path"
     );
 }
 

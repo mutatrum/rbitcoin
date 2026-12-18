@@ -1,5 +1,8 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::scripthash::unlink::{HeadWord, HEAD_NONE};
+use rbitcoin_store::scripthash::{script_hash, ScriptHashRecord, ScriptHashTable};
+use rbitcoin_store::scripthash_layout::ShHeadValue;
 use rbitcoin_store::scripthash_pages::*;
 use rbitcoin_store::scripthash_slabs::encode_fk_delta_stream_into;
 
@@ -491,4 +494,113 @@ fn split_last_chunk_keeps_an_exact_extent_page() {
     let mut one = vec![(0, small.len())];
     split_last_chunk_for_extent(&small, &mut one);
     assert_eq!(one, vec![(0, 2)]);
+}
+
+/// One-byte fills already pin `used + add > STREAM_MAX`. A step of 128 is two
+/// uleb bytes, so the first chunk ends on the byte bound. Reading `fks[i]`
+/// instead of `fks[i - 1]` stores a zero delta and the bound moves.
+#[test]
+fn chunk_ranges_two_byte_deltas_split_on_the_byte_bound() {
+    let fks: Vec<Fk> = (1..=2045).map(|i| Fk(i * 128)).collect();
+    let chunks = sh_page_chunk_ranges(&fks).unwrap();
+    assert_eq!(chunks[0], (0, 2044));
+    let mut one = vec![(0usize, fks.len())];
+    split_last_chunk_for_extent(&fks, &mut one);
+    assert_eq!(one[0], (0, 2036));
+}
+
+fn five_slab(
+    tag: u8,
+) -> (
+    rbitcoin_store::testutil::TempDir,
+    ScriptHashTable,
+    [u8; 32],
+    u64,
+) {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-slab").expect("temp dir");
+    let table = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[tag]);
+    let recs: Vec<_> = (1..=5u64)
+        .map(|tx| ScriptHashRecord::from_fk(sh, Fk(tx)))
+        .collect();
+    table.put_create_batch_append(&recs).unwrap();
+    let off = match table.head_value(&sh).unwrap() {
+        Some(ShHeadValue::Slab { off, .. }) => off,
+        other => panic!("five creates must be a slab, got {other:?}"),
+    };
+    (dir, table, sh, off)
+}
+
+/// An undo word tagged none does not write a head. The match's leftover
+/// arm is a bad tag, so a none word must take its own arm.
+#[test]
+fn head_none_undo_word_restores_nothing() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-undo").expect("temp dir");
+    let table = ScriptHashTable::create_tiny(&dir).unwrap();
+    table
+        .restore_head_word(&HeadWord {
+            tag: HEAD_NONE,
+            index: 0,
+            off: 0,
+            old: [0; 8],
+        })
+        .unwrap();
+}
+
+/// Dropping every create on a slab returns that slab. The next insert of
+/// the same key is stored at the freed offset, so the body does not grow.
+#[test]
+fn slab_unlink_reuses_the_freed_offset() {
+    let (_dir, table, sh, off) = five_slab(0x41);
+    let home = table.key_home(&sh).unwrap();
+    let len = table.body_for(&sh, home).logical_len();
+    let fks: Vec<_> = (1..=5).map(Fk).collect();
+    assert!(table.unlink_creates(&sh, &fks).unwrap());
+    assert!(table.entries(&sh).unwrap().is_empty());
+    let recs: Vec<_> = (1..=5u64)
+        .map(|tx| ScriptHashRecord::from_fk(sh, Fk(tx)))
+        .collect();
+    table.put_create_batch_append(&recs).unwrap();
+    match table.head_value(&sh).unwrap() {
+        Some(ShHeadValue::Slab { off: again, .. }) => {
+            assert_eq!(again, off, "the next slab is not the freed page");
+        }
+        other => panic!("expected the freed slab, got {other:?}"),
+    }
+    assert_eq!(table.body_for(&sh, home).logical_len(), len);
+    assert_eq!(table.entries(&sh).unwrap().len(), 5);
+}
+
+/// A free that fails after the empty head is written stays queued. The
+/// retry puts the slab back, and the next insert uses that same offset.
+#[test]
+fn failed_slab_free_stays_queued_until_the_retry() {
+    let (_dir, table, sh, off) = five_slab(0x42);
+    let home = table.key_home(&sh).unwrap();
+    let len = table.body_for(&sh, home).logical_len();
+    let fks: Vec<_> = (1..=5).map(Fk).collect();
+    ScriptHashTable::fail_next_deferred_free();
+    let err = table.unlink_creates(&sh, &fks).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("deferred free")),
+        "{err:?}"
+    );
+    assert!(
+        table.deferred_empty(&sh),
+        "the failed free dropped the queued slab"
+    );
+    table.commit_deferred_empty_heads().unwrap();
+    assert!(!table.deferred_empty(&sh));
+    assert!(table.entries(&sh).unwrap().is_empty());
+    let recs: Vec<_> = (1..=5u64)
+        .map(|tx| ScriptHashRecord::from_fk(sh, Fk(tx)))
+        .collect();
+    table.put_create_batch_append(&recs).unwrap();
+    match table.head_value(&sh).unwrap() {
+        Some(ShHeadValue::Slab { off: again, .. }) => {
+            assert_eq!(again, off, "the retry did not free the slab");
+        }
+        other => panic!("expected the freed slab, got {other:?}"),
+    }
+    assert_eq!(table.body_for(&sh, home).logical_len(), len);
 }

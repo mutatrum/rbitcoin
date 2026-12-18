@@ -1856,7 +1856,7 @@ async fn remaining_routes_fixture() {
 
     // No mempool, no estimate. Regtest returns an empty map so a client can
     // apply its own fallback. It must not invent a sat/vB.
-    let (st, body) = http_get(addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(addr, "/fee-estimates").await;
     assert_eq!(st, 200, "{body}");
     let estimates: Value = serde_json::from_str(&body).expect("fee-estimates json");
     assert_eq!(
@@ -1864,14 +1864,22 @@ async fn remaining_routes_fixture() {
         json!({}),
         "an empty estimator must not invent a target: {body}"
     );
+    // electrs sends every 200 here, `{}` included, with TTL_SHORT.
+    assert_eq!(
+        header_value(&raw, "cache-control").as_deref(),
+        Some("public, max-age=10"),
+        "{raw}"
+    );
 
     let main_cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Bitcoin);
     let main_handle = run_esplora(main_cfg, Arc::clone(&q), None)
         .await
         .expect("mainnet listen");
-    let (st, body) = http_get(main_handle.local_addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(main_handle.local_addr, "/fee-estimates").await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("fee estimates unavailable"), "{body}");
+    // The mainnet 503 sends no `Cache-Control`.
+    assert_eq!(header_value(&raw, "cache-control"), None, "{raw}");
 
     // mempool.space's tiers are its backend's /api/v1 surface, not Esplora's.
     for path in ["/fees/recommended", "/v1/fees/recommended"] {
@@ -2367,6 +2375,56 @@ fn heavy_json_reply_encode_waits_for_a_script_worker() {
             }
         }
     };
+    assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
+}
+
+/// Poll `fut` once with a no-op waker.
+fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.poll(&mut cx)
+}
+
+/// A `/utxo` body under 4 KiB, here the empty array, encodes on the
+/// handler's thread: it finishes while every script worker is held.
+#[test]
+fn light_utxo_body_encodes_without_a_script_worker() {
+    let (_dir, q) = temp_query("esplora-utxo-light");
+    let body = rbitcoin_esplora::tx_json::utxo_list_body(&q, Vec::new()).expect("body");
+    let _hold = ScriptHold::all();
+    let resp = json_body_reply(body);
+    let mut pending = Box::pin(ensure_json(resp));
+    let std::task::Poll::Ready(ready) = poll_once(pending.as_mut()) else {
+        panic!("a light /utxo body waited for a script worker");
+    };
+    assert_eq!(ready.status(), StatusCode::OK);
+    let mut bytes = Box::pin(axum::body::to_bytes(ready.into_body(), usize::MAX));
+    let std::task::Poll::Ready(bytes) = poll_once(bytes.as_mut()) else {
+        panic!("a light /utxo body is not in the response");
+    };
+    assert_eq!(bytes.expect("utxo body").as_ref(), b"[]");
+}
+
+/// A self-serializing body at 4 KiB does not encode until a script worker
+/// is free, and then encodes whole.
+#[test]
+fn heavy_body_reply_encode_waits_for_a_script_worker() {
+    let body = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN - 2);
+    let hold = ScriptHold::all();
+    let resp = json_body_reply(body.clone());
+    let mut pending = Box::pin(ensure_json(resp));
+    assert!(
+        poll_once(pending.as_mut()).is_pending(),
+        "a body at 4 KiB encoded while script workers were held"
+    );
+    drop(hold);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let ready = rt.block_on(pending);
+    assert_eq!(ready.status(), StatusCode::OK);
+    let bytes = rt
+        .block_on(axum::body::to_bytes(ready.into_body(), usize::MAX))
+        .expect("heavy body");
     assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
 }
 

@@ -152,6 +152,20 @@ fn slab_doubles_below_64_mib() {
     );
 }
 
+/// At 64 MiB the next byte leaves the doubling loop. The added room is the
+/// 256 MiB headroom, rounded up to a 64 MiB step: six steps, 384 MiB.
+#[test]
+fn slab_past_64_mib_adds_the_256_mib_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("grow-past-64").unwrap();
+    let path = dir.path().join("table");
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let sixty_four = 64 * 1024 * 1024u64;
+    f.ensure_capacity_grow(sixty_four).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), sixty_four);
+    f.ensure_capacity_grow(sixty_four + 1).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), 384 * 1024 * 1024);
+}
+
 #[test]
 fn advise_dont_need_is_best_effort() {
     static N: AtomicU64 = AtomicU64::new(0);

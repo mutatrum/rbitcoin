@@ -742,3 +742,66 @@ fn create_loc_stage_rejects_a_txout_gap() {
         .unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
 }
+
+/// A planned window whose file was cut to the header is a short read.
+/// `pread_windows` sends that short result through `pread_exact`.
+#[test]
+fn create_loc_pin_short_window_pread_is_unexpected_eof() {
+    let dir = TempDir::labeled("create-loc-short-pread").unwrap();
+    let loc = CreateLoc::create(dir.path()).unwrap();
+    loc.append(&chain(&[1], &[16])).unwrap();
+    let mut plan = loc.plan_range_batch(&[Fk(1)]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(loc.loc.path())
+        .unwrap();
+    file.set_len(FILE_HEADER_LEN as u64).unwrap();
+    let err = loc
+        .pread_windows(&mut IoCtx::none(), &mut plan)
+        .unwrap_err();
+    assert_eq!(err.into_io().kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+/// `extract_pairs_no_ovf` resumes at a cursor. A job whose slot is behind
+/// that cursor is left empty. The job in the current chunk is decoded.
+#[test]
+fn create_loc_pin_skips_a_job_behind_the_cursor() {
+    let n = 16;
+    let mut buf = vec![0u8; n * 2];
+    for i in 0..n {
+        buf[i * 2] = 1;
+        buf[i * 2 + 1] = 1;
+    }
+    let win = LocWinRead {
+        job_lo: 0,
+        job_hi: 2,
+        win_first: 1,
+        n,
+        tx0: 0,
+        sp0: 0,
+        buf,
+    };
+    let jobs = [(0usize, 1u64), (1, 9)];
+    let mut out = [None, None];
+    let resumed = extract_pairs_no_ovf(
+        &win,
+        &jobs,
+        &mut out,
+        ExtractAt {
+            i: 8,
+            j: 0,
+            tx: 100,
+            sp: 200,
+        },
+    );
+    assert!(resumed.is_ok());
+    assert!(out[0].is_none(), "a job behind the cursor stays empty");
+    assert_eq!(
+        out[1],
+        Some(CreateLocPair {
+            txout: (100, IDX_STRIDE),
+            spent: (200, IDX_STRIDE),
+            n_out: 1,
+        })
+    );
+}

@@ -307,6 +307,19 @@ fn put_rolls_mid_batch_when_the_next_start_passes_u32() {
     assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
     assert_eq!(t.filter(Height(3)).unwrap().unwrap().0, vec![3u8; 6]);
     assert_eq!(t.next_height(), Height(4));
+    // Height 1 is the last slot of segment 0. The next height is segment 1.
+    assert_eq!(
+        t.filters(Height(1), Height(2)).unwrap().unwrap(),
+        vec![(vec![1u8; 4], slot(1)), (vec![2u8; 5], slot(2))]
+    );
+    t.truncate_through(Some(Height(2))).unwrap();
+    assert_eq!(t.next_height(), Height(3));
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+    assert!(
+        BlockFilterTable::seg_dirs(&dir).body_path(1).is_file(),
+        "height 2 lives in the rolled segment"
+    );
 }
 
 #[test]
@@ -998,7 +1011,7 @@ fn block_filter_short_meta_and_truncate_keep() {
     fs::write(&meta, &raw).unwrap();
     assert!(matches!(
         BlockFilterTable::open(dir.path()),
-        Err(StoreError::Corrupt(_))
+        Err(StoreError::Corrupt(m)) if m == "blockfilter.idx/meta short"
     ));
 }
 
@@ -1012,6 +1025,38 @@ fn poke_slot(dir: &Path, slot_ix: u64, field_at: u64, v: u32) {
 }
 
 const PAST_BODY: u32 = 16 << 20;
+
+/// The next record may start at offset `u32::MAX`. That offset still fits
+/// in a slot, so the put stays in the open segment.
+#[test]
+fn a_record_that_starts_at_u32_max_stays_in_the_open_segment() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 0);
+    drop(t);
+    let end = u32::MAX;
+    let len = end - FILE_HEADER_LEN as u32;
+    let dirs = BlockFilterTable::seg_dirs(&dir);
+    let mut raw = fs::read(dirs.idx_path(0)).unwrap();
+    raw[FILE_HEADER_LEN + 4..FILE_HEADER_LEN + 8].copy_from_slice(&len.to_le_bytes());
+    fs::write(dirs.idx_path(0), &raw).unwrap();
+    let body = dirs.body_path(0);
+    set_file_hwm(&body, u64::from(end));
+    // The four filter bytes sit at `u32::MAX`. Room past that logical end
+    // keeps the write off the slab grow that would fill this hole.
+    let f = fs::OpenOptions::new().write(true).open(&body).unwrap();
+    f.set_len(u64::from(end) + (1 << 20)).unwrap();
+    drop(f);
+
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    put_range(&t, 1, 1);
+    assert!(
+        !dirs.body_path(1).exists(),
+        "a start at u32::MAX has not passed the offset limit"
+    );
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+}
 
 /// A damaged `off` below the newest rows is a `Corrupt` read, not a panic
 /// or a span sized from it (issue 2364).

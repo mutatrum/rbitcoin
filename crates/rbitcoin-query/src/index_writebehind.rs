@@ -839,10 +839,8 @@ pub fn io_loop(
         let target = query.index_target();
         live.observe(query, target, true, true);
         if let Some(t) = target {
-            if !trim.is_done() {
-                if next_needed(query).is_some_and(|n| n > t) {
-                    trim.step(|| query.trim_side_indexes_prealloc(true));
-                }
+            if !trim.is_done() && next_needed(query).is_some_and(|n| n > t) {
+                trim.step(|| query.trim_side_indexes_prealloc(true));
             }
         }
         if let (Some(t), Some(f)) = (target, query.filter_index_next()) {

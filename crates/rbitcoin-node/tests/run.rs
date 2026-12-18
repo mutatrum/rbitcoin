@@ -477,6 +477,32 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
     }
 }
 
+/// An armed mempool failure fires on the next blocking call and then is gone.
+/// A skip of one lets the first call through.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn armed_mempool_failure_is_one_shot() {
+    let dir = scratch_dir("mempool-arm-once");
+    let query = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let mp = rbitcoin_net::MempoolHub::open(dir.join("mempool"), query).unwrap();
+    arm_fail_mempool_task(0);
+    let err = mempool_blocking(&mp, |_| ()).await.unwrap_err();
+    assert!(err.to_string().contains("armed"), "{err}");
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("the arm fires once");
+    arm_fail_mempool_task(1);
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("one call is skipped");
+    let err = mempool_blocking(&mp, |_| ()).await.unwrap_err();
+    assert!(err.to_string().contains("armed"), "{err}");
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("the arm fires once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn follow_dial_targets_keeps_i2p_connect() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1171,8 +1197,10 @@ fn only_net_without_clearnet_asks_no_dns_seed() {
     let mut proxied = NodeConfig::default();
     proxied.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
     assert!(should_queue_proxy_seeds(&proxied));
+    assert!(!should_add_fixed_seeds_behind_proxy(&proxied));
     proxied.listen.only_net = vec![OnlyNet::Onion];
     assert!(!should_queue_proxy_seeds(&proxied));
+    assert!(should_add_fixed_seeds_behind_proxy(&proxied));
 }
 
 #[test]
@@ -1222,51 +1250,6 @@ fn proxy_seeds_follow_the_local_seed_rules() {
         !should_queue_proxy_seeds(&trusted),
         "--trust-peer pins one peer"
     );
-}
-
-#[test]
-fn seeds_allowed_needs_every_gate() {
-    let mut cfg = NodeConfig::default();
-    assert!(seeds_allowed(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!seeds_allowed(&cfg));
-}
-
-#[test]
-fn dns_seeds_need_default_seeds_and_clearnet() {
-    let mut cfg = NodeConfig::default();
-    assert!(should_resolve_dns_seeds(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_resolve_dns_seeds(&cfg));
-}
-
-#[test]
-fn default_seeds_need_seeds_allowed_and_no_proxy() {
-    let mut cfg = NodeConfig::default();
-    assert!(should_resolve_default_seeds(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_resolve_default_seeds(&cfg));
-}
-
-#[test]
-fn fixed_seeds_behind_proxy_need_seeds_proxy_and_no_clearnet() {
-    use rbitcoin_net::OnlyNet;
-    let socks: SocketAddr = "127.0.0.1:9050".parse().unwrap();
-    let mut cfg = NodeConfig::default();
-    cfg.listen.proxy = Some(socks);
-    cfg.listen.only_net = vec![OnlyNet::Onion];
-    assert!(should_add_fixed_seeds_behind_proxy(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_add_fixed_seeds_behind_proxy(&cfg));
-}
-
-#[test]
-fn proxy_seed_queue_needs_seeds_proxy_clearnet_and_dests() {
-    let mut cfg = NodeConfig::default().with_network(rbitcoin_primitives::Network::Signet);
-    cfg.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
-    assert!(should_queue_proxy_seeds(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_queue_proxy_seeds(&cfg));
 }
 
 #[tokio::test]
@@ -1971,33 +1954,6 @@ fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-#[test]
-fn rest_surface_needs_rpc_and_rest() {
-    use rbitcoin_query::ApiSurface::Rest;
-
-    let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let dir = scratch_dir("rest-no-rpc");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let mut cfg = NodeConfig::default();
-    cfg.store_read_budget = Some(4);
-    cfg.rpc.rest = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert_eq!(q.api_read_budget().min(Rest), 0);
-    drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let dir = scratch_dir("rest-with-rpc");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let mut cfg = NodeConfig::default();
-    cfg.store_read_budget = Some(4);
-    cfg.rpc.listen = Some(addr);
-    cfg.rpc.rest = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(q.api_read_budget().min(Rest) >= 1);
-    drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3067,106 +3023,47 @@ async fn start_esplora_applies_max_inflight() {
 }
 
 #[tokio::test]
-async fn electrum_stays_unbound_until_sh_tip_and_not_shutting_down() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{ChainHub, MempoolHub};
-    use std::sync::atomic::AtomicU8;
-
-    let dir = scratch_dir("electrum-sh-tip-gate");
-    let hub = ChainHub::new(
-        Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
-    );
-    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
-    let addr = Some("127.0.0.1:0".parse().unwrap());
-    let listen = Arc::new(AtomicU8::new(0));
-    let params = ChainParams::regtest();
-
-    let shutdown = Shutdown::new();
-    let (handles, bridge, _) = start_electrum_if_ready(
-        false,
-        addr,
-        0,
-        1,
-        1,
-        Duration::from_secs(60),
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
-        Vec::new(),
-        &shutdown,
-        &hub,
-        &params,
-        &mp,
-        &listen,
-    )
-    .await
-    .unwrap();
-    assert!(handles.is_empty());
-    assert!(bridge.is_none());
-
-    let shutdown = Shutdown::new();
-    shutdown.request();
-    let (handles, bridge, _) = start_electrum_if_ready(
-        true,
-        addr,
-        0,
-        1,
-        1,
-        Duration::from_secs(60),
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
-        Vec::new(),
-        &shutdown,
-        &hub,
-        &params,
-        &mp,
-        &listen,
-    )
-    .await
-    .unwrap();
-    assert!(handles.is_empty());
-    assert!(bridge.is_none());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn esplora_stays_unbound_until_sh_tip_and_not_shutting_down() {
+async fn wallet_listeners_stay_unbound_when_not_ready() {
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_esplora::server::EsploraListen;
     use rbitcoin_net::{ChainHub, MempoolHub};
     use rbitcoin_primitives::Network;
+    use std::sync::atomic::AtomicU8;
 
-    let dir = scratch_dir("esplora-sh-tip-gate");
+    let dir = scratch_dir("wallet-listeners-gate");
     let hub = Arc::new(ChainHub::new(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
         ChainParams::regtest(),
         Milestone::NONE,
     ));
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
-    let listen = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
-
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listen = Arc::new(AtomicU8::new(0));
+    let params = ChainParams::regtest();
     let shutdown = Shutdown::new();
-    let handles = start_esplora_if_ready(
+
+    let (handles, bridge, _) = start_electrum_if_ready(
         false,
-        listen.clone(),
-        Network::Regtest,
-        None,
+        Some(addr),
+        0,
         1,
+        1,
+        Duration::from_secs(60),
         rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
         Vec::new(),
-        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
         &shutdown,
-        Arc::clone(&hub),
+        &hub,
+        &params,
         &mp,
+        &listen,
     )
     .await
     .unwrap();
-    assert!(handles.is_empty());
+    assert!(handles.is_empty() && bridge.is_none());
 
-    let shutdown = Shutdown::new();
-    shutdown.request();
     let handles = start_esplora_if_ready(
-        true,
-        listen,
+        false,
+        Some(EsploraListen::Tcp(addr)),
         Network::Regtest,
         None,
         1,

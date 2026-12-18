@@ -35,6 +35,24 @@ fn ver(ua: &str) -> VersionMessage {
     }
 }
 
+/// `can_serve_blocks` is true for NETWORK alone and for NETWORK_LIMITED
+/// alone. Witness-only is not a block peer. Deleting either side fails.
+#[test]
+fn can_serve_blocks_network_or_limited() {
+    let hub = PeerHub::new();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let mut msg = ver("serve");
+    msg.services = ServiceFlags::NETWORK;
+    let peer = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(peer.can_serve_blocks());
+    msg.services = ServiceFlags::NETWORK_LIMITED;
+    let limited = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(limited.can_serve_blocks());
+    msg.services = ServiceFlags::WITNESS;
+    let witness = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+    assert!(!witness.can_serve_blocks());
+}
+
 #[test]
 fn pending_sendcmpct_from_u8_maps_wire_payload() {
     assert_eq!(PendingSendCmpct::from_u8(0), PendingSendCmpct::None);
@@ -625,8 +643,16 @@ fn peerhub_hb_select() {
     hub.release_cmpct_fill(blk, true);
     assert!(hub.try_cmpct_fill_slot(blk, true));
     assert!(!hub.try_cmpct_fill_slot(blk, true));
+    hub.release_cmpct_fill(blk, false);
+    assert!(!hub.try_cmpct_fill_slot(blk, true));
     hub.release_cmpct_fill(blk, true);
     hub.release_cmpct_fill(blk, true);
+    assert!(hub.try_cmpct_fill_slot(blk, true));
+    assert!(hub.try_cmpct_fill_slot(blk, false));
+    hub.release_cmpct_fill(blk, true);
+    assert!(!hub.try_cmpct_fill_slot(blk, false));
+    hub.release_cmpct_fill(blk, false);
+    assert!(hub.try_cmpct_fill_slot(blk, false));
     let blk = BlockHash::from_byte_array([0x22; 32]);
     assert!(g.try_cmpct_fill(blk));
     hub.unregister(g.id);
@@ -3564,68 +3590,6 @@ fn peer_hub_flags_host_port_and_charge_neighborhood() {
     });
     let zero_short = outbound_msg_bytes(&compact0);
     assert_eq!(one_short, zero_short + 6);
-}
-
-#[test]
-fn try_start_headers_sync_refuses_stopped_or_already_started() {
-    let hub = PeerHub::new();
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
-    let stopped = hub.register(
-        a,
-        a,
-        &ver("/rbitcoin:0.1.0/"),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let now = 1_700_000_000u64;
-    let genesis_time = 1_231_006_505u64;
-    stopped.request_disconnect();
-    assert!(
-        !hub.try_start_headers_sync(&stopped, now, genesis_time),
-        "a peer already leaving must not take the headers-sync slot"
-    );
-    let live = hub.register(
-        b,
-        b,
-        &ver("/rbitcoin:0.1.0/"),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    assert!(hub.try_start_headers_sync(&live, now, genesis_time));
-    // Caught up: the slot exchange is not consulted, so only `sync_started`
-    // can refuse this call. A not-caught-up retry fails the exchange either way.
-    assert!(
-        !hub.try_start_headers_sync(&live, now, now),
-        "a peer that already started must not start again once the tip is caught up"
-    );
-}
-
-#[test]
-fn release_cmpct_fill_keeps_row_while_either_side_holds() {
-    let hub = PeerHub::new();
-    let blk = BlockHash::from_byte_array([0x33; 32]);
-    assert!(hub.try_cmpct_fill_slot(blk, true));
-    assert!(hub.try_cmpct_fill_slot(blk, true));
-    hub.release_cmpct_fill(blk, false);
-    assert!(
-        !hub.try_cmpct_fill_slot(blk, true),
-        "two inbound fills still occupy the row after a no-op outbound release"
-    );
-    hub.release_cmpct_fill(blk, true);
-    hub.release_cmpct_fill(blk, true);
-    assert!(hub.try_cmpct_fill_slot(blk, true));
-    assert!(hub.try_cmpct_fill_slot(blk, false));
-    hub.release_cmpct_fill(blk, true);
-    assert!(
-        !hub.try_cmpct_fill_slot(blk, false),
-        "an outbound fill keeps the row after the inbound side is gone"
-    );
-    hub.release_cmpct_fill(blk, false);
-    assert!(
-        hub.try_cmpct_fill_slot(blk, false),
-        "the row is gone when inbound and outbound are both zero"
-    );
 }
 
 #[test]

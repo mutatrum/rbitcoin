@@ -356,6 +356,11 @@ fn drop_newer_same_txid_does_not_strand_creates() {
         "creates must not point at the dropped pack"
     );
     assert!(m.get_out(2).is_none());
+    assert!(m.get_out(1).is_some(), "the older pin stays");
+    assert!(
+        !m.is_empty(),
+        "the older pin keeps the window occupied after creates is cleared"
+    );
     m.prune_below_height(Some(91723));
     assert_eq!(m.get_create_fk(&txid), None);
     assert!(m.is_empty(), "no leaked entries after both packs retire");
@@ -543,4 +548,73 @@ fn prune_and_drop_shrink_a_sparse_out_window() {
         let after = m.map_bytes();
         assert!(after < peak / 4, "prune={prune} peak={peak} after={after}");
     }
+}
+
+/// A pin below the live base reuses a dead prefix when that prefix is at
+/// least the gap. Writing past the prefix, or dividing the cursor, lands
+/// the old pins on the wrong ids.
+#[test]
+fn below_base_reuses_a_dead_prefix() {
+    let mut m = InFlight::new();
+    for (h, id) in (1u32..).zip(10u64..=14) {
+        let p = pin(id);
+        m.note_pins([(Fk(id), &p)], Some(h));
+    }
+    m.prune_below_height(Some(3));
+    assert_eq!(m.out_base(), Some(12));
+    let again = pin(10);
+    m.note_pins([(Fk(10), &again)], Some(3));
+    assert_eq!(m.out_base(), Some(10));
+    assert_eq!(m.entry_count(), 4);
+    assert_eq!(
+        m.get_out(10).expect("reused prefix").tx().txid,
+        again.tx().txid
+    );
+    assert!(m.get_out(11).is_none());
+    assert_eq!(m.get_out(12).expect("12").tx().txid, pin(12).tx().txid);
+    assert_eq!(m.get_out(13).expect("13").tx().txid, pin(13).tx().txid);
+    assert_eq!(m.get_out(14).expect("14").tx().txid, pin(14).tx().txid);
+}
+
+/// `map_bytes` adds the txid table, the eviction table, the out-window
+/// slots, each pack's key lists, and one node per tagged height. The out
+/// window stays empty here, so a product in place of any of those adds
+/// drops a live table.
+#[test]
+fn map_bytes_adds_each_live_table() {
+    use rbitcoin_primitives::heap_bytes::{hash_table_bytes, vec_bytes};
+
+    let mut m = InFlight::new();
+    let tid = [0x42u8; 32];
+    let tid2 = [0x43u8; 32];
+    m.note_creates([(tid, Fk(1))], Some(1));
+    m.note_creates([(tid, Fk(2))], Some(2));
+    m.note_creates([(tid2, Fk(3))], Some(1));
+    assert!(
+        m.evictions.capacity() > 0,
+        "an overwrite must allocate the eviction table"
+    );
+    assert!(
+        m.get_out(1).is_none(),
+        "creates-only leaves the out window empty"
+    );
+
+    let keys: u64 = m
+        .by_height
+        .values()
+        .chain(std::iter::once(&m.untagged))
+        .map(|k| vec_bytes(&k.txids) + vec_bytes(&k.out_ids))
+        .sum();
+    assert!(keys > 0, "pack key lists hold the noted txids");
+    let pack_nodes = (m.by_height.len() * std::mem::size_of::<(u32, HeightKeys)>()) as u64;
+    assert!(pack_nodes > 0);
+    let expect = hash_table_bytes::<[u8; 32], Fk>(m.creates.capacity())
+        + hash_table_bytes::<[u8; 32], u32>(m.evictions.capacity())
+        + keys
+        + pack_nodes;
+    assert_eq!(
+        m.map_bytes(),
+        expect,
+        "map bytes are the sum of the live tables"
+    );
 }

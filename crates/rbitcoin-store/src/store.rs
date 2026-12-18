@@ -1027,10 +1027,8 @@ impl Store {
             }
             let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
-                if sorted.binary_search(&txid).is_ok() {
-                    if fence.height_of(Fk(fk)).is_some() {
-                        out.push((txid, Fk(fk)));
-                    }
+                if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
+                    out.push((txid, Fk(fk)));
                 }
             }
             cur = end + 1;
@@ -1041,6 +1039,11 @@ impl Store {
     /// Highest create_fk in a connected fence run (`0` if empty).
     pub fn fence_max_connected_fk(&self) -> u64 {
         self.fence().max_connected_fk()
+    }
+
+    /// Lowest connected height with any create_fk strictly greater than `floor`.
+    pub fn fence_min_height_above_fk(&self, floor: u64) -> Option<u32> {
+        self.fence().min_height_above_fk(floor)
     }
 
     /// Clone of the RAM fence (leftover TipOnly / in-flight prune with drain).
@@ -3061,18 +3064,16 @@ impl Store {
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         step("tx.head snapshot", self.txs.flush_head());
-        if seal_tip {
-            if first.is_none() {
-                match self.trim_prealloc(false) {
-                    Ok(0) => {}
-                    Ok(bytes) => rbitcoin_log::info!(
-                        "store: shutdown flush — prealloc trim released={} B elapsed={:?}",
-                        bytes,
-                        t0.elapsed()
-                    ),
-                    Err(e) => {
-                        rbitcoin_log::warn!("store: shutdown flush — prealloc trim skipped: {e}")
-                    }
+        if seal_tip && first.is_none() {
+            match self.trim_prealloc(false) {
+                Ok(0) => {}
+                Ok(bytes) => rbitcoin_log::info!(
+                    "store: shutdown flush — prealloc trim released={} B elapsed={:?}",
+                    bytes,
+                    t0.elapsed()
+                ),
+                Err(e) => {
+                    rbitcoin_log::warn!("store: shutdown flush — prealloc trim skipped: {e}")
                 }
             }
         }
@@ -3089,9 +3090,7 @@ impl Store {
     pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
         let mut released = 0u64;
         let res = self.trim_prealloc_inner(tighten_slab, &mut released);
-        if res.is_err() {
-            self.invalidate_datadir_bytes_cache();
-        } else if released > 0 {
+        if res.is_err() || released > 0 {
             self.invalidate_datadir_bytes_cache();
         }
         res.map(|()| released)

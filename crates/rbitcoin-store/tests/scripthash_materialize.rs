@@ -740,6 +740,14 @@ fn chunk_ranges_empty_when_last_before_first() {
     assert_eq!(chunk_ranges(1, 10, CLASS_A_CHUNK_FKS), vec![(1, 10)]);
 }
 
+/// A span longer than one chunk keeps every later piece. Stopping when `hi`
+/// merely differs from `last` drops the tail.
+#[test]
+fn chunk_ranges_splits_past_one_chunk() {
+    assert_eq!(chunk_ranges(1, 10, 5), vec![(1, 5), (6, 10)]);
+    assert_eq!(chunk_ranges(1, 11, 5), vec![(1, 5), (6, 10), (11, 11)]);
+}
+
 #[test]
 fn sh_extract_workers_honors_env() {
     assert_eq!(sh_extract_worker_count(Some("4"), 8, 0), 4);
@@ -750,7 +758,13 @@ fn sh_extract_workers_honors_env() {
         rbitcoin_store::sorted_run::workers_for_free_ram(4, free, SH_EXTRACT_WORKER_RAM_BYTES);
     assert_eq!(sh_extract_worker_count(Some("nope"), 4, free), want);
     assert_eq!(sh_extract_worker_count(None, 4, free), want);
-    assert!((1..=256).contains(&sh_extract_workers()));
-    assert!((1..=256).contains(&unsorted_collect_workers()));
-    assert!((1..=256).contains(&unsorted_pack_workers()));
+    let raw = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
+    let live = sh_extract_worker_count(
+        raw.as_deref(),
+        rbitcoin_store::sorted_run::logical_cpus(),
+        rbitcoin_store::sorted_run::mem_available_bytes().unwrap_or(0),
+    );
+    assert_eq!(sh_extract_workers(), live);
+    assert_eq!(unsorted_collect_workers(), live);
+    assert_eq!(unsorted_pack_workers(), live);
 }

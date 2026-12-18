@@ -609,6 +609,8 @@ pub struct LivePeer {
     pub minfeefilter_sat_kvb: AtomicU64,
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
+    /// BIP35 `mempool` sent on this session and the backlog of its reply.
+    pub mempool_sync: crate::mempool_sync::PeerMempoolSync,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
     socket_counters: Mutex<Option<Arc<SocketCounters>>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
@@ -858,29 +860,6 @@ impl LivePeer {
 
     pub fn wtxid_relay(&self) -> bool {
         self.wtxid_relay.load(Ordering::Relaxed)
-    }
-
-    /// Whether the local-address broadcast timer has elapsed (~24h).
-    pub fn take_local_addr_due(&self, now: u64) -> Option<SocketAddr> {
-        const DAY: u64 = 24 * 60 * 60;
-        let hub = self.owner.upgrade()?;
-        // A socket, as v1 ADDR carries it: clearnet only, since a CJDNS
-        // address would re-encode as plain IPv6.
-        let link = self.self_announce_link(&hub);
-        if !link.is_clearnet() {
-            return None;
-        }
-        let sock = link.local_socket(&hub, self.reported_local_ip)?;
-        let prev = self.next_local_addr_send.load(Ordering::Relaxed);
-        if prev != 0 && now < prev {
-            return None;
-        }
-        let next = now.saturating_add(DAY).max(1);
-        self.next_local_addr_send
-            .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
-            .ok()?;
-        self.note_if_reported(&hub, sock);
-        Some(sock)
     }
 
     /// An announce of `sock` is going out. If it is this peer's report, it
@@ -1253,7 +1232,7 @@ impl LivePeer {
     pub fn can_serve_blocks(&self) -> bool {
         let net = ServiceFlags::NETWORK.to_u64();
         let lim = ServiceFlags::NETWORK_LIMITED.to_u64();
-        self.services & (net | lim) != 0
+        self.services & net != 0 || self.services & lim != 0
     }
 
     pub fn note_awaiting_headers(&self) {
@@ -2045,13 +2024,11 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
-    if !map.contains_key(&key) {
+    if !map.contains_key(&key) && map.len() >= cap {
+        map.retain(|_, t| *t > now);
         if map.len() >= cap {
-            map.retain(|_, t| *t > now);
-            if map.len() >= cap {
-                if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
-                    map.remove(&oldest);
-                }
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                map.remove(&oldest);
             }
         }
     }
@@ -2564,10 +2541,6 @@ enum SelfAnnounceLink {
 }
 
 impl SelfAnnounceLink {
-    fn is_clearnet(self) -> bool {
-        matches!(self, Self::Ipv4 | Self::Ipv6)
-    }
-
     /// The listen address this link may announce: a public IP on clearnet
     /// (preferring the link's own IP family before falling back to the other),
     /// an `fc00::/8` address on CJDNS, none on an overlay. On clearnet with
@@ -3149,11 +3122,7 @@ impl PeerHub {
         rows
     }
 
-    pub fn advertise_local_socket(&self) -> Option<SocketAddr> {
-        self.select_local_socket(|_| Some(SocketMatch::Exact))
-    }
-
-    /// [`Self::advertise_local_socket`] for one link network: `fc00::/8` on
+    /// Advertisable local socket for one link network: `fc00::/8` on
     /// CJDNS, or clearnet preferring the peer's IP family before falling back
     /// to the other.
     fn advertise_local_socket_on(&self, net: LocalSocketNet) -> Option<SocketAddr> {
@@ -3579,10 +3548,8 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
-        if *n_in == 0 {
-            if !*has_out {
-                g.remove(&hash);
-            }
+        if *n_in == 0 && !*has_out {
+            g.remove(&hash);
         }
     }
 
@@ -3628,13 +3595,10 @@ impl PeerHub {
     /// A peer already leaving must not take the slot: releasing it lets the
     /// drain take it again, and the session's unregister then finds no row.
     pub fn try_start_headers_sync(&self, peer: &LivePeer, now: u64, best_header_time: u64) -> bool {
-        if peer.stop.load(Ordering::Relaxed) {
-            return false;
-        }
-        if peer.sync_started.load(Ordering::Relaxed) {
-            return false;
-        }
-        if !peer.can_serve_blocks() {
+        if peer.stop.load(Ordering::Relaxed)
+            || peer.sync_started.load(Ordering::Relaxed)
+            || !peer.can_serve_blocks()
+        {
             return false;
         }
         let caught_up = now.saturating_sub(best_header_time) < 24 * 3600;
@@ -4396,6 +4360,7 @@ impl PeerHub {
             last_block_announcement: AtomicU64::new(0),
             minfeefilter_sat_kvb: AtomicU64::new(0),
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
+            mempool_sync: crate::mempool_sync::PeerMempoolSync::default(),
             socket_counters: Mutex::new(None),
             failed_cmpct: Mutex::new(HashSet::new()),
             inflight: Mutex::new(Vec::new()),
@@ -4521,10 +4486,7 @@ impl PeerHub {
     /// Re-advertise BIP133 feefilter after IBD/minrelay change (skip block-relay / forcerelay).
     pub fn queue_feefilter_all(&self, sat_kvb: i64) {
         for s in self.live_peers() {
-            if s.conn_type == PeerConnType::BlockRelay {
-                continue;
-            }
-            if s.session_forcerelay() {
+            if s.conn_type == PeerConnType::BlockRelay || s.session_forcerelay() {
                 continue;
             }
             if let Some(tx) = s.writer() {
@@ -4776,6 +4738,44 @@ impl PeerHub {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .copied()
+    }
+
+    /// Whether this live session is a `--connect` target: a manual connection
+    /// to an address `--connect` names, to the socket a `--connect` hostname
+    /// resolved to last, or (under `--proxy`) to a `--connect` hostname itself. `--trust-peer` is one too, because the node
+    /// config adds the trusted address or name to `--connect`
+    /// (`NodeConfig::seal_trust_peer`). An `addnode` target is not, unless
+    /// `--connect` names it as well.
+    ///
+    /// Never waits on a lock, so a session task may call it: `None` while one
+    /// of the tables is busy, and the caller asks again later.
+    pub(crate) fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
+        if session.conn_type != PeerConnType::Manual {
+            return Some(false);
+        }
+        if try_guard(&self.connect_addrs)?.contains(&session.net) {
+            return Some(true);
+        }
+        let keys: Vec<String> = try_guard(&self.connect_hosts)?
+            .iter()
+            .filter_map(|host| self.host_key(host))
+            .collect();
+        if let crate::NetAddr::Name { id, port } = session.net {
+            // Under `--proxy` the proxy resolves a `--connect` name, so the
+            // session carries the name itself rather than a socket. The
+            // port compares as a number: `peer.example:018444` dials 18444.
+            let host = id.try_host()?;
+            return Some(keys.iter().any(|key| {
+                key.rsplit_once(':').is_some_and(|(key_host, key_port)| {
+                    key_host == host && key_port.parse::<u16>() == Ok(port)
+                })
+            }));
+        }
+        let Some(socket) = session.net.socket_addr() else {
+            return Some(false);
+        };
+        let sockets = try_guard(&self.host_sockets)?;
+        Some(keys.iter().any(|key| sockets.get(key) == Some(&socket)))
     }
 
     /// True when `--trust-peer` is set and this live session is that peer.
@@ -5651,4 +5651,13 @@ pub fn parse_peer_addr_with_port(
         .find(|a| a.is_ipv4())
         .or_else(|| addrs.first().copied())
         .ok_or_else(bad)
+}
+
+/// The guard when the mutex is free (poisoned or not), `None` when it is held.
+fn try_guard<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }

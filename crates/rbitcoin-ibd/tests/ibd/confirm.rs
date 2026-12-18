@@ -414,30 +414,6 @@ fn bh(b: u8) -> BlockHash {
     BlockHash::from_byte_array([b; 32])
 }
 
-/// Contiguous feed claim from `expect`, optional skip of already-confirmed.
-fn claim_feed_run(
-    expect: u32,
-    max: usize,
-    claim_hi: u32,
-    feed_has: impl Fn(u32) -> bool,
-    already_confirmed: impl Fn(u32) -> bool,
-) -> Vec<u32> {
-    let mut run = Vec::with_capacity(max.min(32));
-    let mut h = expect;
-    while run.len() < max && h <= claim_hi {
-        if !feed_has(h) {
-            break;
-        }
-        if already_confirmed(h) {
-            h = h.saturating_add(1);
-            continue;
-        }
-        run.push(h);
-        h = h.saturating_add(1);
-    }
-    run
-}
-
 /// Offline mirror of online pack: prefix length under soft inputs + hard blocks.
 fn pack_confirm_run_len(
     input_counts: &[u32],
@@ -840,24 +816,6 @@ fn pipeline_parents_meter_prep_and_write() {
     assert_eq!(q.content_snap().write_parents, 0);
 }
 
-/// Contiguous claim + skip already-confirmed (pure claim helper).
-#[test]
-fn claim_feed_wave_and_skip_confirmed() {
-    let run = claim_feed_run(101, 32, 200, |h| (101..101 + 40).contains(&h), |_| false);
-    assert_eq!(run.len(), 32);
-    assert_eq!(run[0], 101);
-    assert_eq!(*run.last().unwrap(), 132);
-    let run = claim_feed_run(
-        10,
-        32,
-        200,
-        |h| (10..=50).contains(&h),
-        |h| h == 10 || h == 11,
-    );
-    assert_eq!(run.first().copied(), Some(12));
-    assert_eq!(run.len(), 32);
-}
-
 /// requeue_wire after empty load must clear inflight (Ok(None) leak regression).
 #[test]
 fn requeue_clears_inflight_so_tip_can_retry() {
@@ -1170,15 +1128,6 @@ fn feed_stop_size_snap_and_empty_requeue() {
 }
 
 #[test]
-fn claim_feed_stops_at_gap() {
-    let run = claim_feed_run(5, 10, 100, |h| h == 5 || h == 6 || h == 8, |_| false);
-    // Contiguous only — gap at 7 stops.
-    assert_eq!(run, vec![5, 6]);
-    let empty = claim_feed_run(1, 8, 100, |_| false, |_| false);
-    assert!(empty.is_empty());
-}
-
-#[test]
 fn confirm_queue_depths_content_snap_and_notes() {
     use rbitcoin_ibd::ibd::confirm::ConfirmQueueDepths;
     let q = ConfirmQueueDepths::new();
@@ -1409,24 +1358,6 @@ fn offer_confirm_ready_requires_a_recorded_parent() {
         &shared,
     );
     assert_eq!(n_at_cap, 1, "tip+1 equal to the height cap is offered");
-}
-
-#[test]
-fn claim_feed_skips_inflight_and_confirmed_in_helper() {
-    // Pure claim helper: inflight-like skip is modeled by already_confirmed.
-    // Heights 1..=10 present; skip 1,2,5 → claim 3,4,6,7,8,9,10 (7).
-    let run = claim_feed_run(
-        1,
-        8,
-        100,
-        |h| (1..=10).contains(&h),
-        |h| h == 1 || h == 2 || h == 5,
-    );
-    assert_eq!(run.first().copied(), Some(3));
-    assert!(!run.contains(&5));
-    assert_eq!(run, vec![3, 4, 6, 7, 8, 9, 10]);
-    // Max 0 → empty.
-    assert!(claim_feed_run(1, 0, 100, |_| true, |_| false).is_empty());
 }
 
 /// note_wire stores the hash only and does not replace one already noted.

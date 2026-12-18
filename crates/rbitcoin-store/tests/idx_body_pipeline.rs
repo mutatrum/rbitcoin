@@ -65,6 +65,14 @@ fn group_body_peeks_merges_a_small_hole_inside_the_span_cap() {
     let straddle = group_body_peeks(&[(page - 8, 16), (page + 100, 16)], false);
     assert_eq!(straddle.len(), 1, "two-page straddle");
     assert_eq!(straddle[0].2, vec![0, 1]);
+
+    // min_off is a later page, so a page-start multiply no longer collapses to 0.
+    let big = 200 * 1024;
+    let hole = 4 * 1024;
+    let next = page + big + hole;
+    let later = group_body_peeks(&[(page, big), (next, 80 * 1024)], true);
+    assert!(next + 80 * 1024 - page > BODY_GROUP_MAX_SPAN);
+    assert_eq!(later.len(), 2, "span past 256 KiB from a later page");
 }
 
 #[test]
@@ -193,6 +201,15 @@ fn idx_body_page_group_and_run_cells() {
 #[test]
 fn spend_slot_run_push_joins_only_a_sorted_extending_slot() {
     let page = BODY_OS_PAGE;
+    let mut backward = SpendSlotRun::new();
+    backward.push(2 * page);
+    backward.push(0);
+    assert!(backward.spilled, "a slot two pages earlier closes the run");
+    assert!(
+        !backward.accepts_all(&[page]),
+        "a closed run does not take another slot"
+    );
+
     let mut join = SpendSlotRun::new();
     join.push(page);
     join.push(page + 100);
@@ -772,6 +789,114 @@ fn a_reused_bounce_never_fills_a_window_past_a_short_read() {
         vec![0u8; PEEK_LEN],
         "stale bounce bytes reached a window past EOF"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn poison_peek(id: u64) -> IdxBodyJob {
+    IdxBodyJob {
+        id,
+        range: None,
+        body: vec![0xA5; PEEK_LEN],
+        ok: true,
+        need_vouts: Vec::new(),
+        n_out: 0,
+    }
+}
+
+/// An armed pread fails before any byte. The store error keeps that errno.
+#[test]
+fn a_failed_body_pread_reports_enospc() {
+    let (dir, t, base) = peek_body_file();
+    let mut jobs = vec![poison_peek(1)];
+    jobs[0].ok = false;
+    let dests = vec![PeekDest {
+        job: 0,
+        off: base,
+        dest: 0,
+        len: PEEK_LEN,
+    }];
+    let fd = t.body.body_read_fd();
+    rbitcoin_store::io_handle::arm_fail_preads(fd, 1);
+    let err = pread_grouped_peeks(
+        &mut jobs,
+        &dests,
+        fd,
+        t.body.body_file_path(),
+        rbitcoin_store::io_backend::ReadIoBackend::Pread,
+        true,
+        false,
+    )
+    .expect_err("armed pread");
+    assert_eq!(err.into_io().raw_os_error(), Some(libc::ENOSPC));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Extend wave passes `mark_ok` false. A short singleton must not stay ok.
+#[test]
+fn a_short_singleton_extend_stays_not_ok() {
+    let (dir, t, _) = peek_body_file();
+    let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
+    let mut jobs = vec![poison_peek(1)];
+    let dests = vec![PeekDest {
+        job: 0,
+        off: file_len - 32,
+        dest: 0,
+        len: PEEK_LEN,
+    }];
+    let io = pread_grouped_peeks(
+        &mut jobs,
+        &dests,
+        t.body.body_read_fd(),
+        t.body.body_file_path(),
+        rbitcoin_store::io_backend::ReadIoBackend::Pread,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(io.sqe_n, 1);
+    assert!(!jobs[0].ok, "a short extend read completed");
+    assert_eq!(
+        &jobs[0].body[32..],
+        &[0xA5; PEEK_LEN - 32],
+        "bytes past the short read"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Same extend flag on a merged short read. The window past EOF stays unread.
+#[test]
+fn a_short_merged_extend_leaves_the_past_eof_window_unread() {
+    let (dir, t, _) = peek_body_file();
+    let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
+    let offs = [file_len - 200, file_len - 32];
+    let mut jobs = vec![poison_peek(1), poison_peek(2)];
+    let dests: Vec<_> = offs
+        .iter()
+        .enumerate()
+        .map(|(job, off)| PeekDest {
+            job,
+            off: *off,
+            dest: 0,
+            len: PEEK_LEN,
+        })
+        .collect();
+    let io = pread_grouped_peeks(
+        &mut jobs,
+        &dests,
+        t.body.body_read_fd(),
+        t.body.body_file_path(),
+        rbitcoin_store::io_backend::ReadIoBackend::Pread,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(io.sqe_n, 1, "one merged read");
+    let file = std::fs::read(t.body.body_file_path()).unwrap();
+    let at = offs[0] as usize;
+    assert_eq!(jobs[0].body, file[at..at + PEEK_LEN]);
+    assert!(jobs[0].ok);
+    assert!(!jobs[1].ok, "a window past EOF read as ok");
+    assert_eq!(jobs[1].body, vec![0xA5; PEEK_LEN]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

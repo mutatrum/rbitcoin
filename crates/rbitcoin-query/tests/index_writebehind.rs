@@ -688,6 +688,136 @@ fn startup_repair_reports_only_the_indexes_it_seals() {
     assert_eq!(fin, [("blockfilter build", 1, total, total)]);
 }
 
+/// The watermark is still on the recorded drop, including when the tip is
+/// that same height. Follow stays off until the watermark passes the tip.
+#[test]
+fn prune_gate_refuses_a_tweak_watermark_on_the_drop() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-eq");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&q, 0);
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!tweak_follow_for(&q));
+    let err = prepare_live_indexes_limited(&q, 0).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+
+    let (_dir, ahead) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-above");
+    ahead.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&ahead, 2);
+    ahead.set_pruneheight(Some(Height(0))).unwrap();
+    let err = prepare_live_indexes_limited(&ahead, 2).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+}
+
+/// Commit basic filters for heights `0..=end` so the filter watermark can
+/// sit next to the tip without sealing tweaks.
+fn commit_filters_through(q: &Query, end: u32) {
+    let mut start = 0;
+    while start <= end {
+        let window_end = end.min(start + WINDOW_HEIGHTS - 1);
+        let window = read_window(q, start, window_end).unwrap();
+        let built: Vec<_> = (0..window.blocks.len())
+            .map(|i| {
+                let filter = q.basic_filter_from_window(&window, i).unwrap();
+                (filter, window.blocks[i].header_fk)
+            })
+            .collect();
+        let n = q.commit_window_filters(start, &built).unwrap();
+        assert_eq!(n as u32, window_end - start + 1);
+        start = window_end + 1;
+    }
+}
+
+fn spend_outputs(
+    create_fk: Fk,
+    coinbase_txid: [u8; 32],
+    vout0: u32,
+    n: u32,
+) -> Vec<rbitcoin_query::TxApply> {
+    (0..n)
+        .map(|i| {
+            let vout = vout0 + i;
+            let mut txid = [0u8; 32];
+            txid[0..4].copy_from_slice(&vout.to_le_bytes());
+            txid[31] = 0x5e;
+            tx_apply(
+                txid,
+                vec![rbitcoin_store::InputRecord {
+                    prev_txid: coinbase_txid,
+                    parent: rbitcoin_store::InputParent::Prevout { create_fk, vout },
+                    sequence: u32::MAX,
+                    script_sig: vec![],
+                    witness: vec![],
+                }],
+                vec![rbitcoin_store::OutputRecord::unspent(1, vec![0x00])],
+            )
+        })
+        .collect()
+}
+
+/// The height cap is not the only stop. Five blocks of 10_000 spends fill
+/// [`WINDOW_TXS`], so the next height stays out of the window.
+#[test]
+fn plan_window_stops_when_the_tx_count_fills() {
+    use rbitcoin_query::testutil::FixtureChain;
+    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-txcap");
+    let mut coinbase_txid = [0u8; 32];
+    coinbase_txid[31] = 0xcb;
+    let outputs = (0..50_001)
+        .map(|_| rbitcoin_store::OutputRecord::unspent(1, vec![0x51]))
+        .collect();
+    let header = header_rec(0, Fk::NULL, None);
+    let fund = tx_apply(
+        coinbase_txid,
+        vec![rbitcoin_store::InputRecord::coinbase(
+            u32::MAX,
+            vec![0x01],
+            vec![],
+        )],
+        outputs,
+    );
+    let prev_fk = q.connect_block(Height(0), &header, &[fund]).unwrap();
+    let mut prev_hash = header.hash;
+    let mut prev_fk = prev_fk;
+    let create_fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let mut vout = 0u32;
+    for h in 1..=6 {
+        let n = if h < 6 { 10_000 } else { 1 };
+        let txs = spend_outputs(create_fk, coinbase_txid, vout, n);
+        vout += n;
+        let header = header_rec(h, prev_fk, Some(prev_hash));
+        prev_fk = q.connect_block(Height(h), &header, &txs).unwrap();
+        prev_hash = header.hash;
+    }
+    assert_eq!(plan_window(&q, 0, 6).unwrap(), 5);
+}
+
+/// Neighborhood of startup repair: the watermark sits on the predicted drop,
+/// and that drop is below the tip. The journey seals a watermark that is
+/// still under the drop. Equality still seals through the drop, and tweaks
+/// stop there while filters finish at the tip.
+#[test]
+fn startup_seals_tweaks_through_an_equal_drop() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-drop-eq");
+    q.set_prune_seqsigwit(true).unwrap();
+    let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
+    // Wider than the chain, so connect does not drop a witness.
+    q.set_seqsigwit_keep_heights(keep + 3).unwrap();
+    let tip = keep + 1;
+    coinbase_chain(&q, tip);
+    q.set_block_filter_index(true).unwrap();
+    commit_filters_through(&q, tip - 2);
+    q.set_sptweaks_enabled(true, Height(1)).unwrap();
+    // Tip is keep + 1, so this keep's drop is height 1, the same as the watermark.
+    q.set_seqsigwit_keep_heights(keep).unwrap();
+    assert_eq!(q.tweak_index_next(), Some(1));
+    assert_eq!(q.filter_index_next(), Some(tip - 1));
+
+    prepare_live_indexes_limited(&q, 2).unwrap();
+    assert_eq!(q.tweak_index_next(), Some(2), "sealed through the drop");
+    assert_eq!(q.filter_index_next(), Some(tip + 1));
+}
+
 /// The write-behind IO thread registers the stage from the watermark
 /// before it reads; with no CPU worker nothing commits, so it ends where
 /// it began.

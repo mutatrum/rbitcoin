@@ -4260,7 +4260,6 @@ mod accept_mutant_pins {
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-    use rbitcoin_mempool::orphanage::OrphanEntry;
     use std::collections::HashMap;
 
     fn tx_spending(parent: Txid, seed: u8) -> Transaction {
@@ -4364,9 +4363,10 @@ mod accept_mutant_pins {
         assert_eq!(utxos.utxo_view_stamp(), Some(0));
     }
 
-    /// Sub-floor txs enter the extra pool only when they carry a dust anchor.
+    /// A tx under the rolling floor is reconsiderable, with or without a
+    /// dust anchor: its body stays for 1p1c. Any other reason keeps no body.
     #[test]
-    fn min_fee_extra_keeps_only_a_dust_anchor() {
+    fn min_fee_failure_keeps_the_body_for_1p1c() {
         let dust = padded(1, 0);
         let paid = padded(1, 1_000);
         let err = AcceptError::Policy("mempool min fee");
@@ -4374,7 +4374,14 @@ mod accept_mutant_pins {
             ActiveMempool::accept_failure_record(&dust, &err),
             Some(AcceptFailureRecord::Extra)
         );
-        assert_eq!(ActiveMempool::accept_failure_record(&paid, &err), None);
+        assert_eq!(
+            ActiveMempool::accept_failure_record(&paid, &err),
+            Some(AcceptFailureRecord::Extra)
+        );
+        assert_eq!(
+            ActiveMempool::accept_failure_record(&paid, &AcceptError::Policy("mempool full")),
+            None
+        );
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -4474,38 +4481,36 @@ mod accept_mutant_pins {
 
     /// 1p1c looks only at an orphan that waits on this parent alone.
     ///
-    /// This child spends the parent's dust and has not been tried, but it
-    /// still names a second missing parent.
+    /// This child spends the parent's dust and has not been tried, but its
+    /// second input names a parent nobody has, so admission parks it
+    /// missing both.
     #[test]
-    fn an_orphan_missing_two_parents_is_not_the_dust_spender() {
+    fn an_orphan_missing_two_parents_is_not_the_pair_child() {
         let dir = scratch("dust");
         let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
         let mut parent = v3(8);
         parent.output[0].value = Amount::ZERO;
         parent.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+        let unknown = Txid::from_byte_array([0xcd; 32]);
         let mut child = tx_spending(parent.compute_txid(), 9);
         child.version = Version::non_standard(3);
-        let txid = child.compute_txid();
-        let wtxid = child.compute_wtxid();
-        mp.orphanage.by_wtxid.insert(
-            wtxid,
-            OrphanEntry {
-                tx: child,
-                txid,
-                weight: 0,
-                missing: std::collections::BTreeSet::from([
-                    parent.compute_txid(),
-                    Txid::from_byte_array([0xcd; 32]),
-                ]),
-                announcers: std::collections::BTreeSet::new(),
-                arrived_ms: 0,
+        child.input.push(TxIn {
+            previous_output: OutPoint {
+                txid: unknown,
+                vout: 0,
             },
+            ..child.input[0].clone()
+        });
+        let utxos = MapUtxoProvider {
+            map: HashMap::new(),
+        };
+        let err = mp.accept_tx(&child, &utxos, TIP_OK).unwrap_err();
+        let both = std::collections::BTreeSet::from([parent.compute_txid(), unknown]);
+        assert!(
+            matches!(&err, AcceptError::Orphaned { missing, fresh: true, .. } if *missing == both),
+            "{err}"
         );
-        mp.orphanage.by_parent.insert(
-            parent.compute_txid(),
-            std::collections::HashSet::from([wtxid]),
-        );
-        assert!(mp.dust_spender(&parent, 1, |_| false).is_none());
+        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
     }
 }
 

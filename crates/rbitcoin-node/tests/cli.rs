@@ -115,6 +115,8 @@ fn operator_conf_and_argv() {
     let h = operator_usage();
     for flag in [
         "--prefill-compact",
+        "--peer-mempool-sync",
+        "--peer-mempool-max-mb",
         "--limit-cluster-count",
         "--limit-cluster-size",
         "--min-relay-tx-fee",
@@ -514,6 +516,27 @@ fn operator_conf_and_argv() {
         args.extend_from_slice(argv);
         assert_eq!(ready_config(args).prefill_compact, want, "{argv:?}");
     }
+    for (argv, want) in [
+        (&[][..], false),
+        (&["--peer-mempool-sync"], true),
+        (&["--peer-mempool-sync=1"], true),
+        (&["--peer-mempool-sync=0"], false),
+    ] {
+        let mut args = vec!["rbitcoin-node"];
+        args.extend_from_slice(argv);
+        assert_eq!(ready_config(args).peer_mempool_sync, want, "{argv:?}");
+    }
+    let mut sync_conf = NodeConfig::default();
+    sync_conf.apply_kv("peer_mempool_sync", "1").unwrap();
+    assert!(sync_conf.peer_mempool_sync);
+    assert_eq!(sync_conf.peer_mempool_max_mb, 300);
+    sync_conf.apply_kv("peer_mempool_max_mb", "1000").unwrap();
+    assert_eq!(sync_conf.peer_mempool_max_mb, 1000);
+    assert!(sync_conf.apply_kv("peer_mempool_max_mb", "0").is_err());
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--peer-mempool-max-mb", "500"]).peer_mempool_max_mb,
+        500
+    );
     for (arg, stored, window) in [
         ("--check-blocks=6", 6, 6),
         ("--check-blocks=0", 0, 0),
@@ -2537,4 +2560,57 @@ fn help_and_version_to_a_closed_stdout_exit_zero() {
         assert!(out.status.success(), "{args:?}: {:?} {stderr}", out.status);
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
+}
+
+/// Neighborhood of `print_run_err`. A network marker that is too long is an
+/// init failure, and a held datadir lock is a lock failure. Each names itself
+/// as one plain stderr line.
+#[test]
+fn print_run_err_names_startup_failures_on_stderr() {
+    let dir = tmp_datadir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join(rbitcoin_node::run::NETWORK_MARKER);
+    std::fs::write(&marker, vec![b'x'; 65]).unwrap();
+    let init = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.to_str().unwrap(),
+            "--log-level",
+            "error",
+        ])
+        .output()
+        .unwrap();
+    let init_err = String::from_utf8(init.stderr).unwrap();
+    let init_line = format!(
+        "Error: Wrong datadir for network? {} is longer than 64 bytes and is not a network marker",
+        marker.display()
+    );
+    assert!(init_err.lines().any(|line| line == init_line), "{init_err}");
+    assert!(!init.status.success(), "{init_err}");
+
+    let locked_dir = tmp_datadir();
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    let _hold = rbitcoin_node::lock::lock_dir(&locked_dir).unwrap();
+    let locked = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            locked_dir.to_str().unwrap(),
+            "--log-level",
+            "error",
+        ])
+        .output()
+        .unwrap();
+    let locked_err = String::from_utf8(locked.stderr).unwrap();
+    let locked_line = format!("Error: {}", rbitcoin_node::lock::lock_busy_msg(&locked_dir));
+    assert!(
+        locked_err.lines().any(|line| line == locked_line),
+        "{locked_err}"
+    );
+    assert!(!locked.status.success(), "{locked_err}");
 }

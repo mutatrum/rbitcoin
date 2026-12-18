@@ -505,7 +505,7 @@ All networks. Bytes are read as Core `DecodeHexBlk` (also proposal `data`): each
 
 The parent's height comes from the connected chain, a header tip, or a walk of at most 10,000 stored headers. A parent past that walk is treated as before segwit, so the block is left as sent. Then Core `AcceptBlock`'s rules run against the parent, on the active chain or not: `ContextualCheckBlockHeader`, `CheckBlock`, and `ContextualCheckBlock` (finality at the parent's median time and height, BIP34, the witness commitment, weight).
 
-A peer's block gets the same checks before it is held. Then the same `ChainHub::accept_received_block` as a P2P `block` message: tip-extend, or hold by hash + most-work `accept_branch`. A consensus reject is a BIP22 reason string.
+A peer's block gets the same checks before it is held. A block that extends the tip is then sent as `cmpctblock` to peers that sent `sendcmpct` announce=1 and have the parent, before its inputs are read and before connect, as for a P2P block (Core `AcceptBlock` `NewPoWValidBlock`). A block whose parent the checks could not find ran no body rule, so it is neither sent early nor read early: connect checks it. Then the same `ChainHub::accept_received_block` as a P2P `block` message: tip-extend, or hold by hash + most-work `accept_branch`. A consensus reject is a BIP22 reason string.
 
 A local store fault, including one reading the parent or tip header or a spent output, is RPC error `-25` (Core `state.IsError()`). A cancelled connect is `inconclusive`. Neither caches the block as invalid.
 

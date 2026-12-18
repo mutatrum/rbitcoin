@@ -29,6 +29,32 @@ fn set_file_hwm(path: &Path, hwm: u64) {
     f.write_all(&hdr).unwrap();
 }
 
+/// Height 0 is a one-byte `None` ending at `next_start`, so the next put
+/// begins there. `next_start` may sit on `u32::MAX` without filling the hole.
+fn reopen_with_next_start(dir: &Path, next_start: u64) -> SpTweaksTable {
+    let t = SpTweaksTable::create(dir, Height(0)).unwrap();
+    t.put_block(Height(0), &[None]).unwrap();
+    t.flush().unwrap();
+    drop(t);
+    let body = SpTweaksTable::seg_dirs(dir).body_path(0);
+    let idx = SpTweaksTable::seg_dirs(dir).idx_path(0);
+    set_file_hwm(&body, next_start);
+    let at = next_start - 1;
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&body).unwrap();
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(&[0u8]).unwrap();
+    }
+    {
+        let mut raw = fs::read(&idx).unwrap();
+        raw[FILE_HEADER_LEN..FILE_HEADER_LEN + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        fs::write(&idx, &raw).unwrap();
+    }
+    let t = SpTweaksTable::open(dir).unwrap();
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![None]));
+    t
+}
+
 #[test]
 fn put_get_len_tweak_no_txid() {
     let dir = tmp_dir();
@@ -434,6 +460,95 @@ fn truncate_above_and_reopen() {
     assert_eq!(t.origin_height(), Height(0));
     assert_eq!(t.next_height(), Height(1));
     assert_eq!(t.get_block(Height(0), 1).unwrap().unwrap(), vec![Some(a)]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `new_tip - origin + 1` with a nonzero origin. Adding the origin keeps
+/// every slot.
+#[test]
+fn pin_truncate_above_nonzero_origin() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(11)).unwrap();
+    t.put_block(Height(11), &[None]).unwrap();
+    t.put_block(Height(12), &[None]).unwrap();
+    t.truncate_above(Height(11)).unwrap();
+    assert_eq!(t.next_height(), Height(12));
+    assert!(t.get_block(Height(12), 1).unwrap().is_none());
+    assert_eq!(t.get_block(Height(11), 1).unwrap(), Some(vec![None]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A tweak record one byte short of 34 is not a full tweak. Treating the
+/// length guard as true, or shrinking `1 + 33` by a multiply, cuts or keeps
+/// the slot.
+#[test]
+fn pin_trim_drops_tweak_short_one_byte() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let mut tw = [0u8; 33];
+    tw[0] = 0x02;
+    t.put_block(Height(0), &[Some(tw)]).unwrap();
+    drop(t);
+    set_file_hwm(
+        &SpTweaksTable::seg_dirs(&dir).body_path(0),
+        FILE_HEADER_LEN as u64 + 33,
+    );
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert_eq!(t.trim_last_record(1).unwrap(), TrimLast::Dropped);
+    assert_eq!(t.next_height(), Height(0));
+    assert!(t.get_block(Height(0), 1).unwrap().is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The next record starts at `u32::MAX` exactly, so it still fits in a `u32`
+/// offset and stays on segment 0. `>=` rolls or rejects that start.
+#[test]
+fn pin_record_at_u32_max_stays_on_segment_zero() {
+    let dir = tmp_dir();
+    let t = reopen_with_next_start(&dir, u64::from(u32::MAX));
+    t.put_block(Height(1), &[None])
+        .expect("a start of u32::MAX still fits");
+    assert!(
+        !SpTweaksTable::seg_dirs(&dir).body_path(1).is_file(),
+        "u32::MAX is a legal offset, not a roll point"
+    );
+    assert_eq!(t.get_block(Height(1), 1).unwrap(), Some(vec![None]));
+    assert_eq!(t.next_height(), Height(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A range that begins on segment 0 must visit segment 1, and a truncate
+/// whose last kept slot is the first slot of segment 1 must keep that slot.
+#[test]
+fn pin_rolled_range_and_boundary_truncate() {
+    let dir = tmp_dir();
+    let t = reopen_with_next_start(&dir, u64::from(u32::MAX) + 1);
+    t.put_block(Height(1), &[None]).unwrap();
+    t.put_block(Height(2), &[None, None]).unwrap();
+    let got = t
+        .get_eligible_range(Height(0), &[1, 1, 2])
+        .unwrap()
+        .expect("indexed");
+    assert_eq!(got.len(), 3, "the range continues onto the rolled segment");
+    t.truncate_above(Height(1)).unwrap();
+    assert_eq!(t.next_height(), Height(2));
+    assert!(t.get_block(Height(2), 2).unwrap().is_none());
+    assert_eq!(t.get_block(Height(1), 1).unwrap(), Some(vec![None]));
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![None]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Keeping through the last slot of segment 0 drops segment 1 and does not
+/// read a slot past that segment.
+#[test]
+fn pin_truncate_full_segment_drops_the_next() {
+    let dir = tmp_dir();
+    let t = reopen_with_next_start(&dir, u64::from(u32::MAX) + 1);
+    t.put_block(Height(1), &[None]).unwrap();
+    t.truncate_above(Height(0)).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    assert!(t.get_block(Height(1), 1).unwrap().is_none());
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![None]));
     let _ = fs::remove_dir_all(&dir);
 }
 

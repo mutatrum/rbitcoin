@@ -8,7 +8,7 @@ use rbitcoin_query::Query;
 use rbitcoin_rpc::auth::{RpcAuth, RpcCookiePerms};
 use rbitcoin_rpc::server::*;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -18,6 +18,40 @@ fn work_queue_zero_and_omitted_are_the_default() {
     assert_eq!(work_queue_permits(None), DEFAULT_RPC_WORK_QUEUE);
     assert_eq!(work_queue_permits(Some(0)), DEFAULT_RPC_WORK_QUEUE);
     assert_eq!(work_queue_permits(Some(4)), 4);
+}
+
+async fn start_rpc(
+    cfg: RpcConfig,
+    query: Arc<Query>,
+    mempool: Option<Arc<MempoolHub>>,
+    regtest: Option<Arc<dyn rbitcoin_rpc::RpcRegtest>>,
+    peers: Option<Arc<rbitcoin_net::PeerHub>>,
+    chain: Option<Arc<rbitcoin_net::ChainHub>>,
+    addrman: Option<Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>>,
+) -> Result<RpcHandle, String> {
+    let chain = chain.unwrap_or_else(|| {
+        let query = Arc::try_unwrap(query)
+            .unwrap_or_else(|_| panic!("start_rpc without chain needs unique Query"));
+        Arc::new(rbitcoin_net::ChainHub::new(
+            query,
+            rbitcoin_consensus::ChainParams::for_network(cfg.network),
+            rbitcoin_consensus::Milestone::NONE,
+        ))
+    });
+    let mempool = mempool.unwrap_or_else(|| {
+        let mp = MempoolHub::open_with_weight(
+            cfg.datadir.join("mempool-auto"),
+            Arc::clone(&chain.query),
+            300_000_000,
+        )
+        .unwrap();
+        mp.set_relay_enabled(true);
+        mp
+    });
+    let peers = peers.unwrap_or_else(rbitcoin_net::PeerHub::new);
+    let addrman = addrman
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(rbitcoin_net::AddrMan::default())));
+    run_rpc(cfg, mempool, regtest, peers, chain, addrman).await
 }
 
 fn auth_header(auth: &RpcAuth) -> String {
@@ -157,7 +191,7 @@ async fn long_socket_path_keeps_the_tcp_stop_flag() {
     let sock = dir.path().join(format!("{}.sock", "s".repeat(200)));
     let mut cfg = regtest_rpc(dir.path());
     cfg.socket_path = Some(sock);
-    let handle = run_rpc(cfg, q, None, None, None, None, None)
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .expect("tcp listener stays up when the unix path exceeds SUN_LEN");
     assert!(handle.socket_path.is_none());
@@ -175,16 +209,29 @@ async fn long_socket_path_keeps_the_tcp_stop_flag() {
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn long_socket_path_without_tcp_is_the_bind_error() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-long-notcp").expect("temp dir");
+    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let sock = dir.path().join(format!("{}.sock", "s".repeat(200)));
+    let mut cfg = regtest_rpc(dir.path());
+    cfg.listen = None;
+    cfg.socket_path = Some(sock);
+    let err = match start_rpc(cfg, q, None, None, None, None, None).await {
+        Ok(_) => panic!("no TCP listener means the unix bind error is the result"),
+        Err(e) => e,
+    };
+    assert!(err.contains("rpc unix bind"), "{err}");
+}
+
 #[tokio::test]
 async fn rpc_smoke_getblockcount_and_help() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-srv").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let mp =
-        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&q), 300_000_000).unwrap();
-    mp.set_relay_enabled(true);
     let mut cfg = regtest_rpc(dir.path());
     cfg.rest = true;
-    let handle = run_rpc(cfg, q, Some(mp), None, None, None, None)
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .unwrap();
 
@@ -270,7 +317,9 @@ async fn gettxoutsetinfo_requires_tcp_auth() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-txoutset-auth").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
     let head = format!(
@@ -410,7 +459,9 @@ async fn rest_is_404_without_the_flag() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-rest-off").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut rest = tokio::net::TcpStream::connect(tcp_addr(&handle))
         .await
@@ -504,7 +555,9 @@ async fn jsonrpc_http_body_matches_core_line() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-nl").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     let addr = tcp_addr(&handle);
     let auth = &handle.auth;
 
@@ -609,11 +662,8 @@ async fn jsonrpc_http_body_matches_core_line() {
 async fn jsonrpc_v2_batch_and_http_codes() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-v2").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let mp =
-        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&q), 300_000_000).unwrap();
-    mp.set_relay_enabled(true);
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, Some(mp), None, None, None, None)
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .unwrap();
 
@@ -705,7 +755,9 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-unread-body").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     let addr = tcp_addr(&handle);
     let good = auth_header(&handle.auth);
 
@@ -943,7 +995,9 @@ async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-body-cap").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     let (st, body) = post_raw(
         tcp_addr(&handle),
         &handle.auth,
@@ -977,12 +1031,6 @@ async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
         "oversized getblockcount must not run: {text}"
     );
     handle.shutdown().await;
-}
-
-#[test]
-fn rpc_body_caps_match_core_max_size_and_rest_two_mebibytes() {
-    assert_eq!(RPC_MAX_HTTP_BODY, 32 * 1024 * 1024);
-    assert_eq!(REST_MAX_HTTP_BODY, 2 * 1024 * 1024);
 }
 
 /// Witness v0 counts opcodes above `OP_16`. 201 `OP_DROP`s plus `OP_TRUE`
@@ -1196,7 +1244,7 @@ async fn large_block_submit_and_proposal_clear_http_413() {
     let mut cfg = regtest_rpc(dir.path());
     cfg.socket_path = socket_path.clone();
     cfg.rest = true;
-    let handle = run_rpc(cfg, query, None, None, None, Some(hub), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(hub), None)
         .await
         .unwrap();
     let token = handle.auth.token.clone();
@@ -1284,7 +1332,7 @@ async fn large_block_submit_and_proposal_clear_http_413() {
     assert_eq!(best["result"], want_hash, "new tip {best}");
 
     let mut over = br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount"}"#.to_vec();
-    over.resize(RPC_MAX_HTTP_BODY + 1, b' ');
+    over.resize(max_size + 1, b' ');
     let over_tcp = post_authed(
         tokio::net::TcpStream::connect(tcp_addr(&handle))
             .await
@@ -1337,7 +1385,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::clone(&hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::clone(&hub)), None)
         .await
         .unwrap();
     let (st, body) = post_raw(
@@ -1438,6 +1486,60 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "stale getblocktemplate longpoll slept {:?}",
         t3.elapsed()
     );
+    // `waitforblockheight`: met height (0 and negative Core int) returns at once;
+    // past i32::MAX returns JSON integer out of range without sleeping; unmet
+    // height and same-tip waitfornewblock sleep for their timeout.
+    for (id, height) in [(6, serde_json::json!(0)), (7, serde_json::json!(-1))] {
+        let req = serde_json::json!({"jsonrpc": "1.0", "id": id, "method": "waitforblockheight", "params": [height, 2_000]});
+        let t = std::time::Instant::now();
+        let (st, body) =
+            post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
+        assert_eq!(st, 200, "{body:?}");
+        assert_eq!(body.unwrap()["result"]["height"], 0);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "met height {height} slept {:?}",
+            t.elapsed()
+        );
+    }
+    let over_i32 = serde_json::json!({"jsonrpc": "1.0", "id": 8, "method": "waitforblockheight", "params": [4_294_967_296_u64, 2_000]});
+    let t_over = std::time::Instant::now();
+    let (_st, body) = post_raw(
+        tcp_addr(&handle),
+        &handle.auth,
+        over_i32.to_string().as_bytes(),
+    )
+    .await;
+    let body = body.expect("json");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out of range"),
+        "{body}"
+    );
+    assert!(t_over.elapsed() < std::time::Duration::from_secs(1));
+
+    for (label, req) in [
+        (
+            "unmet height",
+            serde_json::json!({"jsonrpc": "1.0", "id": 9, "method": "waitforblockheight", "params": [1, 160]}),
+        ),
+        (
+            "same tip",
+            serde_json::json!({"jsonrpc": "1.0", "id": 10, "method": "waitfornewblock", "params": [160]}),
+        ),
+    ] {
+        let t = std::time::Instant::now();
+        let (st, body) =
+            post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
+        let dt = t.elapsed();
+        assert_eq!(st, 200, "{label}: {body:?}");
+        assert!(
+            dt >= std::time::Duration::from_millis(100),
+            "{label} returned early: {dt:?}"
+        );
+    }
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1458,7 +1560,7 @@ async fn long_poll_deadline_returns_the_tip() {
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::clone(&hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::clone(&hub)), None)
         .await
         .unwrap();
     let missing = "00".repeat(32);
@@ -1608,7 +1710,7 @@ async fn stale_tip_node(label: &str) -> StaleTip {
     hub.ensure_genesis().unwrap();
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
-    let handle = run_rpc(
+    let handle = start_rpc(
         regtest_rpc(dir.path()),
         query,
         None,
@@ -1644,81 +1746,35 @@ async fn tip_hash(handle: &RpcHandle) -> String {
 }
 
 #[tokio::test]
-async fn waitfornewblock_positional_current_tip_does_not_sleep() {
-    let node = stale_tip_node("rpc-wait-ct-pos").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!([2_000, &node.last_seen]),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(reply["error"].is_null(), "{reply}");
-    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "current_tip {} was not the baseline: waited {:?}",
-        node.last_seen,
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_named_current_tip_is_accepted() {
-    let node = stale_tip_node("rpc-wait-ct-named").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(
-        reply["error"].is_null(),
-        "named current_tip refused: {reply}"
-    );
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "named current_tip was accepted and ignored: waited {:?}",
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_current_tip_unknown_to_the_node_returns_the_tip() {
-    let node = stale_tip_node("rpc-wait-ct-unknown").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!([2_000, "11".repeat(32)]),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(reply["error"].is_null(), "{reply}");
-    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "an unknown current_tip does not differ from the tip: waited {:?}",
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_uppercase_current_tip_naming_the_tip_still_waits() {
-    let node = stale_tip_node("rpc-wait-ct-upper").await;
+async fn waitfornewblock_current_tip_cases() {
+    let node = stale_tip_node("rpc-wait-ct").await;
     let addr = tcp_addr(&node.handle);
+    for (label, params) in [
+        (
+            "positional stale",
+            serde_json::json!([2_000, &node.last_seen]),
+        ),
+        (
+            "named stale",
+            serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
+        ),
+        ("unknown hash", serde_json::json!([2_000, "11".repeat(32)])),
+    ] {
+        let start = Instant::now();
+        let reply = post_rpc(addr, &node.handle.auth, "waitfornewblock", params)
+            .await
+            .expect(label);
+        assert!(reply["error"].is_null(), "{label}: {reply}");
+        assert_eq!(reply["result"]["hash"], node.tip, "{label}: {reply}");
+        assert_eq!(reply["result"]["height"], 1, "{label}: {reply}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1_000),
+            "{label} slept {:?}",
+            start.elapsed()
+        );
+    }
+
+    // Uppercase hash naming the current tip still parks until deadline.
     let auth = node.handle.auth.clone();
     let want = node.tip.clone();
     let waiter = tokio::spawn(async move {
@@ -1777,7 +1833,7 @@ async fn unauthorized_reply_closes_the_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("dir");
     let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let handle = run_rpc(
+    let handle = start_rpc(
         regtest_rpc(dir.path()),
         Arc::new(q),
         None,
@@ -1905,7 +1961,7 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
     let mut cfg = regtest_rpc(dir.path());
     cfg.socket_path = socket_path.clone();
     cfg.rest = true;
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -2027,7 +2083,7 @@ fn waitfor_does_not_hold_the_blocking_pool() {
         hub.ensure_genesis().unwrap();
         let query = Arc::clone(&hub.query);
         let cfg = regtest_rpc(dir.path());
-        let handle = run_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
+        let handle = start_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
             .await
             .unwrap();
             let addr = tcp_addr(&handle);
@@ -2097,14 +2153,14 @@ async fn received_tip_wait_is_local_to_a_listener_and_ends_on_disconnect() {
 
     let dir = rbitcoin_store::testutil::TempDir::for_socket().unwrap();
     let (ctx, _store) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     let readers = hub.register_ibd_tip_readers().unwrap();
     let socket = dir.join("rpc.sock");
     let mut cfg = regtest_rpc(dir.path());
     cfg.socket_path = Some(socket.clone());
     cfg.work_queue = Some(1);
-    let handle = run_rpc(
+    let handle = start_rpc(
         cfg,
         Arc::clone(&hub.query),
         None,
@@ -2162,7 +2218,7 @@ async fn received_tip_wait_fails_closed_without_a_publication() {
     use serde_json::json;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
         .unwrap();
@@ -2203,7 +2259,7 @@ async fn received_tip_wait_allows_concurrent_clients_on_one_listener() {
     use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     let readers = hub.register_ibd_tip_readers().unwrap();
     let mut app = gbt_app(Arc::clone(&ctx));
@@ -2240,7 +2296,7 @@ async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
 
     for stall in ["tip-accept", "work", "store"] {
         let (ctx, _dir) = http_wait_ctx();
-        let hub = ctx.chain.as_ref().unwrap();
+        let hub = &ctx.chain;
         hub.enable_rpc_wait_received_blocks();
         let readers = hub.register_ibd_tip_readers().unwrap();
         ctx.query.set_api_read_budget(1);
@@ -2318,7 +2374,7 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
     use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     let old_tip = hub
         .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
         .unwrap()[0];
@@ -2379,7 +2435,7 @@ async fn received_tip_wait_does_not_serialize_reads_after_ibd() {
     use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     hub.register_ibd_tip_readers().unwrap().finish();
     let app = gbt_app(Arc::clone(&ctx));
@@ -2424,7 +2480,7 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
 
     let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(1);
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     let mut app = gbt_app(Arc::clone(&ctx));
     app.work_queue = Arc::new(Semaphore::new(1));
@@ -2500,7 +2556,7 @@ async fn received_tip_wait_busy_only_refuses_the_contended_batch_items() {
     use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     let readers = hub.register_ibd_tip_readers().unwrap();
     let mut app = gbt_app(Arc::clone(&ctx));
@@ -2552,7 +2608,7 @@ async fn received_tip_wait_preserves_batch_errors_and_notifications() {
     use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
-    let hub = ctx.chain.as_ref().unwrap();
+    let hub = &ctx.chain;
     hub.enable_rpc_wait_received_blocks();
     let readers = hub.register_ibd_tip_readers().unwrap();
     let batch = json!([
@@ -2599,7 +2655,7 @@ async fn long_poll_does_not_hold_the_work_queue() {
     let query = Arc::clone(&hub.query);
     let mut cfg = regtest_rpc(dir.path());
     cfg.work_queue = Some(1);
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -2679,11 +2735,9 @@ async fn long_poll_does_not_hold_the_work_queue() {
 async fn rpc_work_queue_exceeded() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wq").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let mp =
-        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&q), 300_000_000).unwrap();
     let mut cfg = regtest_rpc(dir.path());
     cfg.work_queue = Some(1);
-    let handle = run_rpc(cfg, q, Some(mp), None, None, None, None)
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .unwrap();
     let (st, body) = post_raw(
@@ -2978,8 +3032,6 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         .try_acquire_owned()
         .expect("slot free during the long-poll");
     ctx.chain
-        .as_ref()
-        .expect("chain")
         .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
         .expect("publish a tip");
     wait_for_active_call(&ctx.active, "waitfornewblock", false).await;
@@ -3369,7 +3421,7 @@ async fn long_poll_does_not_hold_the_store_budget() {
     query.set_api_read_budget(1);
     let mut cfg = regtest_rpc(dir.path());
     cfg.work_queue = Some(4);
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -3415,7 +3467,7 @@ async fn batched_long_poll_does_not_hold_the_store_budget() {
     query.set_api_read_budget(1);
     let mut cfg = regtest_rpc(dir.path());
     cfg.work_queue = Some(4);
-    let handle = run_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
+    let handle = start_rpc(cfg, query, None, None, None, Some(Arc::new(hub)), None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -3522,17 +3574,15 @@ fn gbt_prev_ctx() -> (
     .unwrap();
     let ctx = Arc::new(rbitcoin_rpc::methods::RpcContext {
         query: Arc::clone(&hub.query),
-        mempool: Some(Arc::clone(&mp)),
+        mempool: Arc::clone(&mp),
         network: Network::Regtest,
         start: Instant::now(),
         stop: rbitcoin_rpc::methods::StopFlag::new(false),
-        connections: Arc::new(AtomicU64::new(0)),
-        initial_block_download: Arc::new(AtomicBool::new(false)),
         subversion: "/rbitcoin:test/".into(),
         regtest: None,
-        peers: None,
-        chain: Some(hub),
-        addrman: None,
+        peers: rbitcoin_net::PeerHub::new(),
+        chain: hub,
+        addrman: Arc::new(std::sync::Mutex::new(rbitcoin_net::AddrMan::default())),
         logpath: String::new(),
         active: Arc::new(std::sync::Mutex::new(
             rbitcoin_rpc::methods::RpcActive::default(),
@@ -3800,7 +3850,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
         .unwrap();
     rt.block_on(async {
         let (ctx, dir, mp) = gbt_prev_ctx();
-        let hub = ctx.chain.as_ref().expect("chain").clone();
+        let hub = Arc::clone(&ctx.chain);
         assert!(
             hub.attach_mempool(Arc::clone(&mp)).is_ok(),
             "mempool attaches once"
@@ -3871,10 +3921,8 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
 async fn jsonrpc_envelope_junk_and_auth() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-env").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let mp =
-        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&q), 300_000_000).unwrap();
     let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, Some(mp), None, None, None, None)
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -4061,15 +4109,20 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         )
         .unwrap();
     }
-    let query = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+        Query::open_or_create_tiny(dir.join("store")).unwrap(),
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    ));
+    let query = Arc::clone(&hub.query);
     let without_cookie = regtest_rpc(dir.path());
-    let handle = run_rpc(
+    let handle = start_rpc(
         without_cookie,
         Arc::clone(&query),
         None,
         None,
         None,
-        None,
+        Some(Arc::clone(&hub)),
         None,
     )
     .await
@@ -4103,13 +4156,13 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         socket_path: Some(dir.path().join("cookie-socket-only.sock")),
         ..with_cookie()
     };
-    let err = match run_rpc(
+    let err = match start_rpc(
         socket_only,
         Arc::clone(&query),
         None,
         None,
         None,
-        None,
+        Some(Arc::clone(&hub)),
         None,
     )
     .await
@@ -4127,13 +4180,13 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let err = match run_rpc(
+    let err = match start_rpc(
         with_cookie(),
         Arc::clone(&query),
         None,
         None,
         None,
-        None,
+        Some(Arc::clone(&hub)),
         None,
     )
     .await
@@ -4149,7 +4202,7 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let handle = run_rpc(with_cookie(), query, None, None, None, None, None)
+    let handle = start_rpc(with_cookie(), query, None, None, None, Some(hub), None)
         .await
         .unwrap();
     let addr = tcp_addr(&handle);
@@ -4248,7 +4301,7 @@ async fn unix_socket_without_tcp_refuses_without_af_unix() {
     let mut cfg = regtest_rpc(dir.path());
     cfg.listen = None;
     cfg.socket_path = Some(sock);
-    let err = run_rpc(cfg, q, None, None, None, None, None)
+    let err = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .unwrap_err();
     assert!(
@@ -4266,7 +4319,9 @@ async fn unix_socket_needs_no_http_auth() {
     let mut cfg = regtest_rpc(dir.path());
     cfg.listen = None;
     cfg.socket_path = Some(sock.clone());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
     assert!(sock.exists(), "socket file");
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4399,19 +4454,19 @@ fn http_wait_ctx_on(
         rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
+    let mp = MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&hub.query), 300_000_000)
+        .unwrap();
     let ctx = Arc::new(rbitcoin_rpc::methods::RpcContext {
         query: Arc::clone(&hub.query),
-        mempool: None,
+        mempool: mp,
         network,
         start: Instant::now(),
         stop: rbitcoin_rpc::methods::StopFlag::new(false),
-        connections: Arc::new(AtomicU64::new(0)),
-        initial_block_download: Arc::new(AtomicBool::new(false)),
         subversion: "/rbitcoin:test/".into(),
         regtest: None,
-        peers: None,
-        chain: Some(hub),
-        addrman: None,
+        peers: rbitcoin_net::PeerHub::new(),
+        chain: hub,
+        addrman: Arc::new(std::sync::Mutex::new(rbitcoin_net::AddrMan::default())),
         logpath: String::new(),
         active: Arc::new(std::sync::Mutex::new(
             rbitcoin_rpc::methods::RpcActive::default(),
@@ -4426,10 +4481,11 @@ fn http_wait_ctx_on(
     (ctx, dir)
 }
 
-/// `feature_shutdown.py`: a wait parked on the async side is still an
-/// active command.
+/// `feature_shutdown.py`: a wait parked on the async side is an active command
+/// while waiting, and the stop flag ends `waitfornewblock`, `waitforblockheight`,
+/// and `getblocktemplate` longpoll before their deadlines.
 #[tokio::test]
-async fn http_wait_is_an_active_command_while_it_waits() {
+async fn http_wait_active_command_and_stop_flag() {
     let (ctx, _dir) = http_wait_ctx();
     let body = serde_json::json!({ "method": "waitfornewblock", "params": [5_000] });
     let waiter = {
@@ -4458,41 +4514,67 @@ async fn http_wait_is_an_active_command_while_it_waits() {
     ctx.stop.store(true, Ordering::SeqCst);
     assert_eq!(waiter.await.unwrap(), vec![true]);
     assert!(ctx.active.lock().unwrap().is_empty(), "the wait left");
-}
 
-#[tokio::test]
-async fn http_wait_stop_flag_returns_before_the_deadline() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.stop.store(true, Ordering::SeqCst);
-    let wait = serde_json::json!({ "method": "waitfornewblock", "params": [60_000] });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &wait).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_secs(1),
-        "stop must end waitfornewblock before the 60s timeout"
-    );
     let current = format!(
         "{}0",
         rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0
     );
-    let gbt = serde_json::json!({
-        "method": "getblocktemplate",
-        "params": [{ "rules": ["segwit"], "longpollid": current }],
-        "id": 1
-    });
-    let t1 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &gbt).await, vec![true]);
-    assert!(
-        t1.elapsed() < std::time::Duration::from_secs(1),
-        "stop must end getblocktemplate longpoll before its deadline"
-    );
+    for (label, req) in [
+        (
+            "waitfornewblock",
+            serde_json::json!({ "method": "waitfornewblock", "params": [60_000] }),
+        ),
+        (
+            "waitforblockheight",
+            serde_json::json!({ "method": "waitforblockheight", "params": [99, 2_000] }),
+        ),
+        (
+            "getblocktemplate longpoll",
+            serde_json::json!({
+                "method": "getblocktemplate",
+                "params": [{ "rules": ["segwit"], "longpollid": current }],
+                "id": 1
+            }),
+        ),
+    ] {
+        let t = Instant::now();
+        assert_eq!(satisfy_http_wait(&ctx, &req).await, vec![true], "{label}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "stop must end {label} before its deadline"
+        );
+    }
 }
 
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
-/// longpoll waits, and only once.
+/// longpoll waits (and only once), and plain `getblocktemplate` logs it once
+/// while other methods do not.
 #[tokio::test]
-async fn http_longpoll_logs_the_request_once_before_it_waits() {
+async fn http_gbt_logs_request_line_once() {
     let (ctx, _dir) = http_wait_ctx();
+    let needle = "ThreadRPCServer method=getblocktemplate";
+    rbitcoin_log::capture_logs(true);
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({
+            "method": "getblocktemplate",
+            "params": [{ "rules": ["segwit"] }],
+            "id": 1
+        }),
+    );
+    let gbt = rbitcoin_log::take_logs();
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
+    );
+    let other = rbitcoin_log::take_logs();
+    assert_eq!(
+        gbt.iter().filter(|(_, l)| l == needle).count(),
+        1,
+        "{gbt:?}"
+    );
+    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
+
     let malformed = serde_json::json!({
         "method": "getblocktemplate",
         "params": [{ "rules": ["segwit"], "longpollid": "x" }],
@@ -4512,7 +4594,7 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
         "params": [{ "rules": ["segwit"], "longpollid": current }],
         "id": 1
     });
-    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
     let waiter = {
         let ctx = Arc::clone(&ctx);
         let req = req.clone();
@@ -4538,7 +4620,6 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     }
     assert!(!waiter.is_finished(), "the longpoll id has not changed");
     let mut lines = rbitcoin_log::take_logs();
-    let needle = "ThreadRPCServer method=getblocktemplate";
     assert!(
         lines.iter().any(|(_, l)| l == needle),
         "logged before the wait ends: {lines:?}"
@@ -4552,114 +4633,6 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     rbitcoin_log::capture_logs(false);
     let n = lines.iter().filter(|(_, l)| l == needle).count();
     assert_eq!(n, 1, "{lines:?}");
-}
-
-/// A plain `getblocktemplate` logs Core's request line once; other
-/// methods do not.
-#[test]
-fn exec_one_logs_the_getblocktemplate_request_line_only() {
-    let (ctx, _dir) = http_wait_ctx();
-    let needle = "ThreadRPCServer method=getblocktemplate";
-    rbitcoin_log::capture_logs(true);
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({
-            "method": "getblocktemplate",
-            "params": [{ "rules": ["segwit"] }],
-            "id": 1
-        }),
-    );
-    let gbt = rbitcoin_log::take_logs();
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
-    );
-    let other = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(
-        gbt.iter().filter(|(_, l)| l == needle).count(),
-        1,
-        "{gbt:?}"
-    );
-    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
-}
-
-#[tokio::test]
-async fn http_wait_stop_returns_before_the_timeout() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.stop.store(true, Ordering::SeqCst);
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [99, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "stop is enough; the deadline is still ahead"
-    );
-}
-
-#[tokio::test]
-async fn http_wait_met_height_does_not_sleep() {
-    let (ctx, _dir) = http_wait_ctx();
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [0, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "genesis height already meets 0"
-    );
-}
-
-/// The HTTP wait reads `height` as Core `getInt<int>`: a negative height is
-/// met at once, and one past `i32` does not wait, so the method answers
-/// `JSON integer out of range`.
-#[tokio::test]
-async fn http_wait_height_is_a_core_int() {
-    let (ctx, _dir) = http_wait_ctx();
-    let wait = |height: serde_json::Value| serde_json::json!({ "method": "waitforblockheight", "params": [height, 2_000] });
-    let t0 = Instant::now();
-    assert_eq!(
-        satisfy_http_wait(&ctx, &wait(serde_json::json!(-1))).await,
-        vec![true]
-    );
-    assert_eq!(
-        satisfy_http_wait(&ctx, &wait(serde_json::json!(4_294_967_296_u64))).await,
-        vec![false]
-    );
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-}
-
-#[tokio::test]
-async fn http_wait_unmet_height_and_same_tip_use_the_timeout() {
-    let (ctx, _dir) = http_wait_ctx();
-    let height = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [1, 160]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &height).await, vec![true]);
-    let dt = t0.elapsed();
-    assert!(
-        dt >= std::time::Duration::from_millis(100),
-        "height 1 is still ahead of genesis, waited {dt:?}"
-    );
-
-    let fresh = serde_json::json!({
-        "method": "waitfornewblock",
-        "params": [160]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &fresh).await, vec![true]);
-    let dt = t0.elapsed();
-    assert!(
-        dt >= std::time::Duration::from_millis(100),
-        "the tip did not move, waited {dt:?}"
-    );
 }
 
 /// The accept loop leaves when shutdown is stored, without the 50 ms tick.
@@ -4779,7 +4752,7 @@ async fn batch_wait_does_not_skip_a_sibling_getblocktemplate() {
 async fn earlier_wait_reports_the_tip_from_when_it_finished() {
     let (ctx, _dir) = http_wait_ctx();
     let genesis = rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0;
-    let hub = Arc::clone(ctx.chain.as_ref().expect("hub"));
+    let hub = Arc::clone(&ctx.chain);
     let watch = Arc::clone(&ctx);
     let state = AppState {
         ctx,

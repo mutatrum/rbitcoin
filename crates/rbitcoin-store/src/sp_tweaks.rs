@@ -835,13 +835,7 @@ impl SpTweaksTable {
         }
         let last_keep = keep - 1;
         let Some(si) = inner.segs.iter().position(|s| {
-            let mut in_seg = false;
-            if last_keep >= s.first_slot {
-                if last_keep < s.first_slot.saturating_add(s.n_slots) {
-                    in_seg = true;
-                }
-            }
-            in_seg
+            last_keep >= s.first_slot && last_keep < s.first_slot.saturating_add(s.n_slots)
         }) else {
             return Err(StoreError::Corrupt("sp_tweaks truncate locate"));
         };

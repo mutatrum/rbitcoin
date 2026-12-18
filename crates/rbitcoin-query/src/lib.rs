@@ -915,8 +915,7 @@ impl MilestonePath {
         self.live == 0
     }
 
-    #[doc(hidden)]
-    pub fn logical_len(&self) -> usize {
+    fn logical_len(&self) -> usize {
         self.slots.len().saturating_sub(self.start)
     }
 
@@ -1049,13 +1048,9 @@ impl MilestonePath {
     }
 
     /// Copy the live tail once the dropped prefix is the larger part.
-    #[doc(hidden)]
-    pub fn compact(&mut self) {
+    fn compact(&mut self) {
         let live_len = self.logical_len();
-        if self.start == 0 {
-            return;
-        }
-        if self.start < live_len {
+        if self.start == 0 || self.start < live_len {
             return;
         }
         let tail = self.slots.split_off(self.start);
@@ -2718,10 +2713,7 @@ impl Query {
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
-        if wants.is_empty() {
-            return Ok(out);
-        }
-        if !self.retained_for_height(height)? {
+        if wants.is_empty() || !self.retained_for_height(height)? {
             return Ok(out);
         }
         note_seqsigwit_spill_read_hook(self);
@@ -2861,17 +2853,13 @@ impl Query {
         self.note_seqsigwit_ram_at(height, hash, tx_fks)
     }
 
-    #[doc(hidden)]
-    pub fn note_seqsigwit_ram_at(
+    fn note_seqsigwit_ram_at(
         &self,
         height: Height,
         block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
-        if !self.prune_seqsigwit() {
-            return Ok(());
-        }
-        if tx_fks.is_empty() {
+        if !self.prune_seqsigwit() || tx_fks.is_empty() {
             return Ok(());
         }
         let threshold = self.seqsigwit_ram_threshold_bytes();
@@ -2937,31 +2925,21 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
-        loop {
-            let mut evict = false;
-            if g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize {
-                evict = true;
-            } else if g.bytes > threshold {
-                evict = true;
-            }
-            if evict {
-                let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
-                    break;
-                };
-                let old_fks = old_fks.clone();
-                g.by_height.remove(&old_h);
-                for fk in old_fks {
-                    if let Some(id) = fk.get() {
-                        if let Some(old) = g.by_fk.remove(&id) {
-                            g.bytes = g.bytes.saturating_sub(
-                                old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
-                            );
-                            g.evictions = g.evictions.saturating_add(1);
-                        }
+        while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
+            let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
+                break;
+            };
+            let old_fks = old_fks.clone();
+            g.by_height.remove(&old_h);
+            for fk in old_fks {
+                if let Some(id) = fk.get() {
+                    if let Some(old) = g.by_fk.remove(&id) {
+                        g.bytes = g.bytes.saturating_sub(
+                            old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
+                        );
+                        g.evictions = g.evictions.saturating_add(1);
                     }
                 }
-            } else {
-                break;
             }
         }
         Ok(())
@@ -3476,9 +3454,7 @@ impl Query {
                 }
             }
         }
-        if first_err.is_some() {
-            self.store.invalidate_datadir_bytes_cache();
-        } else if released > 0 {
+        if first_err.is_some() || released > 0 {
             self.store.invalidate_datadir_bytes_cache();
         }
         match first_err {

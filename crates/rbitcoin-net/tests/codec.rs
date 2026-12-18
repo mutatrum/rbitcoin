@@ -42,6 +42,22 @@ fn block_hash_from_header_matches_full_block() {
         NetworkMessage::Block(b) => assert_eq!(b.block_hash(), want),
         _ => panic!("expected block"),
     }
+    // The header alone is enough. One byte less is not a header.
+    let mut header = serialize(&genesis.header);
+    assert_eq!(header.len(), 80);
+    let header_only = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header.clone(),
+    };
+    assert_eq!(header_only.block_hash_from_header(), Some(want));
+    header.pop();
+    let short = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header,
+    };
+    assert_eq!(short.block_hash_from_header(), None);
 }
 
 /// Core reads a `block` message with `vRecv >> TX_WITH_WITNESS(*pblock)` and

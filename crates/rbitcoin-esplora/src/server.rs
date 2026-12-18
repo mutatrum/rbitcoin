@@ -177,18 +177,53 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
     resp
 }
 
-/// A body that serializes itself, encoded on `rbtc-scripts-*` by
-/// [`ensure_json`]: no `serde_json::Value` tree is built, and no
-/// blocking-pool thread is held across the encode.
+/// A body that serializes itself and encodes to at least 4 KiB, encoded on
+/// `rbtc-scripts-*` by [`ensure_json`]: no `serde_json::Value` tree is
+/// built, and no blocking-pool thread is held across the encode.
 #[derive(Clone)]
 struct HeavyBody(Arc<std::sync::Mutex<Option<EncodeBody>>>);
 
 /// The encode of a [`HeavyBody`], run once.
 type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
 
-/// A reply whose body `v` serializes on `rbtc-scripts-*` ([`HeavyBody`]).
+/// Collects an encoded body while it stays under
+/// [`rbitcoin_electrum::JSON_CPU_MIN`]; the write that would reach it fails
+/// and sets `full`.
+struct UnderCpuMin {
+    buf: Vec<u8>,
+    full: bool,
+}
+
+impl std::io::Write for UnderCpuMin {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) >= rbitcoin_electrum::JSON_CPU_MIN {
+            self.full = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reply whose body `v` serializes itself. A body under 4 KiB encodes on
+/// this thread, as [`json_reply_here`] does for a light value, so it never
+/// queues on `rbtc-scripts-*`; that encode stops at 4 KiB, and a heavier
+/// body serializes on `rbtc-scripts-*` ([`HeavyBody`]).
 #[doc(hidden)]
 pub fn json_body_reply(v: impl Serialize + Send + 'static) -> Response {
+    let mut here = UnderCpuMin {
+        buf: Vec::new(),
+        full: false,
+    };
+    match serde_json::to_writer(&mut here, &v) {
+        Ok(()) => return json_bytes_reply(here.buf),
+        Err(_) if !here.full => return json_bytes_reply(b"{}".to_vec()),
+        Err(_) => {}
+    }
     let encode: EncodeBody =
         Box::new(move || serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
     let mut resp = Response::builder()

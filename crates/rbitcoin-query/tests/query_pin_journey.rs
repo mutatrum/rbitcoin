@@ -158,6 +158,49 @@ fn seqsigwit_pin_bad_n_tx_does_not_allocate_the_locator() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A zero-transaction image has no locator checkpoint. `n_tx == 0` must not
+/// read checkpoint index `u32::MAX`.
+#[test]
+fn read_slots_empty_image_skips_checkpoint_zero() {
+    let hash = [0x71u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[]).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-empty-pin").unwrap();
+    let path = dir.path().join("empty.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 0, &[], None).unwrap();
+    assert_eq!(got, Some(Vec::new()));
+}
+
+/// Slots 0 and 2 leave a body gap. The second slot must not use the first span.
+#[test]
+fn read_slots_gapped_slots_do_not_take_the_earlier_span() {
+    let hash = [0x72u8; 32];
+    let payloads: Vec<Vec<u8>> = [b"gap-a".as_slice(), b"gap-b".as_slice(), b"gap-c".as_slice()]
+        .into_iter()
+        .map(|witness| {
+            let ins = [InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![witness.to_vec()],
+            }];
+            let mut enc = Vec::new();
+            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            enc
+        })
+        .collect();
+    let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-gap-pin").unwrap();
+    let path = dir.path().join("gap.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 3, &[(0, 1), (2, 1)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"gap-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"gap-c".to_vec()]);
+}
+
 fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
@@ -520,6 +563,9 @@ fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
     q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 2);
     assert_eq!(q.seqsigwit_pin_hashes(), vec![hashes[0], hashes[1]]);
+    assert_eq!(q.seqsigwit_pin_height_of(&hashes[0]), Some(0));
+    assert_eq!(q.seqsigwit_pin_height_of(&hashes[1]), Some(1));
+    assert_eq!(q.seqsigwit_pin_height_of(&[0xff; 32]), None);
     let after = q.seqsigwit_ram_window_stats();
     assert_eq!(after.0, stats_h);
     assert_eq!(after.1, stats_f);
@@ -821,6 +867,172 @@ fn seqsigwit_pin_consecutive_overflow_slots_roundtrip() {
     std::fs::write(&path, &dup).unwrap();
     let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], Some(secret)).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Slot 1 is a shorter overflow row than slot 0. Looking up slot 0's stride
+/// for slot 1 reads past the body.
+#[test]
+fn seqsigwit_pin_keep_mutant_unequal_overflow() {
+    let (dir, q) = temp_query("pin-ovf-unequal");
+    let mut first = encoded_coinbase(&q, b"ovf-long");
+    let mut second = encoded_coinbase(&q, b"ovf-short");
+    first.resize(512 * 1024 + 8, 0);
+    second.resize(512 * 1024, 0);
+    let hash = [0x56u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[first, second]).unwrap();
+    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 2);
+    let stride0 = u32::from_le_bytes(image[76..80].try_into().unwrap());
+    let stride1 = u32::from_le_bytes(image[88..92].try_into().unwrap());
+    assert_ne!(stride0, stride1);
+    let path = write_image(q.store().path(), "ovf-unequal.ssw", &image);
+    let secret = q.store().txs.store_secret();
+    let got = rbitcoin_query::read_slots(&path, &hash, 2, &[(1, 1)], Some(secret))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"ovf-short".to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Slot 1024 is the first slot of the second locator window, and its stride
+/// lives in the overflow table after that window's checkpoint.
+#[test]
+fn seqsigwit_pin_keep_mutant_later_window() {
+    let hash = [0x91u8; 32];
+    let n_tx = 1025u32;
+    let n_ovf = 1u32;
+    let body_len = 8u64;
+    let loc = u64::from(n_tx) * 2;
+    let off = (u64::from(n_tx) / 1024) * 8;
+    let ovf = u64::from(n_ovf) * 12;
+    let head = 64 + loc + off + ovf;
+    let pad = (8 - (head % 8)) % 8;
+    let mut image = vec![0u8; (head + pad + body_len) as usize];
+    image[0..8].copy_from_slice(b"rbtcssw1");
+    image[8..12].copy_from_slice(&n_tx.to_le_bytes());
+    image[12..16].copy_from_slice(&n_ovf.to_le_bytes());
+    image[16..24].copy_from_slice(&body_len.to_le_bytes());
+    image[24..56].copy_from_slice(&hash);
+    let ovf_at = (64 + loc + off) as usize;
+    image[ovf_at..ovf_at + 8].copy_from_slice(&1024u64.to_le_bytes());
+    image[ovf_at + 8..ovf_at + 12].copy_from_slice(&1u32.to_le_bytes());
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-later-window").unwrap();
+    let path = dir.path().join("later.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, n_tx, &[(1024, 0)], None)
+        .unwrap()
+        .unwrap();
+    assert!(got[0].is_empty());
+}
+
+/// Slot 0 is an in-body stride. The overflow table is out of order, so a read
+/// that does not need it must not open that table.
+#[test]
+fn seqsigwit_pin_keep_mutant_unsorted_overflow() {
+    let hash = [0x92u8; 32];
+    let n_tx = 1u32;
+    let n_ovf = 2u32;
+    let body_len = 8u64;
+    let head = 64 + 2 + u64::from(n_ovf) * 12;
+    let pad = (8 - (head % 8)) % 8;
+    let mut image = vec![0u8; (head + pad + body_len) as usize];
+    image[0..8].copy_from_slice(b"rbtcssw1");
+    image[8..12].copy_from_slice(&n_tx.to_le_bytes());
+    image[12..16].copy_from_slice(&n_ovf.to_le_bytes());
+    image[16..24].copy_from_slice(&body_len.to_le_bytes());
+    image[24..56].copy_from_slice(&hash);
+    image[64..66].copy_from_slice(&1u16.to_le_bytes());
+    let ovf_at = 66usize;
+    image[ovf_at..ovf_at + 8].copy_from_slice(&2u64.to_le_bytes());
+    image[ovf_at + 8..ovf_at + 12].copy_from_slice(&1u32.to_le_bytes());
+    image[ovf_at + 12..ovf_at + 20].copy_from_slice(&1u64.to_le_bytes());
+    image[ovf_at + 20..ovf_at + 24].copy_from_slice(&1u32.to_le_bytes());
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-unsorted-ovf").unwrap();
+    let path = dir.path().join("unsorted.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, n_tx, &[(0, 0)], None)
+        .unwrap()
+        .unwrap();
+    assert!(got[0].is_empty());
+}
+
+/// A sidecar of exactly the 16-byte header is an empty pin set.
+#[test]
+fn seqsigwit_pin_keep_mutant_empty_sidecar() {
+    let dir = rbitcoin_query::testutil::TempDir::labeled("pin-empty-sidecar").unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"rbtcpin1");
+    raw.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(raw.len(), 16);
+    std::fs::write(dir.path().join("seqsigwit.pins"), &raw).unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two ascending rows decode. A descending compare drops both on an empty tip.
+#[test]
+fn seqsigwit_pin_keep_mutant_ascending_sidecar() {
+    let dir = rbitcoin_query::testutil::TempDir::labeled("pin-ascending-sidecar").unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"rbtcpin1");
+    raw.extend_from_slice(&2u64.to_le_bytes());
+    for height in [1u32, 2] {
+        raw.extend_from_slice(&height.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 4]);
+        raw.extend_from_slice(&[height as u8; 32]);
+    }
+    assert_eq!(raw.len(), 16 + 80);
+    std::fs::write(dir.path().join("seqsigwit.pins"), &raw).unwrap();
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Twelve bytes is one disconnected row with an empty payload. A shorter
+/// remainder is the corrupt arm. This length is the row the other compare accepts.
+#[test]
+fn seqsigwit_pin_keep_mutant_twelve_byte_bin() {
+    let (dir, q) = temp_query("pin-legacy-12");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 8, b"twelve", &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    let bin = q.store().path().join("seqsigwit.window/8.bin");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let mut raw = [0u8; 12];
+    raw[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    std::fs::write(&bin, raw).unwrap();
+    q.store().sync_spend_durable(7).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The tweak gap starts at height 2. Covering it is `hi - lo`, not `hi + lo`.
+#[test]
+fn seqsigwit_pin_keep_mutant_gap_above_zero() {
+    let (dir, q) = temp_query("pin-tweak-gap-above");
+    q.set_sptweaks_enabled(true, Height(2)).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 4;
+    connect_range(&q, Fk::NULL, None, n, &[0x73], &mut hashes);
+    assert_eq!(n - 1 - Query::SEQSIGWIT_KEEP_HEIGHTS, 3);
+    q.publish_seqsigwit_pin(2, hashes[2]).unwrap();
+    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    q.publish_seqsigwit_pin(3, hashes[3]).unwrap();
+    q.refuse_prune_advance_past_tweaks()
+        .expect("heights 2 and 3 are the whole drop");
     let _ = std::fs::remove_dir_all(dir);
 }
 
