@@ -263,17 +263,18 @@ impl TemplateManager {
 
     async fn run_loop(self: Arc<Self>) {
         // Maximum silence between broadcast MiningJob frames before forcing a
-        // same-tip ntime refresh (matches sl-server's 25s watchdog cadence).
+        // same-tip ntime refresh (matches sl-server's 25s watchdog cadence),
+        // independent of `--sl-template-interval`.
         const KEEPALIVE_TEMPLATE_INTERVAL: Duration = Duration::from_secs(25);
         // Build the initial template immediately if a tip is already present.
-        let mut last_broadcast = Instant::now();
-        if matches!(self.rebuild_if_needed(true).await, Ok(Some(_))) {
-            last_broadcast = Instant::now();
-        }
+        let _ = self.rebuild_if_needed(true).await;
 
         let mut tip_rx = self.settings.chain.subscribe_tips();
         let mut interval = tokio::time::interval(self.settings.template_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut keepalive = std::pin::pin!(tokio::time::sleep_until(
+            tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL,
+        ));
         let mut last_need_rebuild = Instant::now() - NEED_REBUILD_COOLDOWN;
 
         loop {
@@ -282,7 +283,9 @@ impl TemplateManager {
                     match res {
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                             if matches!(self.rebuild_if_needed(true).await, Ok(Some(_))) {
-                                last_broadcast = Instant::now();
+                                keepalive
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -295,14 +298,23 @@ impl TemplateManager {
                     }
                     last_need_rebuild = Instant::now();
                     if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
-                        last_broadcast = Instant::now();
+                        keepalive
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
                     }
                 }
                 _ = interval.tick() => {
-                    let keepalive = last_broadcast.elapsed() >= KEEPALIVE_TEMPLATE_INTERVAL;
-                    if matches!(self.rebuild_if_needed(keepalive).await, Ok(Some(_))) {
-                        last_broadcast = Instant::now();
+                    if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
+                        keepalive
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
                     }
+                }
+                () = &mut keepalive => {
+                    let _ = self.rebuild_if_needed(true).await;
+                    keepalive
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
                 }
             }
         }
