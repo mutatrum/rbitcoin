@@ -446,7 +446,9 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
             }
         }
     };
-    if shape_verdict == Some(ShapeVerdict::Invalid) {
+    // Advisory ShapeCache rejections must never drop a winning block solution;
+    // Layer 6b always submits shares that meet the network target to ChainHub.
+    if shape_verdict == Some(ShapeVerdict::Invalid) && !validated.meets_network {
         ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
         return send_share_response(
             writer,
@@ -476,11 +478,19 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                 let verdict = match chain.check_block_proposal(&proposal) {
                     Ok(_) => Some(ShapeVerdict::Valid),
                     Err(err) if is_consensus_proposal_reject(&err) => {
-                        rbitcoin_log::debug!(
-                            Sl,
-                            "session {session_id} share {share_id} failed check_block_proposal: {err}"
-                        );
-                        Some(ShapeVerdict::Invalid)
+                        if chain.tip_hash().map(|h| h.to_byte_array()) == Some(shape_key.0) {
+                            rbitcoin_log::debug!(
+                                Sl,
+                                "session {session_id} share {share_id} failed check_block_proposal: {err}"
+                            );
+                            Some(ShapeVerdict::Invalid)
+                        } else {
+                            rbitcoin_log::debug!(
+                                Sl,
+                                "session {session_id} share {share_id} check_block_proposal raced with tip change: {err}"
+                            );
+                            None
+                        }
                     }
                     Err(err) => {
                         rbitcoin_log::debug!(
