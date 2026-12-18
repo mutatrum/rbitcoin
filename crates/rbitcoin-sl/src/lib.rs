@@ -57,8 +57,19 @@ const MAX_STALE_JOB_RETENTION: Duration = Duration::from_secs(1_800);
 /// Default maximum coinbase weight reservation (WU).
 pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
 
-/// Default miner graffiti byte budget.
-pub const DEFAULT_GRAFFITI_BUDGET: u8 = 16;
+/// Fixed coinbase `scriptSig` bytes reserved before `templateGraffiti` and
+/// `minerGraffiti`: BIP 34 height push (up to 6B) + sigop shield (3B) +
+/// `minerExtranonce` (16B).
+const FIXED_SCRIPTSIG_OVERHEAD: usize =
+    6 + OPEN_MODE_SIGOP_SHIELD.len() + MAX_MINER_EXTRANONCE_LEN;
+
+/// Maximum miner graffiti byte budget that fits within the 100-byte coinbase
+/// `scriptSig` limit alongside `template_graffiti_len` bytes of server graffiti.
+pub fn max_graffiti_budget(template_graffiti_len: usize) -> u8 {
+    let remaining = MAX_SCRIPTSIG_LEN
+        .saturating_sub(FIXED_SCRIPTSIG_OVERHEAD.saturating_add(template_graffiti_len));
+    remaining.min(usize::from(u8::MAX)) as u8
+}
 
 /// Default BIP 320 16-bit version rolling mask.
 #[doc(hidden)]
@@ -93,8 +104,10 @@ pub struct SlConfig {
     pub server_agent: String,
     /// Optional server graffiti inserted into `MiningJob.templateGraffiti`.
     pub template_graffiti: Vec<u8>,
-    /// Byte budget for `SubmitShare.minerGraffiti` (0 disables miner graffiti).
-    pub graffiti_budget: u8,
+    /// Byte budget for `SubmitShare.minerGraffiti` (`Some(0)` disables miner
+    /// graffiti; `None` auto-computes the remaining `scriptSig` headroom after
+    /// `template_graffiti`).
+    pub graffiti_budget: Option<u8>,
     /// Optional server-managed payout `scriptPubKey`.
     ///
     /// - `None`: Open Mode (`unallocatedSats = totalSats`), miners supply their
@@ -139,7 +152,7 @@ impl SlConfig {
             server_identity: "rbitcoin".to_owned(),
             server_agent: format!("rbitcoin/{}", env!("CARGO_PKG_VERSION")),
             template_graffiti: b"/rbitcoin/".to_vec(),
-            graffiti_budget: DEFAULT_GRAFFITI_BUDGET,
+            graffiti_budget: None,
             payout_script: None,
             min_difficulty: 1.0,
             start_difficulty: 1.0,
@@ -246,7 +259,7 @@ fn network_magic_u32(params: &ChainParams) -> u32 {
 pub fn validate_sl_limits(
     max_coinbase_weight: u32,
     template_graffiti_len: usize,
-    graffiti_budget: u8,
+    graffiti_budget: Option<u8>,
     template_interval: Duration,
 ) -> io::Result<()> {
     if template_interval.is_zero() {
@@ -269,18 +282,25 @@ pub fn validate_sl_limits(
     }
     // Worst-case scriptSig: BIP34 height push (up to 6B) + sigop shield (3B)
     // + minerExtranonce (16B) + templateGraffiti + graffitiBudget <= 100B.
-    let worst_scriptsig = 6
-        + OPEN_MODE_SIGOP_SHIELD.len()
-        + MAX_MINER_EXTRANONCE_LEN
-        + template_graffiti_len
-        + usize::from(graffiti_budget);
-    if worst_scriptsig > MAX_SCRIPTSIG_LEN {
+    let max_template = MAX_SCRIPTSIG_LEN.saturating_sub(FIXED_SCRIPTSIG_OVERHEAD);
+    if template_graffiti_len > max_template {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "sl: template_graffiti ({template_graffiti_len}) + graffiti_budget ({graffiti_budget}) exceeds 100-byte scriptSig headroom",
+                "sl: template_graffiti ({template_graffiti_len}) exceeds 100-byte scriptSig headroom (max {max_template})",
             ),
         ));
+    }
+    let max_budget = max_graffiti_budget(template_graffiti_len);
+    if let Some(budget) = graffiti_budget {
+        if budget > max_budget {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sl: template_graffiti ({template_graffiti_len}) + graffiti_budget ({budget}) exceeds 100-byte scriptSig headroom (max budget {max_budget})",
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -372,12 +392,15 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
     let network_magic = network_magic_u32(&config.chain.params);
     let pow_limit_le = config.chain.params.pow_limit.to_le_bytes();
 
+    let graffiti_budget = config
+        .graffiti_budget
+        .unwrap_or_else(|| max_graffiti_budget(config.template_graffiti.len()));
     let templates = TemplateManager::new(
         TemplateSettings {
             chain: Arc::clone(&config.chain),
             payout_script: config.payout_script,
             template_graffiti: config.template_graffiti,
-            graffiti_budget: config.graffiti_budget,
+            graffiti_budget,
             version_rolling_mask: config.version_rolling_mask,
             fee_delta: config.fee_delta,
             template_interval: config.template_interval,

@@ -1512,11 +1512,11 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
     assert!(err.contains("max_coinbase_weight"), "{err}");
 
     cfg.sl_max_coinbase_weight = 80_000;
-    cfg.sl_graffiti_budget = 90;
+    cfg.sl_graffiti_budget = Some(90);
     let err = cfg.validate().unwrap_err().to_string();
     assert!(err.contains("scriptSig headroom"), "{err}");
 
-    cfg.sl_graffiti_budget = 16;
+    cfg.sl_graffiti_budget = None;
     cfg.sl_payout_address = Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into());
     let err = cfg.validate().unwrap_err().to_string();
     assert!(err.contains("sl_payout_address"), "{err}");

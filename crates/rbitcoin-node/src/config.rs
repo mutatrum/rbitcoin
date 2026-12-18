@@ -582,8 +582,8 @@ pub struct NodeConfig {
     pub sl_payout_address: Option<String>,
     /// Server graffiti inserted into `MiningJob.templateGraffiti` (`--sl-graffiti`).
     pub sl_graffiti: String,
-    /// Miner graffiti byte budget (`--sl-graffiti-budget`).
-    pub sl_graffiti_budget: u8,
+    /// Miner graffiti byte budget (`--sl-graffiti-budget`; `None` uses remaining scriptSig headroom).
+    pub sl_graffiti_budget: Option<u8>,
     /// Minimum session difficulty floor (`--sl-min-difficulty`, stored as `f64::to_bits`).
     pub sl_min_difficulty_bits: u64,
     /// Maximum dynamic coinbase weight reservation in WU (`--sl-max-coinbase-weight`).
@@ -764,7 +764,7 @@ impl Default for NodeConfig {
             sl_ipc: None,
             sl_payout_address: None,
             sl_graffiti: "/rbitcoin/".to_owned(),
-            sl_graffiti_budget: rbitcoin_sl::DEFAULT_GRAFFITI_BUDGET,
+            sl_graffiti_budget: None,
             sl_min_difficulty_bits: 1.0f64.to_bits(),
             sl_max_coinbase_weight: rbitcoin_sl::DEFAULT_MAX_COINBASE_WEIGHT,
             sl_fee_delta: rbitcoin_sl::DEFAULT_FEE_DELTA,
@@ -2096,9 +2096,9 @@ impl NodeConfig {
                 self.sl_graffiti = val.to_owned();
             }
             "sl_graffiti_budget" => {
-                self.sl_graffiti_budget = val.parse().map_err(|_| {
+                self.sl_graffiti_budget = Some(val.parse().map_err(|_| {
                     NodeError::Config("conf sl_graffiti_budget: want bytes in 0..=255".into())
-                })?;
+                })?);
             }
             "sl_min_difficulty" => {
                 let d: f64 = val.parse().map_err(|_| {
