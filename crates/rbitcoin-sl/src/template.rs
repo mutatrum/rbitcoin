@@ -266,10 +266,9 @@ impl TemplateManager {
         // same-tip ntime refresh (matches sl-server's 25s watchdog cadence),
         // independent of `--sl-template-interval`.
         const KEEPALIVE_TEMPLATE_INTERVAL: Duration = Duration::from_secs(25);
+        let mut tip_rx = self.settings.chain.subscribe_tips();
         // Build the initial template immediately if a tip is already present.
         let _ = self.rebuild_if_needed(true).await;
-
-        let mut tip_rx = self.settings.chain.subscribe_tips();
         let mut interval = tokio::time::interval(self.settings.template_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut keepalive = std::pin::pin!(tokio::time::sleep_until(
@@ -282,7 +281,11 @@ impl TemplateManager {
                 res = tip_rx.recv() => {
                     match res {
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if matches!(self.rebuild_if_needed(true).await, Ok(Some(_))) {
+                            // Do not force: if `interval.tick()` (or an earlier
+                            // tip event) already built a template for this tip
+                            // and nothing else changed, skip emitting an
+                            // identical same-second job.
+                            if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
                                 keepalive
                                     .as_mut()
                                     .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
