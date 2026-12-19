@@ -183,6 +183,21 @@ impl TemplateManager {
         self.latest_rx.clone()
     }
 
+    /// Active chain tip hash, falling back to the last built template's
+    /// `prev_hash` if the live tip read is transiently unavailable.
+    pub(crate) fn active_prev_hash(&self) -> Option<[u8; 32]> {
+        self.settings
+            .chain
+            .tip_hash()
+            .map(|h| h.to_byte_array())
+            .or_else(|| {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_prev_hash
+            })
+    }
+
     /// Look up `job_id`, distinguishing `stale-prevhash` from `stale-job`.
     pub fn lookup_job(&self, job_id: u32) -> JobLookup {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,9 +531,13 @@ fn strip_witness_and_descendants(selected: &mut Vec<(Arc<Transaction>, rbitcoin_
 }
 
 fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
-    let Some(prev) = p
-        .chain
-        .mempool()
+    // Only read `template_prev` and select transactions from a maintained
+    // mempool. On `-blocksonly` (or whenever maintenance is disabled),
+    // `template_prev` is not updated on ordinary connects and the pool may
+    // still hold confirmed transactions, so build empty templates directly on
+    // `chain.tip_hash()`.
+    let maintained_mp = p.chain.mempool().filter(|m| m.pool_maintained());
+    let Some(prev) = maintained_mp
         .and_then(|m| m.template_prev())
         .or_else(|| p.chain.tip_hash().map(|h| h.to_byte_array()))
     else {
@@ -570,9 +589,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
         .map_err(|e| io::Error::other(format!("sl: versionbits: {e}")))?;
 
     let segwit_active = p.chain.params.segwit_active_at(height);
-    let mut selected = p
-        .chain
-        .mempool()
+    let mut selected = maintained_mp
         .map(|m| {
             let mut budget = m.template_budget(p.chain.block_min_tx_fee_sat_kvb());
             budget.max_weight_wu = MAX_BLOCK_WEIGHT.saturating_sub(u64::from(p.reserved_wu));
@@ -585,9 +602,7 @@ fn build_job_blocking(p: BuildParams<'_>) -> io::Result<Option<SlJob>> {
 
     // Ensure the chain/mempool parent did not advance during transaction
     // selection; otherwise discard this build and let the tip event rebuild.
-    let post_prev = p
-        .chain
-        .mempool()
+    let post_prev = maintained_mp
         .and_then(|m| m.template_prev())
         .or_else(|| p.chain.tip_hash().map(|h| h.to_byte_array()));
     if post_prev != Some(prev) {

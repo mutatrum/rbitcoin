@@ -64,7 +64,7 @@ const FIXED_SCRIPTSIG_OVERHEAD: usize = 6 + OPEN_MODE_SIGOP_SHIELD.len() + MAX_M
 
 /// Maximum miner graffiti byte budget that fits within the 100-byte coinbase
 /// `scriptSig` limit alongside `template_graffiti_len` bytes of server graffiti.
-pub fn max_graffiti_budget(template_graffiti_len: usize) -> u8 {
+pub(crate) fn max_graffiti_budget(template_graffiti_len: usize) -> u8 {
     let remaining = MAX_SCRIPTSIG_LEN
         .saturating_sub(FIXED_SCRIPTSIG_OVERHEAD.saturating_add(template_graffiti_len));
     remaining.min(usize::from(u8::MAX)) as u8
@@ -563,10 +563,9 @@ async fn bind_unix_checked(
         // peer can connect during a bind-to-chmod window and a racing listener
         // at `path` is never overwritten (fails atomically with `AlreadyExists`).
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
         let tmp_dir = loop {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".sl.{pid}.{seq}"));
+            let candidate = parent.join(format!(".s{seq}"));
             match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => break candidate,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -575,7 +574,19 @@ async fn bind_unix_checked(
         };
         let tmp_sock = tmp_dir.join("s");
         let bind_res = (|| -> io::Result<tokio::net::UnixListener> {
-            let listener = tokio::net::UnixListener::bind(&tmp_sock)?;
+            let listener = tokio::net::UnixListener::bind(&tmp_sock).map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidInput {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "sl: staged unix socket path {} exceeds sun_path limit for non-owner ipc_mode {mode:#o}: {e}",
+                            tmp_sock.display()
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
             std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(mode))?;
             std::fs::hard_link(&tmp_sock, path)?;
             Ok(listener)

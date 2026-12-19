@@ -391,7 +391,7 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
 #[tokio::test]
 async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     let tc = regtest_chain("sl-need-lower", 1);
-    let template_interval = Duration::from_secs(2);
+    let template_interval = Duration::from_millis(500);
     let mgr = TemplateManager::new(
         TemplateSettings {
             chain: Arc::clone(&tc.chain),
@@ -419,16 +419,16 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     mgr.report_coinbase_weight_need(1, 2_000);
     assert_eq!(mgr.current_reserved_wu(), 4_000);
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(Duration::from_millis(120), rx.recv())
             .await
             .is_err(),
         "sub-floor need must not publish a new job"
     );
 
-    // Raising above the floor must notify and publish immediately (before 2s interval).
+    // Raising above the floor must notify and publish immediately (before interval).
     mgr.report_coinbase_weight_need(1, 20_000);
     assert_eq!(mgr.current_reserved_wu(), 20_332);
-    let raised = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    let raised = tokio::time::timeout(Duration::from_millis(400), rx.recv())
         .await
         .expect("raised need must publish immediately")
         .unwrap();
@@ -436,13 +436,13 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
 
     // Wait past NEED_REBUILD_COOLDOWN (250 ms) so a mistaken notify on lower
     // would fire immediately rather than being masked by the cooldown, then
-    // ensure we are not right before a scheduled template_interval tick.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // align just after the next scheduled template_interval tick.
+    tokio::time::sleep(Duration::from_millis(260)).await;
     let until_tick = template_interval.saturating_sub(Duration::from_nanos(
         (initial_at.elapsed().as_nanos() % template_interval.as_nanos()) as u64,
     ));
-    if until_tick < Duration::from_millis(700) {
-        tokio::time::sleep(until_tick + Duration::from_millis(50)).await;
+    if until_tick < Duration::from_millis(250) {
+        tokio::time::sleep(until_tick + Duration::from_millis(30)).await;
     }
 
     // Lowering recomputes fleet_max immediately without immediate notify,
@@ -450,12 +450,12 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     mgr.report_coinbase_weight_need(1, 1_500);
     assert_eq!(mgr.current_reserved_wu(), 4_000);
     assert!(
-        tokio::time::timeout(Duration::from_millis(400), rx.recv())
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
             .await
             .is_err(),
         "lowering need must wait for interval"
     );
-    let lowered = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let lowered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("lowered need must publish on interval")
         .unwrap();
@@ -988,5 +988,185 @@ async fn pre_segwit_omits_witness_and_descendants() {
         other => panic!("expected ShareResponse, got {other:?}"),
     }
     assert_eq!(chain.tip_height(), Some(103));
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_ipc_group_mode_sets_permissions_and_rejects_active_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tc = regtest_chain("sl-unix-group", 1);
+    let sock_dir = TempDir::for_socket().unwrap();
+    let sock_path = sock_dir.path().join("g.sock");
+
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg.ipc = Some(sock_path.clone());
+    cfg.ipc_mode = 0o660;
+    let handle = run_sl(cfg).await.unwrap();
+
+    let mode = std::fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o660, "staged unix socket must have mode 0o660");
+
+    // Verify a client can connect and complete the SL handshake.
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (_prefix, _target_id, _target_le, job_frame) = run_handshake(&mut stream).await;
+    assert!(matches!(
+        decode_frame_io(&job_frame).unwrap(),
+        StratumMessage::MiningJob(_)
+    ));
+    drop(stream);
+
+    // A second listener on the same active socket must fail with AddrInUse.
+    let mut cfg2 = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg2.ipc = Some(sock_path.clone());
+    cfg2.ipc_mode = 0o660;
+    let err = run_sl(cfg2).await.err().expect("active socket must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    assert!(sock_path.exists());
+
+    handle.shutdown().await;
+    assert!(
+        !sock_path.exists(),
+        "group-mode unix socket should be unlinked on shutdown"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn template_manager_emits_keepalive_job_after_25s() {
+    let tc = regtest_chain("sl-keepalive", 1);
+    let mgr = TemplateManager::new(
+        TemplateSettings {
+            chain: Arc::clone(&tc.chain),
+            payout_script: None,
+            template_graffiti: b"/rbitcoin/".to_vec(),
+            graffiti_budget: 16,
+            version_rolling_mask: rbitcoin_sl::DEFAULT_VERSION_ROLLING_MASK,
+            fee_delta: 1_000,
+            template_interval: Duration::from_secs(60),
+            stale_job_retention: Duration::from_secs(120),
+            max_coinbase_weight: 80_000,
+        },
+        Arc::new(SlStats::default()),
+    );
+
+    let mut rx = mgr.subscribe_jobs();
+    let loop_task = mgr.spawn_loop();
+    let initial = rx.recv().await.expect("initial job");
+
+    // Before 25s, no keepalive job should be emitted.
+    tokio::time::advance(Duration::from_secs(24)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        rx.try_recv().is_err(),
+        "keepalive must not fire before 25s"
+    );
+
+    // Crossing 25s forces a same-tip refresh job.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let keepalive_job = rx.recv().await.expect("keepalive job after 25s");
+    assert_ne!(keepalive_job.job_id, initial.job_id);
+    assert_eq!(keepalive_job.prev_hash, initial.prev_hash);
+    assert!(!keepalive_job.clean_jobs);
+
+    loop_task.abort();
+}
+
+#[tokio::test]
+async fn default_graffiti_budget_accepts_limit_and_rejects_overflow() {
+    let tc = regtest_chain("sl-default-graffiti", 1);
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.payout_script = Some(ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()));
+    let handle = run_sl(cfg).await.unwrap();
+    let addr = handle.local_addr.expect("tcp listener bound");
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (prefix, target_id, target_le, job_frame) = run_handshake(&mut stream).await;
+    let job = match decode_frame_io(&job_frame).unwrap() {
+        StratumMessage::MiningJob(j) => j,
+        _ => unreachable!(),
+    };
+    // Default "/rbitcoin/" (10B) + 5B BIP34 + 4B sigop shield + 16B extranonce
+    // leaves 65 bytes of miner graffiti headroom (100 - 35 = 65).
+    assert_eq!(job.graffiti_budget, 65);
+
+    // 66 bytes exceeds the default budget and must be rejected.
+    let over = [b'x'; 66];
+    let bad_submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 1,
+        job_id: job.job_id,
+        nonce: 0,
+        ntime: job.ntime,
+        version: job.version,
+        miner_extranonce: &prefix,
+        miner_graffiti: &over,
+        miner_vout_count: 0,
+        miner_vouts: &[],
+        coinbase_weight_need: 1_000,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &bad_submit, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut rx = Vec::new();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for overflow ShareResponse")
+    .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 1);
+            assert_eq!(r.status, ShareStatus::Rejected);
+            assert_eq!(r.reason, "graffiti-budget-exceeded");
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
+    // Exactly 65 bytes must be accepted and mine a block.
+    let exact = [b'g'; 65];
+    let (nonce, need_wu) = solve_job_share(&job, &prefix, &exact, 0, &[], &target_le);
+    let ok_submit = encode_frame_vec(&StratumMessage::SubmitShare(SubmitShare {
+        share_id: 2,
+        job_id: job.job_id,
+        nonce,
+        ntime: job.ntime,
+        version: job.version,
+        miner_extranonce: &prefix,
+        miner_graffiti: &exact,
+        miner_vout_count: 0,
+        miner_vouts: &[],
+        coinbase_weight_need: need_wu,
+        target_id,
+    }))
+    .unwrap();
+    write_frame_timeout(&mut stream, &ok_submit, Duration::from_secs(5))
+        .await
+        .unwrap();
+    rx.clear();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
+    )
+    .await
+    .expect("timed out waiting for boundary ShareResponse")
+    .unwrap());
+    match decode_frame_io(&rx).unwrap() {
+        StratumMessage::ShareResponse(r) => {
+            assert_eq!(r.share_id, 2);
+            assert_eq!(r.status, ShareStatus::Accepted);
+            assert!(r.block_found);
+        }
+        other => panic!("expected ShareResponse, got {other:?}"),
+    }
+
     handle.shutdown().await;
 }

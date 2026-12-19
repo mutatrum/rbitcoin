@@ -562,9 +562,9 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     // to Layer 6b so ChainHub's accept lane decides their outcome.
     if !validated.meets_network
         && ctx
-            .chain
-            .tip_hash()
-            .is_some_and(|h| h.to_byte_array() != job.prev_hash)
+            .templates
+            .active_prev_hash()
+            .is_some_and(|p| p != job.prev_hash)
     {
         ctx.stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
         return send_share_response(
