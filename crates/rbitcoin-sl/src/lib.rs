@@ -178,6 +178,7 @@ pub struct SlStats {
     pub blocks_found: AtomicU64,
     pub active_sessions: AtomicUsize,
     pub proposal_checks_completed: AtomicU64,
+    pub proposal_checks_rejected: AtomicU64,
 }
 
 /// Handle to a running Stratum Local server.
@@ -524,6 +525,16 @@ async fn bind_unix_checked(
     mode: u32,
 ) -> io::Result<(tokio::net::UnixListener, (u64, u64), Option<u32>)> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+
+    // Validate that the published path itself fits in `sockaddr_un.sun_path`
+    // before probing or staging (in group mode, the shorter staged path could
+    // otherwise bind and hard-link an unconnectable socket).
+    std::os::unix::net::SocketAddr::from_pathname(path).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: invalid unix socket path {}: {e}", path.display()),
+        )
+    })?;
 
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {

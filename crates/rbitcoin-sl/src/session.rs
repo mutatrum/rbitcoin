@@ -535,6 +535,11 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
                 if map.get(&shape_key) == Some(&ShapeVerdict::Pending(pending_token)) {
                     match verdict {
                         Some(v) => {
+                            if v == ShapeVerdict::Invalid {
+                                stats
+                                    .proposal_checks_rejected
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             map.insert(shape_key, v);
                         }
                         None => {
@@ -756,7 +761,7 @@ fn validate_share_sync(
         ntime: job.ntime,
         nbits: job.nbits,
         height: job.height,
-        tx_count: u16::try_from(job.txs.len()).unwrap_or(u16::MAX),
+        tx_count: u16::try_from(1 + job.txs.len()).unwrap_or(u16::MAX),
         total_sats: job.total_sats,
         unallocated_sats: job.unallocated_sats,
         coinbase_weight_budget: job.coinbase_weight_budget,

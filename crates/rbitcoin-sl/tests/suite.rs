@@ -114,6 +114,41 @@ async fn read_frame<S: AsyncRead + Unpin>(
     }
 }
 
+async fn read_share_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    expected_job_id: u32,
+    expected_share_id: u8,
+    timeout: Duration,
+) -> (ShareStatus, bool, String) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for ShareResponse (job={expected_job_id}, share={expected_share_id})"
+        );
+        let got = tokio::time::timeout(remaining, read_frame(stream, &mut rx, MAX_FRAME_SIZE))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for ShareResponse (job={expected_job_id}, share={expected_share_id})"
+                )
+            })
+            .unwrap();
+        assert!(got, "stream closed before ShareResponse");
+        match decode_frame_io(&rx).unwrap() {
+            StratumMessage::ShareResponse(r) => {
+                assert_eq!(r.job_id, expected_job_id);
+                assert_eq!(r.share_id, expected_share_id);
+                return (r.status, r.block_found, r.reason.to_owned());
+            }
+            StratumMessage::MiningJob(_) | StratumMessage::SetTarget(_) => continue,
+            other => panic!("unexpected frame while waiting for ShareResponse: {other:?}"),
+        }
+    }
+}
+
 async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> (Vec<u8>, u8, [u8; 32], Vec<u8>) {
@@ -277,18 +312,11 @@ async fn tcp_open_mode_mines_block_and_enforces_rejections() {
     write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
-    match decode_frame_io(&rx).unwrap() {
-        StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.share_id, 3);
-            assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(r.block_found, "regtest share must find a block");
-            assert_eq!(r.reason, "");
-        }
-        other => panic!("expected ShareResponse, got {other:?}"),
-    }
+    let (status, block_found, reason) =
+        read_share_response(&mut stream, job.job_id, 3, Duration::from_secs(5)).await;
+    assert_eq!(status, ShareStatus::Accepted);
+    assert!(block_found, "regtest share must find a block");
+    assert_eq!(reason, "");
     assert_eq!(tc.chain.tip_height(), Some(3));
 
     handle.shutdown().await;
@@ -333,22 +361,10 @@ async fn unix_ipc_server_managed_mode_mines_block() {
         .await
         .unwrap();
 
-    let mut rx = Vec::new();
-    assert!(tokio::time::timeout(
-        Duration::from_secs(5),
-        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-    )
-    .await
-    .expect("timed out waiting for ShareResponse 1")
-    .unwrap());
-    match decode_frame_io(&rx).unwrap() {
-        StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.share_id, 10);
-            assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(r.block_found);
-        }
-        other => panic!("expected ShareResponse, got {other:?}"),
-    }
+    let (status, block_found, _reason) =
+        read_share_response(&mut stream, job.job_id, 10, Duration::from_secs(5)).await;
+    assert_eq!(status, ShareStatus::Accepted);
+    assert!(block_found);
     assert_eq!(tc.chain.tip_height(), Some(2));
 
     handle.shutdown().await;
@@ -388,10 +404,10 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     let tc = regtest_chain("sl-need-lower", 1);
-    let template_interval = Duration::from_millis(500);
+    let template_interval = Duration::from_secs(2);
     let mgr = TemplateManager::new(
         TemplateSettings {
             chain: Arc::clone(&tc.chain),
@@ -409,56 +425,39 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
 
     let mut rx = mgr.subscribe_jobs();
     let loop_task = mgr.spawn_loop();
-    let initial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("initial job timeout")
-        .unwrap();
-    let initial_at = tokio::time::Instant::now();
+    let initial = rx.recv().await.expect("initial job");
 
     // A need under the 4000 WU floor must not trigger a rebuild.
     mgr.report_coinbase_weight_need(1, 2_000);
     assert_eq!(mgr.current_reserved_wu(), 4_000);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(120), rx.recv())
-            .await
-            .is_err(),
+        rx.try_recv().is_err(),
         "sub-floor need must not publish a new job"
     );
 
     // Raising above the floor must notify and publish immediately (before interval).
     mgr.report_coinbase_weight_need(1, 20_000);
     assert_eq!(mgr.current_reserved_wu(), 20_332);
-    let raised = tokio::time::timeout(Duration::from_millis(400), rx.recv())
-        .await
-        .expect("raised need must publish immediately")
-        .unwrap();
+    let raised = rx.recv().await.expect("raised need must publish immediately");
     assert_ne!(raised.job_id, initial.job_id);
 
-    // Wait past NEED_REBUILD_COOLDOWN (250 ms) so a mistaken notify on lower
-    // would fire immediately rather than being masked by the cooldown, then
-    // align just after the next scheduled template_interval tick.
-    tokio::time::sleep(Duration::from_millis(260)).await;
-    let until_tick = template_interval.saturating_sub(Duration::from_nanos(
-        (initial_at.elapsed().as_nanos() % template_interval.as_nanos()) as u64,
-    ));
-    if until_tick < Duration::from_millis(250) {
-        tokio::time::sleep(until_tick + Duration::from_millis(30)).await;
-    }
-
     // Lowering recomputes fleet_max immediately without immediate notify,
-    // then publishes on the scheduled interval.
+    // then publishes on the scheduled interval tick.
     mgr.report_coinbase_weight_need(1, 1_500);
     assert_eq!(mgr.current_reserved_wu(), 4_000);
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+    tokio::task::yield_now().await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(150), rx.recv())
-            .await
-            .is_err(),
+        rx.try_recv().is_err(),
         "lowering need must wait for interval"
     );
-    let lowered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    tokio::time::advance(Duration::from_millis(600)).await;
+    let lowered = rx
+        .recv()
         .await
-        .expect("lowered need must publish on interval")
-        .unwrap();
+        .expect("lowered need must publish on interval");
     assert_ne!(lowered.job_id, raised.job_id);
     loop_task.abort();
 }
@@ -579,6 +578,14 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
         );
         tokio::task::yield_now().await;
     }
+    assert_eq!(
+        handle
+            .stats
+            .proposal_checks_rejected
+            .load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "valid payout shape must be cached as Valid, not Invalid"
+    );
 
     // A second version-1 share with a fresh extranonce must still be accepted
     // (not rejected as invalid-coinbase), proving bad-version was not cached.
@@ -640,20 +647,13 @@ async fn header_version_rejection_does_not_poison_valid_payout_shape() {
     write_frame_timeout(&mut stream, &submit_ok, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-        .await
-        .unwrap());
-    match decode_frame_io(&rx).unwrap() {
-        StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.share_id, 99);
-            assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(
-                r.block_found,
-                "corrected share with job.version must mine a block"
-            );
-        }
-        other => panic!("expected ShareResponse, got {other:?}"),
-    }
+    let (status, block_found, _reason) =
+        read_share_response(&mut stream, job.job_id, 99, Duration::from_secs(5)).await;
+    assert_eq!(status, ShareStatus::Accepted);
+    assert!(
+        block_found,
+        "corrected share with job.version must mine a block"
+    );
     assert_eq!(tc.chain.tip_height(), Some(3));
 
     handle.shutdown().await;
@@ -972,21 +972,10 @@ async fn pre_segwit_omits_witness_and_descendants() {
     write_frame_timeout(&mut stream, &submit, Duration::from_secs(5))
         .await
         .unwrap();
-    let mut rx = Vec::new();
-    assert!(tokio::time::timeout(
-        Duration::from_secs(5),
-        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-    )
-    .await
-    .expect("timed out waiting for ShareResponse")
-    .unwrap());
-    match decode_frame_io(&rx).unwrap() {
-        StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(r.block_found, "valid pre-SegWit block must connect");
-        }
-        other => panic!("expected ShareResponse, got {other:?}"),
-    }
+    let (status, block_found, _reason) =
+        read_share_response(&mut stream, job.job_id, 2, Duration::from_secs(5)).await;
+    assert_eq!(status, ShareStatus::Accepted);
+    assert!(block_found, "valid pre-SegWit block must connect");
     assert_eq!(chain.tip_height(), Some(103));
     handle.shutdown().await;
 }
@@ -1151,22 +1140,10 @@ async fn default_graffiti_budget_accepts_limit_and_rejects_overflow() {
     write_frame_timeout(&mut stream, &ok_submit, Duration::from_secs(5))
         .await
         .unwrap();
-    rx.clear();
-    assert!(tokio::time::timeout(
-        Duration::from_secs(5),
-        read_frame(&mut stream, &mut rx, MAX_FRAME_SIZE)
-    )
-    .await
-    .expect("timed out waiting for boundary ShareResponse")
-    .unwrap());
-    match decode_frame_io(&rx).unwrap() {
-        StratumMessage::ShareResponse(r) => {
-            assert_eq!(r.share_id, 2);
-            assert_eq!(r.status, ShareStatus::Accepted);
-            assert!(r.block_found);
-        }
-        other => panic!("expected ShareResponse, got {other:?}"),
-    }
+    let (status, block_found, _reason) =
+        read_share_response(&mut stream, job.job_id, 2, Duration::from_secs(5)).await;
+    assert_eq!(status, ShareStatus::Accepted);
+    assert!(block_found);
 
     handle.shutdown().await;
 }

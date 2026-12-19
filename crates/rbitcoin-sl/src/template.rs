@@ -281,9 +281,23 @@ impl TemplateManager {
         // same-tip ntime refresh (matches sl-server's 25s watchdog cadence),
         // independent of `--sl-template-interval`.
         const KEEPALIVE_TEMPLATE_INTERVAL: Duration = Duration::from_secs(25);
+        const BUILD_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+        let mut last_err_log: Option<Instant> = None;
+        let mut note_build_err = |trigger: &str, err: &io::Error| {
+            let now = Instant::now();
+            if last_err_log
+                .is_none_or(|t| now.saturating_duration_since(t) >= BUILD_ERR_LOG_INTERVAL)
+            {
+                rbitcoin_log::warn!("sl: template build ({trigger}) failed: {err}");
+                last_err_log = Some(now);
+            }
+        };
+
         let mut tip_rx = self.settings.chain.subscribe_tips();
         // Build the initial template immediately if a tip is already present.
-        let _ = self.rebuild_if_needed(true).await;
+        if let Err(err) = self.rebuild_if_needed(true).await {
+            note_build_err("initial", &err);
+        }
         let mut interval = tokio::time::interval(self.settings.template_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut keepalive = std::pin::pin!(tokio::time::sleep_until(
@@ -300,10 +314,14 @@ impl TemplateManager {
                             // tip event) already built a template for this tip
                             // and nothing else changed, skip emitting an
                             // identical same-second job.
-                            if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
-                                keepalive
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                            match self.rebuild_if_needed(false).await {
+                                Ok(Some(_)) => {
+                                    keepalive
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                                }
+                                Ok(None) => {}
+                                Err(err) => note_build_err("tip", &err),
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -315,21 +333,31 @@ impl TemplateManager {
                         tokio::time::sleep(wait).await;
                     }
                     last_need_rebuild = Instant::now();
-                    if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
-                        keepalive
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                    match self.rebuild_if_needed(false).await {
+                        Ok(Some(_)) => {
+                            keepalive
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                        }
+                        Ok(None) => {}
+                        Err(err) => note_build_err("need", &err),
                     }
                 }
                 _ = interval.tick() => {
-                    if matches!(self.rebuild_if_needed(false).await, Ok(Some(_))) {
-                        keepalive
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                    match self.rebuild_if_needed(false).await {
+                        Ok(Some(_)) => {
+                            keepalive
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
+                        }
+                        Ok(None) => {}
+                        Err(err) => note_build_err("interval", &err),
                     }
                 }
                 () = &mut keepalive => {
-                    let _ = self.rebuild_if_needed(true).await;
+                    if let Err(err) = self.rebuild_if_needed(true).await {
+                        note_build_err("keepalive", &err);
+                    }
                     keepalive
                         .as_mut()
                         .reset(tokio::time::Instant::now() + KEEPALIVE_TEMPLATE_INTERVAL);
