@@ -577,6 +577,9 @@ async fn bind_unix_checked(
         let tmp_dir = loop {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = parent.join(format!(".s{seq}"));
+            if candidate == path {
+                continue;
+            }
             match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => break candidate,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
