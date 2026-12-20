@@ -1515,9 +1515,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-local"
-version = "0.5.0"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64682d80b5310d7754342ca1bdf96847aabc6beed750352d51871919e20a34d1"
+checksum = "c19864170978c02ccb4ec40f3bf2c152128c53b8859bda2154ba46ac1ef3d8f6"
 dependencies = [
  "digest",
  "sha2",

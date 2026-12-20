@@ -378,9 +378,10 @@ async fn unix_ipc_server_managed_mode_mines_block() {
 #[tokio::test]
 async fn unix_ipc_refuses_regular_file_and_active_socket() {
     let tc = regtest_chain("sl-unix-checked", 1);
+    let sock_dir = TempDir::for_socket().unwrap();
 
     // 1. Regular file must not be deleted.
-    let regular = tc._dir.path().join("do-not-delete.txt");
+    let regular = sock_dir.path().join("do-not-delete.txt");
     std::fs::write(&regular, b"important").unwrap();
     let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg.ipc = Some(regular.clone());
@@ -389,7 +390,6 @@ async fn unix_ipc_refuses_regular_file_and_active_socket() {
     assert_eq!(std::fs::read(&regular).unwrap(), b"important");
 
     // 2. Active socket must fail with AddrInUse and stay alive.
-    let sock_dir = TempDir::for_socket().unwrap();
     let active_sock = sock_dir.path().join("a.sock");
     let mut cfg1 = SlConfig::with_defaults(Arc::clone(&tc.chain));
     cfg1.ipc = Some(active_sock.clone());
@@ -440,7 +440,10 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     // Raising above the floor must notify and publish immediately (before interval).
     mgr.report_coinbase_weight_need(1, 20_000);
     assert_eq!(mgr.current_reserved_wu(), 20_332);
-    let raised = rx.recv().await.expect("raised need must publish immediately");
+    let raised = rx
+        .recv()
+        .await
+        .expect("raised need must publish immediately");
     assert_ne!(raised.job_id, initial.job_id);
 
     // Lowering recomputes fleet_max immediately without immediate notify,
@@ -1050,10 +1053,7 @@ async fn template_manager_emits_keepalive_job_after_25s() {
     // Before 25s, no keepalive job should be emitted.
     tokio::time::advance(Duration::from_secs(24)).await;
     tokio::task::yield_now().await;
-    assert!(
-        rx.try_recv().is_err(),
-        "keepalive must not fire before 25s"
-    );
+    assert!(rx.try_recv().is_err(), "keepalive must not fire before 25s");
 
     // Crossing 25s forces a same-tip refresh job.
     tokio::time::advance(Duration::from_secs(2)).await;

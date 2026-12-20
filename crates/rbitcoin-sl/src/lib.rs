@@ -23,10 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stratum_local::server::extranonce::{ExtranonceAllocator, QUARANTINE_DURATION};
-use stratum_local::{
-    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
-    TESTNET5_MAGIC,
-};
+use stratum_local::{MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN, TESTNET5_MAGIC};
 use template::{
     TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_MODE_SIGOP_SHIELD,
 };
@@ -57,17 +54,14 @@ const MAX_STALE_JOB_RETENTION: Duration = Duration::from_secs(1_800);
 /// Default maximum coinbase weight reservation (WU).
 pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
 
-/// Fixed coinbase `scriptSig` bytes reserved before `templateGraffiti` and
-/// `minerGraffiti`: BIP 34 height push (up to 6B) + sigop shield (3B) +
-/// `minerExtranonce` (16B).
-const FIXED_SCRIPTSIG_OVERHEAD: usize = 6 + OPEN_MODE_SIGOP_SHIELD.len() + MAX_MINER_EXTRANONCE_LEN;
+/// Maximum `scriptSigHead` length before `templateGraffiti`: BIP 34 height
+/// push (up to 6B) + sigop shield (3B).
+const MAX_SCRIPT_SIG_HEAD_LEN: usize = 6 + OPEN_MODE_SIGOP_SHIELD.len();
 
 /// Maximum miner graffiti byte budget that fits within the 100-byte coinbase
 /// `scriptSig` limit alongside `template_graffiti_len` bytes of server graffiti.
 pub(crate) fn max_graffiti_budget(template_graffiti_len: usize) -> u8 {
-    let remaining = MAX_SCRIPTSIG_LEN
-        .saturating_sub(FIXED_SCRIPTSIG_OVERHEAD.saturating_add(template_graffiti_len));
-    remaining.min(usize::from(u8::MAX)) as u8
+    stratum_local::max_graffiti_budget(MAX_SCRIPT_SIG_HEAD_LEN, template_graffiti_len, 0)
 }
 
 /// Default BIP 320 16-bit version rolling mask.
@@ -282,7 +276,7 @@ pub fn validate_sl_limits(
     }
     // Worst-case scriptSig: BIP34 height push (up to 6B) + sigop shield (3B)
     // + minerExtranonce (16B) + templateGraffiti + graffitiBudget <= 100B.
-    let max_template = MAX_SCRIPTSIG_LEN.saturating_sub(FIXED_SCRIPTSIG_OVERHEAD);
+    let max_template = usize::from(max_graffiti_budget(0));
     if template_graffiti_len > max_template {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
