@@ -434,24 +434,12 @@ pub fn getblockheader(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     let hash_hex = params.req_str(0, "blockhash")?;
     let verbose = params.opt_bool(1, "verbose")?.unwrap_or(true);
     let hash = parse_hash32_display(hash_hex)?;
-    if let Some(height) = ctx
+    if let Some((view, rec)) = ctx
         .query
-        .height_of_hash(&hash)
+        .pin_active_header(&hash)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
-        if let Some((header_fk, rec)) = ctx
-            .query
-            .get_header_by_hash(&hash)
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            .filter(|(_, r)| r.hash == hash)
-        {
-            let at = ActiveAt {
-                hash,
-                height,
-                header_fk,
-            };
-            return active_block_header(ctx, &at, &rec, verbose);
-        }
+        return active_block_header(ctx, &view, &rec, verbose);
     }
     off_chain_block_header(ctx, &hash, verbose)
 }
@@ -604,7 +592,7 @@ pub(crate) fn verbose_header_from_record(
 
 fn active_block_header(
     ctx: &RpcContext,
-    at: &ActiveAt,
+    view: &rbitcoin_query::ChainView,
     rec: &rbitcoin_store::HeaderRecord,
     verbose: bool,
 ) -> Result<Value, Value> {
@@ -616,21 +604,21 @@ fn active_block_header(
         return Ok(json!(header_hex(&hdr)?));
     }
     let prev = prev_hash_of(ctx, rec)?;
-    let chainwork = chainwork_hex(ctx, Some(at.height));
+    let chainwork = chainwork_hex(ctx, Some(view.height));
     let mut obj = verbose_header_from_record(
         ctx,
         rec,
         HeaderJsonFields {
-            header_fk: at.header_fk,
-            height: at.height,
+            header_fk: view.header_fk,
+            height: view.height,
             prev_hash: Some(&prev),
             chainwork: &chainwork,
             confirmations: -1,
             nextblockhash: None,
         },
     )?;
-    if !at.finish(ctx, &mut obj)? {
-        return off_chain_block_header(ctx, &at.hash, true);
+    if !ctx.finish_active_block_json(view, &mut obj)? {
+        return off_chain_block_header(ctx, &view.hash, true);
     }
     Ok(obj)
 }
@@ -930,20 +918,15 @@ pub(crate) fn work_through_height(ctx: &RpcContext, tip: Height) -> bitcoin::Wor
 
 pub(crate) fn header_base_work(
     ctx: &RpcContext,
-    height: Height,
-    fk: Fk,
+    view: &rbitcoin_query::ChainView,
     rec: &rbitcoin_store::HeaderRecord,
 ) -> Result<bitcoin::Work, Value> {
     let is_live = || {
-        ctx.query
-            .store()
-            .confirmed
-            .get(height)
-            .map(|slot| slot == Some(fk))
+        view.still_live(&ctx.query)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))
     };
     if is_live()? {
-        let w = work_through_height(ctx, height);
+        let w = work_through_height(ctx, view.height);
         if is_live()? {
             return Ok(w);
         }
@@ -951,7 +934,7 @@ pub(crate) fn header_base_work(
     if let Some(loc) = off_chain_header(ctx, &rec.hash)? {
         return Ok(loc.work);
     }
-    Ok(work_through_height(ctx, height))
+    Ok(work_through_height(ctx, view.height))
 }
 
 /// 32-byte BE chainwork hex (regtest = 2 per block). Empty store → 64 zeros.
@@ -1162,130 +1145,289 @@ pub fn getblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
         None => opt_verbosity(params, 1, "verbose")?,
     };
     let hash = parse_hash32_display(hash_hex)?;
-    let height = match ctx
+    // Every read below goes through this view's header fk, so a reorg after
+    // pinning cannot mix this block with another. The block is reported as
+    // active only while `confirmed[height]` still holds it.
+    let (view, rec) = match ctx
         .query
-        .height_of_hash(&hash)
+        .pin_active_header(&hash)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
-        Some(h) => h,
+        Some(pair) => pair,
         None => return getblock_unknown_hash(ctx, hash, verbosity),
     };
-    // Every read below goes through this hash's own header fk, so a reorg
-    // after the height lookup cannot mix this block with another. The block
-    // is reported as active only while `confirmed[height]` still holds it.
-    let (header_fk, rec) = ctx
-        .query
-        .get_header_by_hash(&hash)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .filter(|(_, r)| r.hash == hash)
-        .ok_or_else(|| rpc_error(ERR_MISC, "header missing"))?;
-    let at = ActiveAt {
-        hash,
-        height,
-        header_fk,
-    };
     if verbosity == 1 {
-        return getblock_v1(ctx, &at, rec);
+        return getblock_v1(ctx, &view, rec);
     }
-    getblock_body(ctx, &at, rec, verbosity)
+    getblock_body(ctx, &view, rec, verbosity)
+}
+
+/// Hook points for the single unified `ChainView` test seam in debug builds.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainViewHookPoint {
+    /// After pinning a `ChainView` and before reading body / next header / stats.
+    BeforeRead,
+    /// After reading and before confirming `still_live` / `still_current` / `slots_around`.
+    BeforeRecheck,
 }
 
 #[cfg(debug_assertions)]
-type ChainHook = Box<dyn FnOnce(&RpcContext)>;
+type ChainViewHookMany = Box<dyn FnMut(&RpcContext, ChainViewHookPoint)>;
+
+#[cfg(debug_assertions)]
+enum ChainViewHook {
+    Once {
+        at: ChainViewHookPoint,
+        f: Box<dyn FnOnce(&RpcContext)>,
+    },
+    Many(ChainViewHookMany),
+}
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static BEFORE_GETBLOCK_FINISH: std::cell::RefCell<Option<ChainHook>> =
-        const { std::cell::RefCell::new(None) };
-    static AFTER_GETTXOUT_FK_LOOKUP: std::cell::RefCell<Option<ChainHook>> =
-        const { std::cell::RefCell::new(None) };
-    static BEFORE_UTXO_BATCH_CONTINUE: std::cell::RefCell<Option<ChainHook>> =
+    static CHAIN_VIEW_HOOK: std::cell::RefCell<Option<ChainViewHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` once in the next `getblock` on this thread, after the body and
-/// before the reads `ActiveAt::finish` makes last.
+/// Run `f` once at `at` in the next pinned `ChainView` read on this thread.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn before_next_getblock_finish(f: impl FnOnce(&RpcContext) + 'static) {
-    BEFORE_GETBLOCK_FINISH.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+pub fn on_next_chain_view(at: ChainViewHookPoint, f: impl FnOnce(&RpcContext) + 'static) {
+    CHAIN_VIEW_HOOK.with(|h| *h.borrow_mut() = Some(ChainViewHook::Once { at, f: Box::new(f) }));
 }
 
-/// Run `f` once in the next `gettxout` on this thread right after resolving
-/// a confirmed transaction fk and before reading spentness or output fields.
+/// Run `f` at each [`ChainViewHookPoint`] of the next pinned `ChainView` read
+/// on this thread.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn after_next_gettxout_fk_lookup(f: impl FnOnce(&RpcContext) + 'static) {
-    AFTER_GETTXOUT_FK_LOOKUP.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-
-/// Run `f` once in the next multi-outpoint UTXO lookup on this thread before
-/// reading the second outpoint in the batch.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn before_next_utxo_batch_continue(f: impl FnOnce(&RpcContext) + 'static) {
-    BEFORE_UTXO_BATCH_CONTINUE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+pub fn during_next_chain_view(f: impl FnMut(&RpcContext, ChainViewHookPoint) + 'static) {
+    CHAIN_VIEW_HOOK.with(|h| *h.borrow_mut() = Some(ChainViewHook::Many(Box::new(f))));
 }
 
 #[cfg(debug_assertions)]
-fn fire_after_gettxout_fk_lookup(ctx: &RpcContext) {
-    if let Some(f) = AFTER_GETTXOUT_FK_LOOKUP.with(|h| h.borrow_mut().take()) {
-        f(ctx);
+struct ScopedChainViewHook(Option<ChainViewHook>);
+
+#[cfg(debug_assertions)]
+impl ScopedChainViewHook {
+    fn take() -> Self {
+        Self(CHAIN_VIEW_HOOK.with(|h| h.borrow_mut().take()))
     }
-}
 
-#[cfg(debug_assertions)]
-fn fire_before_utxo_batch_continue(ctx: &RpcContext) {
-    if let Some(f) = BEFORE_UTXO_BATCH_CONTINUE.with(|h| h.borrow_mut().take()) {
-        f(ctx);
-    }
-}
-
-/// A block `height_of_hash` placed on the active chain, and its header fk.
-/// The fields read by height are this block's only if `confirmed[height]`
-/// still holds it after they are read: a disconnect clears that slot before
-/// it pops the fence, and a lower slot is cleared only after this one.
-struct ActiveAt {
-    hash: [u8; 32],
-    height: Height,
-    header_fk: Fk,
-}
-
-impl ActiveAt {
-    /// The reads made after every other field. `confirmations`,
-    /// `nextblockhash`, and membership come from one sample of the tip, this
-    /// slot, and the one above it. `false` when `confirmed[height]` no longer
-    /// holds this block or the next block is not its child, as Core checks.
-    /// A read that fails is Core's `-32603`, not a disconnected block.
-    fn finish(&self, ctx: &RpcContext, obj: &mut Value) -> Result<bool, Value> {
-        #[cfg(debug_assertions)]
-        if let Some(f) = BEFORE_GETBLOCK_FINISH.with(|h| h.borrow_mut().take()) {
-            f(ctx);
+    fn fire(&mut self, ctx: &RpcContext, point: ChainViewHookPoint) {
+        match self.0.as_mut() {
+            Some(ChainViewHook::Once { at, .. }) if *at == point => {
+                if let Some(ChainViewHook::Once { f, .. }) = self.0.take() {
+                    f(ctx);
+                }
+            }
+            Some(ChainViewHook::Many(f)) => f(ctx, point),
+            _ => {}
         }
-        let slots = ctx
-            .query
-            .slots_around(self.height)
-            .map_err(|e| rpc_error(ERR_INTERNAL, e.to_string()))?;
-        let child = slots
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn fire_chain_view_hook(ctx: &RpcContext, point: ChainViewHookPoint) {
+    let taken = CHAIN_VIEW_HOOK.with(|h| h.borrow_mut().take());
+    match taken {
+        Some(ChainViewHook::Once { at, f }) if at == point => f(ctx),
+        Some(other) => {
+            // Put unmatched `Once` and scoped `Many` hooks back untouched so
+            // `during_next_chain_view` only fires inside `ScopedChainViewHook`.
+            CHAIN_VIEW_HOOK.with(|h| *h.borrow_mut() = Some(other));
+        }
+        None => {}
+    }
+}
+
+/// Active-chain tail around a pinned [`rbitcoin_query::ChainView`]: tip height
+/// and verified child hash at `view.height + 1`.
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveViewTail {
+    pub tip: u32,
+    pub next_hash: Option<[u8; 32]>,
+}
+
+/// Outcome of a single-attempt pinned block read that aborts on reorg.
+pub(crate) enum PinnedReadError<E> {
+    Moved,
+    Inner(E),
+}
+
+impl PinnedReadError<Value> {
+    pub(crate) fn into_rpc(self, on_moved: impl FnOnce() -> Value) -> Value {
+        match self {
+            Self::Moved => on_moved(),
+            Self::Inner(err) => err,
+        }
+    }
+}
+
+/// Samples before a prefix-stable tip read gives up on a chain that keeps reorging.
+const PINNED_TIP_SAMPLES: u32 = 8;
+
+impl RpcContext {
+    /// Sample `slots_around(view.height)` and return `Ok(None)` if `view` was
+    /// disconnected or its child at `height + 1` is foreign. Store read errors
+    /// propagate so callers do not disguise I/O failures as disconnected blocks.
+    pub(crate) fn confirm_active_view(
+        &self,
+        view: &rbitcoin_query::ChainView,
+    ) -> Result<Option<ActiveViewTail>, rbitcoin_query::QueryError> {
+        #[cfg(debug_assertions)]
+        fire_chain_view_hook(self, ChainViewHookPoint::BeforeRecheck);
+        let slots = self.query.slots_around(view.height)?;
+        let child_ok = slots
             .next
             .as_ref()
-            .is_none_or(|next| next.prev_fk == self.header_fk);
-        if slots.at != Some(self.header_fk) || !child {
-            return Ok(false);
+            .is_none_or(|next| next.prev_fk == view.header_fk);
+        if slots.at != Some(view.header_fk) || !child_ok {
+            return Ok(None);
         }
-        let Some(o) = obj.as_object_mut() else {
-            return Ok(true);
-        };
         let tip = slots.tip.map_or(0, |h| h.0);
-        o.insert(
-            "confirmations".into(),
-            json!(tip.saturating_sub(self.height.0).saturating_add(1)),
-        );
-        match slots.next {
-            Some(next) => o.insert("nextblockhash".into(), json!(hash_hex_display(&next.hash))),
-            None => o.remove("nextblockhash"),
+        Ok(Some(ActiveViewTail {
+            tip,
+            next_hash: slots.next.map(|next| next.hash),
+        }))
+    }
+
+    /// Patch `confirmations` and `nextblockhash` on a JSON block/header object
+    /// from one `slots_around` sample. Returns `Ok(false)` on disconnect or
+    /// foreign child; store read errors become Core's `-32603`.
+    pub(crate) fn finish_active_block_json(
+        &self,
+        view: &rbitcoin_query::ChainView,
+        obj: &mut Value,
+    ) -> Result<bool, Value> {
+        let Some(tail) = self
+            .confirm_active_view(view)
+            .map_err(|e| rpc_error(ERR_INTERNAL, e.to_string()))?
+        else {
+            return Ok(false);
         };
+        if let Some(o) = obj.as_object_mut() {
+            o.insert(
+                "confirmations".into(),
+                json!(tail.tip.saturating_sub(view.height.0).saturating_add(1)),
+            );
+            match tail.next_hash {
+                Some(next) => o.insert("nextblockhash".into(), json!(hash_hex_display(&next))),
+                None => o.remove("nextblockhash"),
+            };
+        }
         Ok(true)
+    }
+
+    /// Pin the active header at `height`, optionally verifying `expected_hash`.
+    pub(crate) fn pin_active_block(
+        &self,
+        height: Height,
+        expected_hash: Option<[u8; 32]>,
+    ) -> Result<(rbitcoin_query::ChainView, rbitcoin_store::HeaderRecord), PinnedReadError<Value>>
+    {
+        let (header_fk, rec) = self
+            .query
+            .header_at_height(height)
+            .map_err(|e| PinnedReadError::Inner(rpc_error(ERR_MISC, e.to_string())))?
+            .filter(|(_, r)| expected_hash.is_none_or(|want| r.hash == want))
+            .ok_or(PinnedReadError::Moved)?;
+        let view = rbitcoin_query::ChainView {
+            height,
+            hash: rec.hash,
+            header_fk,
+        };
+        Ok((view, rec))
+    }
+
+    /// Run a single-attempt read against `view`, aborting with
+    /// [`PinnedReadError::Moved`] if `view` is no longer live when done.
+    pub(crate) fn pinned_block_read<T>(
+        &self,
+        view: &rbitcoin_query::ChainView,
+        body: impl FnOnce() -> Result<T, Value>,
+    ) -> Result<T, PinnedReadError<Value>> {
+        #[cfg(debug_assertions)]
+        let mut hook = ScopedChainViewHook::take();
+        #[cfg(debug_assertions)]
+        hook.fire(self, ChainViewHookPoint::BeforeRead);
+        let value = body().map_err(PinnedReadError::Inner)?;
+        #[cfg(debug_assertions)]
+        hook.fire(self, ChainViewHookPoint::BeforeRecheck);
+        let live = view
+            .still_live(&self.query)
+            .map_err(|e| PinnedReadError::Inner(rpc_error(ERR_MISC, e.to_string())))?;
+        if !live {
+            return Err(PinnedReadError::Moved);
+        }
+        Ok(value)
+    }
+
+    /// Run a prefix-stable tip read (tip extensions keep the first sample).
+    /// Samples `disconnect_gen` before pinning so away-and-back reorgs retry.
+    pub(crate) fn pinned_chain_read<T>(
+        &self,
+        mut body: impl FnMut(
+            &rbitcoin_query::ChainView,
+            &rbitcoin_store::HeaderRecord,
+        ) -> Result<T, Value>,
+    ) -> Result<(rbitcoin_query::ChainView, rbitcoin_store::HeaderRecord, T), Value> {
+        #[cfg(debug_assertions)]
+        let mut hook = ScopedChainViewHook::take();
+        let disconnects = || {
+            self.query
+                .disconnect_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let mut samples = 0;
+        loop {
+            let gen = disconnects();
+            let sampled = (|| -> Result<_, Value> {
+                let tip = self
+                    .query
+                    .tip_height()
+                    .ok_or_else(|| rpc_error(ERR_MISC, "no tip"))?;
+                let (header_fk, rec) = self
+                    .query
+                    .header_at_height(tip)
+                    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+                    .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
+                let view = rbitcoin_query::ChainView {
+                    height: tip,
+                    hash: rec.hash,
+                    header_fk,
+                };
+                #[cfg(debug_assertions)]
+                hook.fire(self, ChainViewHookPoint::BeforeRead);
+                let out = body(&view, &rec)?;
+                #[cfg(debug_assertions)]
+                hook.fire(self, ChainViewHookPoint::BeforeRecheck);
+                Ok((view, rec, out))
+            })();
+            // Read the slot before the generation: disconnect moves generation
+            // after clearing the slot, so away-and-back reorgs fail this check.
+            samples += 1;
+            let (held, live_err) = match sampled.as_ref() {
+                Ok((view, ..)) => match view.still_live(&self.query) {
+                    Ok(true) => (disconnects() == gen, None),
+                    Ok(false) => (false, None),
+                    Err(e) => (false, Some(rpc_error(ERR_MISC, e.to_string()))),
+                },
+                Err(_) => (false, None),
+            };
+            match sampled {
+                Ok(ok) if held => return Ok(ok),
+                Err(e) if samples == PINNED_TIP_SAMPLES => return Err(e),
+                Ok(_) if samples == PINNED_TIP_SAMPLES => {
+                    return Err(
+                        live_err.unwrap_or_else(|| rpc_error(ERR_MISC, "the chain kept reorging"))
+                    );
+                }
+                _ => {}
+            }
+            wait_chain_tip(self);
+        }
     }
 }
 
@@ -1305,20 +1447,20 @@ fn prev_hash_of(ctx: &RpcContext, rec: &rbitcoin_store::HeaderRecord) -> Result<
 /// `pruneheight`; that body has no coinbase to show.
 fn getblock_v1(
     ctx: &RpcContext,
-    at: &ActiveAt,
+    view: &rbitcoin_query::ChainView,
     rec: rbitcoin_store::HeaderRecord,
 ) -> Result<Value, Value> {
     let misc = |e: rbitcoin_query::QueryError| rpc_error(ERR_MISC, e.to_string());
-    let ids = ctx.query.header_txids(at.header_fk).map_err(misc)?;
+    let ids = ctx.query.header_txids(view.header_fk).map_err(misc)?;
     let txids: Vec<String> = ids.iter().map(hash_hex_display).collect();
     let mut obj = json!({
-        "hash": hash_hex_display(&at.hash),
-        "confirmations": confirmations(ctx, at.height),
-        "height": at.height.0,
+        "hash": hash_hex_display(&view.hash),
+        "confirmations": confirmations(ctx, view.height),
+        "height": view.height.0,
         "version": rec.version,
         "merkleroot": hash_hex_display(&rec.merkle_root),
         "time": rec.timestamp,
-        "mediantime": rbitcoin_query::median_time_past(ctx.query.as_ref(), at.height)
+        "mediantime": rbitcoin_query::median_time_past(ctx.query.as_ref(), view.height)
             .unwrap_or(rec.timestamp),
         "nonce": rec.nonce,
         "bits": format!("{:08x}", rec.bits),
@@ -1326,16 +1468,23 @@ fn getblock_v1(
         "tx": txids,
     });
     insert_previousblockhash(&mut obj, &prev_hash_of(ctx, &rec)?);
-    enrich_block_header_json(&mut obj, ctx, rec.version, rec.bits, Some(at.height), None);
+    enrich_block_header_json(
+        &mut obj,
+        ctx,
+        rec.version,
+        rec.bits,
+        Some(view.height),
+        None,
+    );
     // Core verbosity 1 carries size/strippedsize/weight (mempool's block
     // indexer stores them NOT NULL). txstat answers without a reconstruct;
     // if the body is gone the fields are left out rather than failing.
-    if let Ok(Some((size, weight))) = ctx.query.block_size_weight(at.header_fk) {
+    if let Ok(Some((size, weight))) = ctx.query.block_size_weight(view.header_fk) {
         insert_size_weight(&mut obj, u64::from(size), u64::from(weight));
     }
     let cb_fk = ctx
         .query
-        .header_tx_fks(at.header_fk, Some(&at.hash))
+        .header_tx_fks(view.header_fk, Some(&view.hash))
         .map_err(misc)?
         .and_then(|fks| fks.first().copied());
     if let Some(fk) = cb_fk {
@@ -1345,8 +1494,8 @@ fn getblock_v1(
             Err(e) => return Err(misc(e)),
         }
     }
-    if !at.finish(ctx, &mut obj)? {
-        return getblock_unknown_hash(ctx, at.hash, 1);
+    if !ctx.finish_active_block_json(view, &mut obj)? {
+        return getblock_unknown_hash(ctx, view.hash, 1);
     }
     Ok(obj)
 }
@@ -1354,17 +1503,19 @@ fn getblock_v1(
 /// Verbosity 0 and >= 2: the body and its prevout edges from one header fk.
 fn getblock_body(
     ctx: &RpcContext,
-    at: &ActiveAt,
+    view: &rbitcoin_query::ChainView,
     rec: rbitcoin_store::HeaderRecord,
     verbosity: u32,
 ) -> Result<Value, Value> {
     let misc = |e: rbitcoin_query::QueryError| rpc_error(ERR_MISC, e.to_string());
     let pruned = |e| map_query(e, ERR_MISC, "Block not available (pruned data)");
-    ctx.query.require_seqsigwit_at(at.height).map_err(pruned)?;
+    ctx.query
+        .require_seqsigwit_at(view.height)
+        .map_err(pruned)?;
     let prev = prev_hash_of(ctx, &rec)?;
     let fks = ctx
         .query
-        .header_tx_fks(at.header_fk, Some(&at.hash))
+        .header_tx_fks(view.header_fk, Some(&view.hash))
         .map_err(misc)?
         .ok_or_else(|| {
             misc(rbitcoin_store::StoreError::Corrupt(
@@ -1375,7 +1526,7 @@ fn getblock_body(
         .query
         .reconstruct_archived_block_from_parts(rec, fks.clone())
         .map_err(pruned)?;
-    if block.block_hash().to_byte_array() != at.hash {
+    if block.block_hash().to_byte_array() != view.hash {
         return Err(misc(rbitcoin_store::StoreError::Corrupt(
             "reconstruct hash mismatch",
         )));
@@ -1393,13 +1544,13 @@ fn getblock_body(
         .map(|tx| hash_hex_display(&tx.compute_txid().to_byte_array()))
         .collect();
     let mut obj = json!({
-        "hash": hash_hex_display(&at.hash),
-        "confirmations": confirmations(ctx, at.height),
-        "height": at.height.0,
+        "hash": hash_hex_display(&view.hash),
+        "confirmations": confirmations(ctx, view.height),
+        "height": view.height.0,
         "version": block.header.version.to_consensus(),
         "merkleroot": hash_hex_display(&block.header.merkle_root.to_byte_array()),
         "time": block.header.time,
-        "mediantime": rbitcoin_query::median_time_past(ctx.query.as_ref(), at.height)
+        "mediantime": rbitcoin_query::median_time_past(ctx.query.as_ref(), view.height)
             .unwrap_or(block.header.time),
         "nonce": block.header.nonce,
         "bits": format!("{:08x}", block.header.bits.to_consensus()),
@@ -1412,7 +1563,7 @@ fn getblock_body(
         ctx,
         block.header.version.to_consensus(),
         block.header.bits.to_consensus(),
-        Some(at.height),
+        Some(view.height),
         None,
     );
     if let Some(cb) = block.txdata.first() {
@@ -1421,13 +1572,13 @@ fn getblock_body(
     if verbosity >= 2 {
         insert_block_size_fields(&mut obj, &block);
         let undo = BlockUndo {
-            header_fk: at.header_fk,
+            header_fk: view.header_fk,
             fks,
         };
         obj["tx"] = json!(getblock_tx_json(ctx, &block, Some(&undo), verbosity)?);
     }
-    if !at.finish(ctx, &mut obj)? {
-        return disconnected_block_value(ctx, &at.hash, &block, verbosity);
+    if !ctx.finish_active_block_json(view, &mut obj)? {
+        return disconnected_block_value(ctx, &view.hash, &block, verbosity);
     }
     Ok(obj)
 }
@@ -1609,8 +1760,6 @@ fn confirmed_coin_at_view(
     else {
         return Ok(ConfirmedCoin::NotInChain);
     };
-    #[cfg(debug_assertions)]
-    fire_after_gettxout_fk_lookup(ctx);
     if !ctx
         .query
         .store()
@@ -1706,10 +1855,6 @@ fn read_utxos_at_view(
 ) -> Result<Vec<Option<PinnedCoin>>, Value> {
     let mut confirmed = Vec::with_capacity(outpoints.len());
     for &(txid, vout) in outpoints {
-        #[cfg(debug_assertions)]
-        if confirmed.len() == 1 {
-            fire_before_utxo_batch_continue(ctx);
-        }
         confirmed.push(confirmed_coin_at_view(ctx, view, &txid, vout)?);
     }
     Ok(apply_mempool_overlay(
@@ -1726,6 +1871,8 @@ pub(crate) fn lookup_utxos_pinned(
     outpoints: &[([u8; 32], u32)],
     include_mempool: bool,
 ) -> Result<PinnedUtxoBatch, UtxoLookupError> {
+    #[cfg(debug_assertions)]
+    let mut hook = ScopedChainViewHook::take();
     let misc =
         |e: rbitcoin_query::QueryError| UtxoLookupError::Rpc(rpc_error(ERR_MISC, e.to_string()));
     let mut last_error = "chain view moved";
@@ -1748,6 +1895,8 @@ pub(crate) fn lookup_utxos_pinned(
         };
         let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
             .map_err(UtxoLookupError::Rpc)?;
+        #[cfg(debug_assertions)]
+        hook.fire(ctx, ChainViewHookPoint::BeforeRecheck);
         let current = view.still_current(&ctx.query).map_err(misc)?;
         if current && rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_ok() {
             return Ok(PinnedUtxoBatch {
@@ -1887,8 +2036,9 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// P2MR (draft) has a row only where it has a height (regtest, or a `p2mr@H`
-/// overlay): Core leaves out a deployment that is not enabled.
+/// The P2MR and leaf version 0xc2 drafts (`hashstone`) have a row only where
+/// they have a height (regtest, or a `hashstone@H` overlay): Core leaves out a
+/// deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
     let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
@@ -1898,16 +2048,17 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
     });
-    if params.p2mr_height() != u32::MAX {
-        rows["p2mr"] = buried_row(params.p2mr_height(), at);
+    if params.hashstone_height() != u32::MAX {
+        rows["hashstone"] = buried_row(params.hashstone_height(), at);
     }
     rows
 }
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
+    core_arg_types(params, &[("blockhash", Some("string"))])?;
     let cp = super::ctx_params(ctx);
-    let block = match params.get(0, "blockhash").and_then(Value::as_str) {
+    let block = match params.opt_str(0, "blockhash")? {
         Some(hex) => stored_block_header(ctx, &parse_hash32_display(hex)?)?,
         None => {
             let h = ctx

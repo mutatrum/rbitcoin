@@ -35,55 +35,49 @@ fn ver(ua: &str) -> VersionMessage {
     }
 }
 
-/// `can_serve_blocks` is true for NETWORK alone and for NETWORK_LIMITED
-/// alone. Witness-only is not a block peer. Deleting either side fails.
 #[test]
-fn can_serve_blocks_network_or_limited() {
+fn peer_service_sendcmpct_and_trying_log_helpers() {
     let hub = PeerHub::new();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let mut msg = ver("serve");
-    msg.services = ServiceFlags::NETWORK;
-    let peer = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
-    assert!(peer.can_serve_blocks());
-    msg.services = ServiceFlags::NETWORK_LIMITED;
-    let limited = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
-    assert!(limited.can_serve_blocks());
-    msg.services = ServiceFlags::WITNESS;
-    let witness = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
-    assert!(!witness.can_serve_blocks());
-}
+    for (services, want) in [
+        (ServiceFlags::NETWORK, true),
+        (ServiceFlags::NETWORK_LIMITED, true),
+        (ServiceFlags::WITNESS, false),
+    ] {
+        let mut msg = ver("serve");
+        msg.services = services;
+        let peer = hub.register(addr, addr, &msg, false, PeerConnType::OutboundFullRelay);
+        assert_eq!(peer.can_serve_blocks(), want);
+    }
 
-#[test]
-fn pending_sendcmpct_from_u8_maps_wire_payload() {
     assert_eq!(PendingSendCmpct::from_u8(0), PendingSendCmpct::None);
     assert_eq!(PendingSendCmpct::from_u8(1), PendingSendCmpct::Lb);
     assert_eq!(PendingSendCmpct::from_u8(2), PendingSendCmpct::Hb);
     assert_eq!(PendingSendCmpct::from_u8(3), PendingSendCmpct::None);
     assert_eq!(PendingSendCmpct::from_u8(255), PendingSendCmpct::None);
-    assert_eq!(PendingSendCmpct::None as u8, 0);
-    assert_eq!(PendingSendCmpct::Lb as u8, 1);
-    assert_eq!(PendingSendCmpct::Hb as u8, 2);
-}
-
-#[test]
-fn trying_connection_log_is_p2p_not_v1() {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(25, 0, 0, 1)), 8333);
     assert_eq!(
-        trying_connection_log(PeerConnType::OutboundFullRelay, addr),
+        (
+            PendingSendCmpct::None as u8,
+            PendingSendCmpct::Lb as u8,
+            PendingSendCmpct::Hb as u8
+        ),
+        (0, 1, 2)
+    );
+
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(25, 0, 0, 1)), 8333);
+    assert_eq!(
+        trying_connection_log(PeerConnType::OutboundFullRelay, remote),
         "trying connection (outbound-full-relay) to 25.0.0.1:8333"
     );
     assert_eq!(
-        trying_connection_log(PeerConnType::AddrFetch, addr),
+        trying_connection_log(PeerConnType::AddrFetch, remote),
         "trying connection (addr-fetch) to 25.0.0.1:8333"
     );
 }
 
 #[test]
 fn snapshot_hides_fin_completed_keeps_connecting() {
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_std_loopback();
     let local = std::net::TcpStream::connect(addr).unwrap();
     let (far, _) = listener.accept().unwrap();
     drop(far);
@@ -137,13 +131,28 @@ fn handshake_swap_leaves_no_orphan_erase_queued() {
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
     let connecting =
         hub.register_connecting_net(addr, net, bind, false, PeerConnType::OutboundFullRelay);
+    let connecting_id = connecting.id;
     let counters = connecting.open_socket().counters();
+    // Park the orphan before holding `rbtc-off-pool`: `admit_from` runs on the
+    // async admit path and dispatches through `off_pool`. `register_handshaken_net`
+    // preserves `connecting.id`, so the queued erase targets the same peer id.
+    let err = mp
+        .admit_from(
+            &crate::tx_relay::parked_orphan_tx(),
+            TxOrigin::Relay(Some(connecting.id)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
+        "{err}"
+    );
+    assert_eq!(mp.orphan_count(), 1);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .build()
         .unwrap();
 
-    // Hold `rbtc-off-pool` so a queued erase cannot run before the orphan parks.
+    // Hold `rbtc-off-pool` so a queued erase cannot run before the assertion.
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let held = rt.spawn(rbitcoin_net::reactor::off_pool(move || {
@@ -170,23 +179,12 @@ fn handshake_swap_leaves_no_orphan_erase_queued() {
         }))
         .expect("handshake task")
         .expect("endpoint is not banned");
+    assert_eq!(peer.id, connecting_id);
     drop(writing);
-    let err = mp
-        .admit_from(
-            &crate::tx_relay::parked_orphan_tx(),
-            TxOrigin::Relay(Some(peer.id)),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
-        "{err}"
-    );
     release_tx.send(()).unwrap();
     rt.block_on(held).expect("off-pool hold");
     rt.block_on(rbitcoin_net::reactor::off_pool(|| ()));
     assert_eq!(mp.orphan_count(), 1);
-    let _ = std::fs::remove_dir_all(&mp_dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::net_totals::NetBytes {
@@ -220,16 +218,17 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// The byte totals must not drop when a peer disconnects. Prometheus
-/// `increase()` treats a drop as a counter reset.
+/// Byte totals survive peer disconnect, closed-socket sweeps run once, and
+/// concurrent reader/writer tasks count every byte.
 #[test]
-fn byte_totals_keep_bytes_of_disconnected_peers() {
+fn net_totals_disconnected_sweep_and_two_threads() {
+    use rbitcoin_net::net_totals::NetTotals;
     use rbitcoin_net::NetAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let rt = current_thread_rt();
     let hub = PeerHub::new();
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-
     let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 8333);
     let a_net = NetAddr::Ip(a_addr);
     let connecting =
@@ -251,13 +250,8 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
             a_counters,
         )
         .expect("endpoint is not banned");
-    assert_eq!(
-        hub.byte_totals(),
-        net_bytes(300, 200),
-        "handshake bytes are counted once"
-    );
+    assert_eq!(hub.byte_totals(), net_bytes(300, 200));
     move_bytes(&rt, &mut a_halves, 1_000, 500);
-
     let b = hold_session(
         &hub,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 8333),
@@ -265,150 +259,92 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
     let mut b_halves = halves(b.open_socket());
     move_bytes(&rt, &mut b_halves, 40, 30);
     assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
-
     hub.unregister(a.id);
-    assert_eq!(
-        hub.byte_totals(),
-        net_bytes(1_340, 730),
-        "totals keep a disconnected peer's bytes"
-    );
-
-    // `disconnect_id` removes a peer that is still handshaking, but its task
-    // can still use the socket. Those bytes must count.
+    assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
     move_bytes(&rt, &mut a_halves, 7, 3);
     assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
-
     hub.unregister(b.id);
-    assert_eq!(
-        hub.byte_totals(),
-        net_bytes(1_347, 733),
-        "totals keep all bytes after the last peer disconnects"
-    );
-
+    assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
     drop((connecting, a, a_halves, b, b_halves));
-    assert_eq!(
-        hub.byte_totals(),
-        net_bytes(1_347, 733),
-        "totals keep a socket's bytes after its counters are dropped"
-    );
-}
+    assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
 
-/// `totals()` sweeps all closed sockets in one call. A second call changes
-/// nothing.
-#[test]
-fn net_totals_sweep_closed_sockets_once() {
-    let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
-    let mut sockets = [(); 4].map(|_| halves(net_totals.open_socket()));
+    // Closed-socket sweep + kept reader half.
+    let nt1 = NetTotals::new(Arc::default());
+    let mut sockets = [(); 4].map(|_| halves(nt1.open_socket()));
     for (i, socket) in sockets.iter_mut().enumerate() {
         move_bytes(&rt, socket, 10 << i, 1 << i);
     }
     let [c0, c1, c2, c3] = sockets;
     drop((c0, c1, c3));
-    assert_eq!(net_totals.open_sockets(), 4, "not swept before a read");
-
-    assert_eq!(net_totals.totals(), net_bytes(150, 15));
-    assert_eq!(net_totals.open_sockets(), 1, "only the open socket stays");
-    assert_eq!(net_totals.totals(), net_bytes(150, 15));
-    assert_eq!(net_totals.open_sockets(), 1);
-
+    assert_eq!(nt1.open_sockets(), 4);
+    assert_eq!((nt1.totals(), nt1.open_sockets()), (net_bytes(150, 15), 1));
+    assert_eq!((nt1.totals(), nt1.open_sockets()), (net_bytes(150, 15), 1));
     drop(c2);
-    assert_eq!(net_totals.totals(), net_bytes(150, 15));
-    assert_eq!(net_totals.open_sockets(), 0);
-}
+    assert_eq!((nt1.totals(), nt1.open_sockets()), (net_bytes(150, 15), 0));
 
-/// `open_socket()` also sweeps closed sockets.
-#[test]
-fn net_totals_open_socket_sweeps_closed_sockets() {
-    let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
-    let mut sockets = [(); 3].map(|_| halves(net_totals.open_socket()));
-    for socket in &mut sockets {
+    let nt2 = NetTotals::new(Arc::default());
+    let mut s3 = [(); 3].map(|_| halves(nt2.open_socket()));
+    for socket in &mut s3 {
         move_bytes(&rt, socket, 5, 2);
     }
-    drop(sockets);
-    assert_eq!(net_totals.open_sockets(), 3);
+    drop(s3);
+    assert_eq!(nt2.open_sockets(), 3);
+    let mut fresh = halves(nt2.open_socket());
+    assert_eq!(nt2.open_sockets(), 1);
+    move_bytes(&rt, &mut fresh, 1, 1);
+    assert_eq!(nt2.totals(), net_bytes(16, 7));
 
-    let mut socket = halves(net_totals.open_socket());
-    assert_eq!(
-        net_totals.open_sockets(),
-        1,
-        "`open_socket` swept the closed sockets"
-    );
-    move_bytes(&rt, &mut socket, 1, 1);
-    assert_eq!(net_totals.totals(), net_bytes(16, 7));
-}
-
-/// A socket stays open while either adapter holds its counters. Bytes
-/// counted after the other adapter is dropped still reach the totals.
-#[test]
-fn net_totals_count_bytes_of_a_kept_adapter() {
-    use tokio::io::AsyncReadExt;
-
-    let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
-    let (mut reader, writer) = halves(net_totals.open_socket());
+    let nt3 = NetTotals::new(Arc::default());
+    let (mut reader, writer) = halves(nt3.open_socket());
     drop(writer);
-
     let mut buf = [0u8; 24];
     rt.block_on(reader.read_exact(&mut buf)).unwrap();
-    assert_eq!(net_totals.totals(), net_bytes(24, 0));
-    assert_eq!(
-        net_totals.open_sockets(),
-        1,
-        "an adapter still holds the counters"
-    );
-
+    assert_eq!((nt3.totals(), nt3.open_sockets()), (net_bytes(24, 0), 1));
     rt.block_on(reader.read_exact(&mut buf)).unwrap();
     drop(reader);
-    assert_eq!(net_totals.totals(), net_bytes(48, 0));
-    assert_eq!(net_totals.open_sockets(), 0);
-}
+    assert_eq!((nt3.totals(), nt3.open_sockets()), (net_bytes(48, 0), 0));
 
-/// A reader task and a writer task on different threads count every byte.
-#[test]
-fn net_totals_count_reads_and_writes_on_two_threads() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    // Reader and writer on two threads count every byte.
+    let mt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .build()
         .unwrap();
-    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
-    let counters_handle = net_totals.open_socket();
-    let counters = counters_handle.counters();
-    let (mut read, mut write) = halves(counters_handle);
-    rt.block_on(async {
-        let reader = tokio::spawn(async move {
+    let nt4 = NetTotals::new(Arc::default());
+    let h = nt4.open_socket();
+    let counters = h.counters();
+    let (mut read, mut write) = halves(h);
+    mt.block_on(async {
+        let r = tokio::spawn(async move {
             for _ in 0..1_000 {
                 read.read_exact(&mut [0u8; 7]).await.unwrap();
                 tokio::task::yield_now().await;
             }
         });
-        let writer = tokio::spawn(async move {
+        let w = tokio::spawn(async move {
             for _ in 0..1_000 {
                 write.write_all(&[0u8; 5]).await.unwrap();
                 tokio::task::yield_now().await;
             }
         });
-        reader.await.unwrap();
-        writer.await.unwrap();
+        r.await.unwrap();
+        w.await.unwrap();
     });
     assert_eq!((counters.recv(), counters.sent()), (7_000, 5_000));
     drop(counters);
-    assert_eq!(net_totals.totals(), net_bytes(7_000, 5_000));
-    assert_eq!(net_totals.open_sockets(), 0);
+    assert_eq!(
+        (nt4.totals(), nt4.open_sockets()),
+        (net_bytes(7_000, 5_000), 0)
+    );
 }
 
 #[test]
 fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+
     use std::time::{Duration, Instant};
 
     for disconnect_first in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_std_loopback();
         let mut local = std::net::TcpStream::connect(addr).unwrap();
         let (mut far, _) = listener.accept().unwrap();
         far.set_read_timeout(Some(Duration::from_millis(200)))
@@ -457,53 +393,54 @@ fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
 }
 
 #[test]
-fn connecting_peer_v2_timeout_log_before_transport() {
-    rbitcoin_log::capture_logs(true);
-    let hub = PeerHub::new();
-    hub.set_peer_timeout_secs(3);
-    hub.set_mock_now(1_700_000_000);
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let p = hub.register_connecting(a, a, true, PeerConnType::Inbound);
-    assert!(!p.handshake_complete());
-    hub.set_mock_now(1_700_000_002);
-    assert!(!p.stop.load(Ordering::SeqCst), "still inside peertimeout");
-    hub.set_mock_now(1_700_000_003);
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        p.stop.load(Ordering::SeqCst),
-        "peertimeout must disconnect pre-verack"
-    );
-    assert!(
-        hub.get(p.id).is_none(),
-        "timed-out connecting peer is dropped"
-    );
-    assert!(
-        logs.iter()
-            .any(|(_, m)| m.contains("v2 handshake timed out, disconnecting peer=0")),
-        "expected a native v2 handshake timeout, got {logs:?}"
-    );
-}
+fn connecting_peer_v2_and_version_handshake_timeout_logs() {
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            rbitcoin_log::capture_logs(false);
+        }
+    }
+    let _guard = CaptureGuard;
 
-#[test]
-fn p2p_timeouts_v2_logs_all_three_connecting_peer_ids() {
+    // 1. Pre-transport v2 timeout disconnects and logs peer=0.
     rbitcoin_log::capture_logs(true);
-    let hub = PeerHub::new();
-    hub.set_peer_timeout_secs(3);
-    hub.set_mock_now(1_700_000_000);
-    let addr = |p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
+    let hub1 = PeerHub::new();
+    hub1.set_peer_timeout_secs(3);
+    hub1.set_mock_now(1_700_000_000);
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let p = hub1.register_connecting(a, a, true, PeerConnType::Inbound);
+    assert!(!p.handshake_complete());
+    hub1.set_mock_now(1_700_000_002);
+    assert!(!p.stop.load(Ordering::SeqCst));
+    hub1.set_mock_now(1_700_000_003);
+    let logs1 = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(p.stop.load(Ordering::SeqCst) && hub1.get(p.id).is_none());
+    assert!(
+        logs1
+            .iter()
+            .any(|(_, m)| m.contains("v2 handshake timed out, disconnecting peer=0")),
+        "{logs1:?}"
+    );
+
+    // 2. Post-transport v2 timeout logs all three connecting peer IDs in order.
+    rbitcoin_log::capture_logs(true);
+    let hub2 = PeerHub::new();
+    hub2.set_peer_timeout_secs(3);
+    hub2.set_mock_now(1_700_000_000);
+    let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let peers: Vec<_> = (1..=3)
-        .map(|p| {
-            let s = hub.register_connecting(addr(p), addr(p), true, PeerConnType::Inbound);
+        .map(|port| {
+            let s = hub2.register_connecting(addr(port), addr(port), true, PeerConnType::Inbound);
             s.mark_v2_transport_ready();
             s
         })
         .collect();
     assert_eq!(peers.iter().map(|p| p.id).collect::<Vec<_>>(), [0, 1, 2]);
-    hub.set_mock_now(1_700_000_003);
-    let logs = rbitcoin_log::take_logs();
+    hub2.set_mock_now(1_700_000_003);
+    let logs2 = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
-    let got: Vec<u64> = logs
+    let got: Vec<u64> = logs2
         .iter()
         .filter_map(|(_, m)| {
             [0u64, 1, 2].into_iter().find(|id| {
@@ -513,42 +450,33 @@ fn p2p_timeouts_v2_logs_all_three_connecting_peer_ids() {
             })
         })
         .collect();
-    assert_eq!(
-        got,
-        vec![0, 1, 2],
-        "timeout needles before TCP close, id order, got {logs:?}"
-    );
-}
+    assert_eq!(got, vec![0, 1, 2], "{logs2:?}");
 
-#[test]
-fn handshake_timeout_tick_logs_when_stop_already_set() {
+    // 3. Handshake timeout tick still logs when stop is already set.
     rbitcoin_log::capture_logs(true);
-    let hub = PeerHub::new();
-    hub.set_peer_timeout_secs(3);
-    hub.set_mock_now(1_700_000_000);
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let p = hub.register_connecting(a, a, true, PeerConnType::Inbound);
-    p.mark_v2_transport_ready();
-    p.request_disconnect();
+    let hub3 = PeerHub::new();
+    hub3.set_peer_timeout_secs(3);
+    hub3.set_mock_now(1_700_000_000);
+    let p3 = hub3.register_connecting(a, a, true, PeerConnType::Inbound);
+    p3.mark_v2_transport_ready();
+    p3.request_disconnect();
     let _ = rbitcoin_log::take_logs();
-    hub.mock_now.store(1_700_000_003, Ordering::Release);
+    hub3.mock_now.store(1_700_000_003, Ordering::Release);
     let policy = rbitcoin_net::peer::HandshakePolicy {
         hub: None,
-        peers: Some(&hub),
-        session: Some(p.as_ref()),
+        peers: Some(&hub3),
+        session: Some(p3.as_ref()),
         conn_type: PeerConnType::Inbound,
     };
     let err = rbitcoin_net::peer::fail_if_handshake_timed_out(&policy);
-    let logs = rbitcoin_log::take_logs();
+    let logs3 = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
+    assert!(matches!(err, Err(rbitcoin_net::error::NetError::Timeout)));
     assert!(
-        matches!(err, Err(rbitcoin_net::error::NetError::Timeout)),
-        "got {err:?}"
-    );
-    assert!(
-        logs.iter()
+        logs3
+            .iter()
             .any(|(_, m)| m.contains("version handshake timeout, disconnecting peer=0")),
-        "pre-verack ping vs mocktime must still log the needle, got {logs:?}"
+        "{logs3:?}"
     );
 }
 
@@ -1015,146 +943,145 @@ pub(crate) fn wait_until_asleep(task: &std::path::Path) {
 }
 
 #[test]
-fn snapshot_permissions_are_cidr_table_not_hub_noban() {
-    let hub = PeerHub::new();
+fn cidr_noban_is_per_peer_and_separate_from_hub_trusted() {
+    let hub1 = PeerHub::new();
     let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
-    hub.register(
+    hub1.register(
         a,
         bind,
         &ver("/rbitcoin:0.1.0/"),
         false,
         PeerConnType::OutboundFullRelay,
     );
-    hub.set_noban(true);
-    assert!(
-        hub.snapshot()[0].permissions.is_empty(),
-        "hub --trusted is a DoS bypass, not getpeerinfo.permissions"
-    );
-    let mut t = rbitcoin_net::NetPermTable::default();
-    t.whitelist
+    hub1.set_noban(true);
+    assert!(hub1.snapshot()[0].permissions.is_empty());
+    let mut t1 = rbitcoin_net::NetPermTable::default();
+    t1.whitelist
         .push(rbitcoin_net::parse_whitelist("noban,out@127.0.0.1").unwrap());
-    hub.set_net_perms(t);
-    assert_eq!(hub.snapshot()[0].permissions, ["noban", "download"]);
-}
+    hub1.set_net_perms(t1);
+    assert_eq!(hub1.snapshot()[0].permissions, ["noban", "download"]);
 
-#[test]
-fn cidr_noban_is_per_peer_not_hub_wide() {
-    let hub = PeerHub::new();
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
-    let local = hub.register(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444),
+    let hub2 = PeerHub::new();
+    let local = hub2.register(
+        a,
         bind,
         &ver("/rbitcoin:0.1.0/"),
         true,
         PeerConnType::Inbound,
     );
-    let other = hub.register(
+    let other = hub2.register(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 18444),
         bind,
         &ver("/rbitcoin:0.1.0/"),
         true,
         PeerConnType::Inbound,
     );
-    let mut t = rbitcoin_net::NetPermTable::default();
-    t.whitelist
+    let mut t2 = rbitcoin_net::NetPermTable::default();
+    t2.whitelist
         .push(rbitcoin_net::parse_whitelist("noban@127.0.0.1").unwrap());
-    hub.set_net_perms(t);
-    assert!(!hub.is_noban(), "a CIDR grant must not set hub --trusted");
-    assert!(local.session_noban());
-    assert!(
-        !other.session_noban(),
-        "non-matching inbound must not inherit CIDR noban"
-    );
-    hub.set_noban(true);
-    assert!(
-        other.session_noban(),
-        "operator --trusted still covers every session"
-    );
+    hub2.set_net_perms(t2);
+    assert!(!hub2.is_noban() && local.session_noban() && !other.session_noban());
+    hub2.set_noban(true);
+    assert!(other.session_noban());
 }
 
 #[test]
-fn trust_peer_addnode_refused() {
+fn trust_peer_enforces_addnode_and_resolved_host_dialing() {
     let hub = PeerHub::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.set_dialer(tx);
     let trusted: SocketAddr = "192.0.2.1:8333".parse().unwrap();
-    hub.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(trusted)), None);
     let other: SocketAddr = "192.0.2.2:8333".parse().unwrap();
+    hub.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(trusted)), None);
     let err = hub.addnode(other, "add").unwrap_err();
-    assert!(err.contains("trust-peer"), "{err}");
-    assert!(err.contains("192.0.2.1:8333"), "{err}");
+    assert!(err.contains("trust-peer") && err.contains("192.0.2.1:8333"));
     assert!(take_dials(&mut rx).is_empty());
     hub.addnode(trusted, "add").unwrap();
     assert_eq!(take_dials(&mut rx).len(), 1);
-    let err = hub
+    assert!(hub
         .addconnection(other, PeerConnType::OutboundFullRelay)
-        .unwrap_err();
-    assert!(err.contains("192.0.2.1:8333"), "{err}");
-    let err = hub
+        .unwrap_err()
+        .contains("192.0.2.1:8333"));
+    assert!(hub
         .addnode_host("192.0.2.9:8333", "onetry", 8333)
-        .unwrap_err();
-    assert!(err.contains("trust-peer"), "{err}");
+        .unwrap_err()
+        .contains("trust-peer"));
     hub.addnode_host("192.0.2.1:8333", "onetry", 8333).unwrap();
     hub.set_trust_peer(None, Some("seed.example:8333".into()));
-    let err = hub.addnode(other, "remove").unwrap_err();
-    assert!(err.contains("seed.example:8333"), "{err}");
+    assert!(hub
+        .addnode(other, "remove")
+        .unwrap_err()
+        .contains("seed.example:8333"));
     hub.addnode_host("seed.example:8333", "add", 8333).unwrap();
-    let err = hub.addnode_host("other.example", "add", 8333).unwrap_err();
-    assert!(err.contains("seed.example:8333"), "{err}");
+    assert!(hub
+        .addnode_host("other.example", "add", 8333)
+        .unwrap_err()
+        .contains("seed.example:8333"));
+
+    let hub2 = PeerHub::new();
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    hub2.set_dialer(tx2);
+    hub2.set_trust_peer(None, Some("localhost:8333".into()));
+    hub2.set_connect_hosts(vec!["localhost:8333".into()], 8333);
+    hub2.redial_remembered();
+    let got = take_dials(&mut rx2);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(
+        got[0].target,
+        DialTarget::Socket(addr) if addr.ip().is_loopback() && addr.port() == 8333
+    ));
+    let other2: SocketAddr = "192.0.2.9:8333".parse().unwrap();
+    assert!(hub2
+        .dial_manual_target(DialTarget::Socket(other2))
+        .unwrap_err()
+        .contains("localhost:8333"));
+    assert!(take_dials(&mut rx2).is_empty());
 }
 
-/// A hostname trust peer allows the socket it resolves to, and no other socket.
+/// High-bandwidth selection waits for tx relay (skipped for trusted peers and
+/// `-blocksonly`); compact `getdata` tracks tx relay except when no mempool is attached.
 #[test]
-fn trust_peer_resolved_host_is_dialable() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    hub.set_trust_peer(None, Some("localhost:8333".into()));
-    hub.set_connect_hosts(vec!["localhost:8333".into()], 8333);
-    hub.redial_remembered();
-    let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "resolved trust host must dial: {got:?}");
-    assert!(
-        matches!(got[0].target, DialTarget::Socket(addr) if addr.ip().is_loopback() && addr.port() == 8333),
-        "{got:?}"
-    );
-    let other: SocketAddr = "192.0.2.9:8333".parse().unwrap();
-    let err = hub
-        .dial_manual_target(DialTarget::Socket(other))
-        .unwrap_err();
-    assert!(err.contains("localhost:8333"), "{err}");
-    assert!(take_dials(&mut rx).is_empty());
-}
+fn high_bandwidth_and_compact_getdata_follow_tx_relay() {
+    use rbitcoin_net::peer::{getdata_use_compact, maybe_select_hb_if_relay, note_accepted_hb};
 
-/// Relay on: the trusted session is not a BIP152 high-bandwidth peer.
-/// The same helper still selects a session when the mode is off.
-#[test]
-fn trust_peer_skips_high_bandwidth() {
-    use rbitcoin_net::peer::{maybe_select_hb_if_relay, note_accepted_hb};
+    let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-cmpct-relay");
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&chain.query))
+            .unwrap();
+    assert!(chain.attach_mempool(Arc::clone(&mp)).is_ok());
+    assert!(chain.in_ibd() && !mp.relay_enabled());
+    assert!(!getdata_use_compact(&chain, 2) && !getdata_use_compact(&chain, 1));
 
-    let (_dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("trust-hb");
     let addr: SocketAddr = "1.2.3.4:8333".parse().unwrap();
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let join = |hub: &Arc<PeerHub>| {
-        hub.register(
-            addr,
-            bind,
-            &ver("/rbitcoin:0.1.0/"),
-            false,
-            PeerConnType::OutboundFullRelay,
-        )
+    let bind = SocketAddr::from(([127, 0, 0, 1], 1));
+    let join = |hub: &Arc<PeerHub>, a: SocketAddr, inbound: bool, typ: PeerConnType| {
+        hub.register(a, bind, &ver("/rbitcoin:0.1.0/"), inbound, typ)
     };
 
+    let during = PeerHub::new();
+    let ibd_peer = join(&during, addr, true, PeerConnType::Inbound);
+    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
+    assert!(!ibd_peer.hb_to.load(Ordering::Relaxed));
+
+    chain.finished_ibd.store(true, Ordering::Release);
+    assert!(!chain.in_ibd() && !mp.relay_enabled());
+    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
+    assert!(!ibd_peer.hb_to.load(Ordering::Relaxed));
+    assert!(!getdata_use_compact(&chain, 2));
+
+    mp.set_relay_enabled(true);
+    assert!(getdata_use_compact(&chain, 2) && !getdata_use_compact(&chain, 1));
+    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
+    assert!(ibd_peer.hb_to.load(Ordering::Relaxed));
+
+    // Trusted session stays low-bandwidth even with relay enabled.
     let trusted_hub = PeerHub::new();
     trusted_hub.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(addr)), None);
-    let trusted = join(&trusted_hub);
+    let trusted = join(&trusted_hub, addr, false, PeerConnType::OutboundFullRelay);
     maybe_select_hb_if_relay(&chain, Some(&trusted));
     note_accepted_hb(true, &Some((Arc::clone(&trusted_hub), trusted.id)));
-    assert!(
-        !trusted.hb_to.load(Ordering::Relaxed),
-        "trusted session stays low-bandwidth"
-    );
+    assert!(!trusted.hb_to.load(Ordering::Relaxed));
     assert!(!trusted_hub
         .hb_selected
         .lock()
@@ -1162,122 +1089,49 @@ fn trust_peer_skips_high_bandwidth() {
         .contains(&trusted.id));
 
     let open = PeerHub::new();
-    let peer = join(&open);
+    let peer = join(&open, addr, false, PeerConnType::OutboundFullRelay);
     maybe_select_hb_if_relay(&chain, Some(&peer));
-    assert!(
-        peer.hb_to.load(Ordering::Relaxed),
-        "flag off still selects high-bandwidth"
-    );
-}
+    assert!(peer.hb_to.load(Ordering::Relaxed));
 
-/// A fresh tip with transaction relay still off has an empty pool and is
-/// not receiving the transactions a compact block would need. Selection
-/// waits for that relay bit. `-blocksonly` never selects.
-#[test]
-fn hb_selects_when_tx_relay_starts() {
-    use rbitcoin_net::peer::maybe_select_hb_if_relay;
-
-    let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-before-relay");
-    let mp = rbitcoin_net::tx_relay::MempoolHub::open(
-        dir.path().join("mp"),
-        std::sync::Arc::clone(&chain.query),
-    )
-    .unwrap();
-    assert!(chain.attach_mempool(std::sync::Arc::clone(&mp)).is_ok());
-    assert!(chain.in_ibd(), "regtest genesis is older than 24h");
-    assert!(!mp.relay_enabled());
-
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let join = |hub: &Arc<PeerHub>, addr: SocketAddr| {
-        hub.register(
-            addr,
-            bind,
-            &ver("/rbitcoin:0.1.0/"),
-            true,
-            PeerConnType::Inbound,
-        )
-    };
-    let during = PeerHub::new();
-    let ibd_peer = join(&during, "1.2.3.4:8333".parse().unwrap());
-    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
-    assert!(
-        !ibd_peer.hb_to.load(Ordering::Relaxed),
-        "IBD must not select a high-bandwidth peer"
-    );
-
-    chain.finished_ibd.store(true, Ordering::Release);
-    assert!(!chain.in_ibd());
-    assert!(
-        !mp.relay_enabled(),
-        "peer tx relay stays off through the pack"
-    );
-    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
-    assert!(
-        !ibd_peer.hb_to.load(Ordering::Relaxed),
-        "a fresh tip does not select high-bandwidth while tx relay is off"
-    );
-    mp.set_relay_enabled(true);
-    maybe_select_hb_if_relay(&chain, Some(&ibd_peer));
-    assert!(
-        ibd_peer.hb_to.load(Ordering::Relaxed),
-        "tx relay selects a high-bandwidth peer"
-    );
-
+    // -blocksonly suppresses both HB selection and compact getdata.
     chain.set_blocks_only(true);
+    assert!(!getdata_use_compact(&chain, 2));
     let quiet = PeerHub::new();
-    let blocked = join(&quiet, "1.2.3.5:8333".parse().unwrap());
+    let blocked = join(
+        &quiet,
+        "1.2.3.5:8333".parse().unwrap(),
+        true,
+        PeerConnType::Inbound,
+    );
     maybe_select_hb_if_relay(&chain, Some(&blocked));
-    assert!(
-        !blocked.hb_to.load(Ordering::Relaxed),
-        "blocksonly must not select a high-bandwidth peer"
-    );
-}
+    assert!(!blocked.hb_to.load(Ordering::Relaxed));
 
-/// Compact getdata follows transaction relay. A hub with no mempool already
-/// asks during IBD. `-blocksonly` never does.
-#[test]
-fn compact_getdata_follows_tx_relay() {
-    use rbitcoin_net::peer::getdata_use_compact;
-
-    let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-getdata");
-    let mp = rbitcoin_net::tx_relay::MempoolHub::open(
-        dir.path().join("mp"),
-        std::sync::Arc::clone(&chain.query),
-    )
-    .unwrap();
-    assert!(chain.attach_mempool(std::sync::Arc::clone(&mp)).is_ok());
-    assert!(chain.in_ibd());
-    assert!(!mp.relay_enabled());
-    assert!(!getdata_use_compact(&chain, 2), "IBD asks for a full block");
-    assert!(!getdata_use_compact(&chain, 1));
-
-    chain.finished_ibd.store(true, Ordering::Release);
-    assert!(!chain.in_ibd());
-    assert!(
-        !getdata_use_compact(&chain, 2),
-        "a fresh tip asks for a full block while tx relay is off"
-    );
-    mp.set_relay_enabled(true);
-    assert!(
-        getdata_use_compact(&chain, 2),
-        "tx relay asks for a compact block"
-    );
-    assert!(
-        !getdata_use_compact(&chain, 1),
-        "compact v1 is not a getdata request"
-    );
-    chain.set_blocks_only(true);
-    assert!(
-        !getdata_use_compact(&chain, 2),
-        "blocksonly keeps a full-block getdata"
-    );
-
+    // A hub with no mempool already uses compact getdata and selects HB during IBD.
     let (_bare_dir, bare) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-getdata-bare");
-    assert!(bare.in_ibd());
-    assert!(
-        getdata_use_compact(&bare, 2),
-        "a hub with no mempool already uses compact getdata"
+    assert!(bare.in_ibd() && getdata_use_compact(&bare, 2));
+    let bare_hub = PeerHub::new();
+    let bare_peer = join(&bare_hub, addr, false, PeerConnType::OutboundFullRelay);
+    maybe_select_hb_if_relay(&bare, Some(&bare_peer));
+    assert!(bare_peer.hb_to.load(Ordering::Relaxed));
+    let bare_trusted_hub = PeerHub::new();
+    bare_trusted_hub.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(addr)), None);
+    let bare_trusted = join(
+        &bare_trusted_hub,
+        addr,
+        false,
+        PeerConnType::OutboundFullRelay,
     );
+    maybe_select_hb_if_relay(&bare, Some(&bare_trusted));
+    note_accepted_hb(
+        true,
+        &Some((Arc::clone(&bare_trusted_hub), bare_trusted.id)),
+    );
+    assert!(!bare_trusted.hb_to.load(Ordering::Relaxed));
+    assert!(!bare_trusted_hub
+        .hb_selected
+        .lock()
+        .unwrap()
+        .contains(&bare_trusted.id));
 }
 
 /// After the scripthash pack the index is in tip mode. The block that
@@ -1446,67 +1300,57 @@ fn dial_socket(req: &DialRequest) -> SocketAddr {
     }
 }
 
-/// `--trust-peer seed.example` keeps one socket. A later answer disconnects
-/// the previous one and `addnode` of that socket fails.
-#[test]
-fn trust_peer_resolve_replaces_socket() {
+fn hub_with_dialer() -> (Arc<PeerHub>, mpsc::UnboundedReceiver<DialRequest>) {
     let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     hub.set_dialer(tx);
+    (hub, rx)
+}
+
+fn check_resolve_replaces_socket() {
+    // `--trust-peer` hostname replaces its single socket.
+    let (hub, mut rx) = hub_with_dialer();
     hub.set_trust_peer(None, Some("seed.example:8333".into()));
     hub.set_connect_hosts(vec!["seed.example:8333".into()], 8333);
-    let first: SocketAddr = "1.2.3.4:8333".parse().unwrap();
-    let second: SocketAddr = "5.6.7.8:8333".parse().unwrap();
-    assert!(
-        !rbitcoin_net::netaddr::clearnet_unroutable(second.ip()),
-        "replacement address must not be an unroutable-gossip address"
+    let (first, second): (SocketAddr, SocketAddr) = (
+        "1.2.3.4:8333".parse().unwrap(),
+        "5.6.7.8:8333".parse().unwrap(),
     );
+    assert!(!rbitcoin_net::netaddr::clearnet_unroutable(second.ip()));
     let generation = std::cell::Cell::new(0u8);
     let resolve = |host: &str| {
         assert!(host.contains("seed.example"), "resolver saw {host}");
-        let addr = if generation.get() == 0 { first } else { second };
-        Ok(DialTarget::Socket(addr))
+        Ok(DialTarget::Socket(if generation.get() == 0 {
+            first
+        } else {
+            second
+        }))
     };
     hub.redial_remembered_with(resolve);
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "first resolution dials once: {got:?}");
-    assert_eq!(dial_socket(&got[0]), first);
-
+    assert_eq!((got.len(), dial_socket(&got[0])), (1, first));
     let old = hold_session(&hub, first);
     generation.set(1);
     hub.redial_remembered_with(resolve);
-    assert!(
-        hub.get(old.id)
-            .is_some_and(|p| p.stop.load(Ordering::Relaxed)),
-        "previous trust socket is disconnecting; the row stays until its session returns"
-    );
+    assert!(hub
+        .get(old.id)
+        .is_some_and(|p| p.stop.load(Ordering::Relaxed)));
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "new socket is dialed: {got:?}");
-    assert_eq!(dial_socket(&got[0]), second);
-    let err = hub.addnode(first, "add").unwrap_err();
-    assert!(err.contains("seed.example"), "{err}");
-
+    assert_eq!((got.len(), dial_socket(&got[0])), (1, second));
+    assert!(hub
+        .addnode(first, "add")
+        .unwrap_err()
+        .contains("seed.example"));
     let live = hold_session(&hub, second);
     hub.redial_remembered_with(resolve);
-    assert!(hub.get(live.id).is_some(), "same socket stays up");
-    assert!(
-        take_dials(&mut rx).is_empty(),
-        "a live resolution opens no second session"
-    );
-}
+    assert!(hub.get(live.id).is_some() && take_dials(&mut rx).is_empty());
 
-/// `--connect` hostnames replace one socket each. A shared socket stays
-/// while any current name still uses it. An IP literal is not re-resolved.
-#[test]
-fn connect_resolve_replaces_socket() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
+    // `--connect` hostnames keep shared sockets and skip IP literals.
+    let (hub, mut rx) = hub_with_dialer();
     hub.set_connect_hosts(vec!["a.example:8333".into(), "b.example:8333".into()], 8333);
     let literal: SocketAddr = "8.8.8.8:8333".parse().unwrap();
     hub.set_connect_addrs(vec![rbitcoin_net::NetAddr::Ip(literal)]);
-    let shared: SocketAddr = "1.2.3.4:8333".parse().unwrap();
-    let moved: SocketAddr = "5.6.7.8:8333".parse().unwrap();
+    let (shared, moved): (SocketAddr, SocketAddr) = (first, second);
     let phase = std::cell::Cell::new(0u8);
     let asked = std::cell::RefCell::new(Vec::new());
     let resolve = |host: &str| {
@@ -1524,120 +1368,31 @@ fn connect_resolve_replaces_socket() {
                 moved
             }
         } else {
-            panic!("resolved an address that is not a connect hostname: {host}");
+            panic!("resolved unexpected host: {host}");
         };
         Ok(DialTarget::Socket(addr))
     };
     hub.redial_remembered_with(resolve);
-    assert!(
-        asked.borrow().iter().all(|h| !h.contains("8.8.8.8")),
-        "an IP literal is not re-resolved: {:?}",
-        asked.borrow()
-    );
-    let got = take_dials(&mut rx);
-    let ips: Vec<SocketAddr> = got.iter().map(dial_socket).collect();
-    assert!(ips.contains(&shared), "{ips:?}");
-    assert!(ips.contains(&literal), "{ips:?}");
-
-    let shared_peer = hold_session(&hub, shared);
-    let literal_peer = hold_session(&hub, literal);
+    assert!(asked.borrow().iter().all(|h| !h.contains("8.8.8.8")));
+    let ips: Vec<SocketAddr> = take_dials(&mut rx).iter().map(dial_socket).collect();
+    assert!(ips.contains(&shared) && ips.contains(&literal));
+    let (shared_peer, literal_peer) = (hold_session(&hub, shared), hold_session(&hub, literal));
     phase.set(1);
     hub.redial_remembered_with(resolve);
-    assert!(
-        hub.get(shared_peer.id).is_some(),
-        "a socket still used by b.example stays connected"
-    );
-    assert!(
-        hub.get(literal_peer.id).is_some(),
-        "the other connect peer stays"
-    );
-    let got = take_dials(&mut rx);
-    assert!(
-        got.iter().any(|d| dial_socket(d) == moved),
-        "a.example dials its new socket: {got:?}"
-    );
-
+    assert!(hub.get(shared_peer.id).is_some() && hub.get(literal_peer.id).is_some());
+    assert!(take_dials(&mut rx).iter().any(|d| dial_socket(d) == moved));
     let moved_peer = hold_session(&hub, moved);
     phase.set(2);
     hub.redial_remembered_with(resolve);
-    assert!(
-        hub.get(shared_peer.id)
-            .is_some_and(|p| p.stop.load(Ordering::Relaxed)),
-        "the shared socket is disconnecting once neither name still uses it"
-    );
-    assert!(hub.get(literal_peer.id).is_some());
-    assert!(
-        hub.get(moved_peer.id).is_some(),
-        "resolving to the live socket opens no second session"
-    );
-    assert!(
-        take_dials(&mut rx).iter().all(|d| dial_socket(d) != moved),
-        "no second dial to the live socket"
-    );
+    assert!(hub
+        .get(shared_peer.id)
+        .is_some_and(|p| p.stop.load(Ordering::Relaxed)));
+    assert!(hub.get(literal_peer.id).is_some() && hub.get(moved_peer.id).is_some());
+    assert!(take_dials(&mut rx).iter().all(|d| dial_socket(d) != moved));
 }
 
-#[test]
-fn addnode_unknown_command() {
-    let hub = PeerHub::new();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let err = hub.addnode(a, "nope").unwrap_err();
-    assert!(err.contains("unknown addnode command"), "{err}");
-}
-
-#[test]
-fn addnode_net_without_a_dialer_errors() {
-    let hub = PeerHub::new();
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    for cmd in ["add", "onetry", "remove"] {
-        let err = hub.addnode(a, cmd).unwrap_err();
-        assert!(err.contains("no dialer"), "{cmd}: {err}");
-    }
-    assert!(
-        hub.added
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty(),
-        "a refused add must not be remembered"
-    );
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    hub.redial_remembered();
-    assert!(
-        take_dials(&mut rx).is_empty(),
-        "a refused add must not stay on the redial list"
-    );
-}
-
-fn take_dials(rx: &mut mpsc::UnboundedReceiver<DialRequest>) -> Vec<DialRequest> {
-    let mut out = Vec::new();
-    while let Ok(req) = rx.try_recv() {
-        out.push(req);
-    }
-    out
-}
-
-#[test]
-fn parse_peer_addr_localhost_and_default_port() {
-    let with_port = parse_peer_addr_with_port("localhost:18444", None).expect("localhost:port");
-    assert!(with_port.is_ipv4());
-    assert_eq!(with_port.port(), 18444);
-    let bare = parse_peer_addr_with_port("localhost", Some(18444)).expect("localhost default");
-    assert!(bare.is_ipv4());
-    assert_eq!(bare.port(), 18444);
-    let lit = "127.0.0.1:18444".parse::<SocketAddr>().unwrap();
-    assert_eq!(
-        parse_peer_addr_with_port("127.0.0.1:18444", None).unwrap(),
-        lit
-    );
-    assert!(parse_peer_addr_with_port("not-a-real-host.invalid", Some(18444)).is_err());
-}
-
-#[test]
-fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
+fn check_bare_i2p_default_ports() {
     use rbitcoin_net::NetAddr;
-
     let i2p = NetAddr::I2p {
         dest: [29; 32],
         port: 0,
@@ -1645,40 +1400,28 @@ fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
     let host = i2p.host_str();
     let expected = DialTarget::from_net(i2p);
     for command in ["add", "onetry"] {
-        let hub = PeerHub::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        hub.set_dialer(tx);
+        let (hub, mut rx) = hub_with_dialer();
         hub.addnode_host(&host, command, 18444).unwrap();
         let got = take_dials(&mut rx);
-        assert_eq!(got.len(), 1, "addnode {command} queues the I2P target");
-        assert_eq!(
-            got[0].target, expected,
-            "addnode {command} uses I2P port zero"
-        );
+        assert_eq!((got.len(), got[0].target.clone()), (1, expected.clone()));
         drop(got);
         hub.redial_remembered();
         let retried = take_dials(&mut rx);
         if command == "add" {
-            assert_eq!(retried.len(), 1, "addnode add remains remembered");
             assert_eq!(
-                retried[0].target, expected,
-                "remembered redial keeps port zero"
+                (retried.len(), retried[0].target.clone()),
+                (1, expected.clone())
             );
         } else {
-            assert!(retried.is_empty(), "onetry is not remembered");
+            assert!(retried.is_empty());
         }
     }
-
-    let pinned = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    pinned.set_dialer(tx);
+    let (pinned, mut rx) = hub_with_dialer();
     pinned.set_trust_peer(Some(i2p), None);
     for spec in [host.clone(), i2p.to_string()] {
         pinned.addnode_host(&spec, "onetry", 18444).unwrap();
         let dial = take_dials(&mut rx);
-        assert_eq!(dial.len(), 1, "the pinned I2P spelling is allowed: {spec}");
-        assert_eq!(dial[0].target, expected);
-        drop(dial);
+        assert_eq!((dial.len(), dial[0].target.clone()), (1, expected.clone()));
     }
     let foreign = NetAddr::I2p {
         dest: [28; 32],
@@ -1688,34 +1431,17 @@ fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
         assert!(pinned.addnode_host(&spec, "onetry", 18444).is_err());
         assert!(take_dials(&mut rx).is_empty());
     }
-
-    let hub = PeerHub::new();
-    assert_eq!(
-        hub.host_dial_target(&host).unwrap(),
-        expected,
-        "no network default is needed for I2P"
-    );
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
+    let (hub, mut rx) = hub_with_dialer();
+    assert_eq!(hub.host_dial_target(&host).unwrap(), expected);
     hub.set_connect_hosts(vec![host.clone()], 18444);
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "a bare remembered --connect target dials");
-    assert_eq!(got[0].target, expected);
-    assert_eq!(
-        hub.host_dial_target(&host).unwrap(),
-        expected,
-        "the Bitcoin default does not replace I2P port zero"
-    );
+    assert_eq!((got.len(), got[0].target.clone()), (1, expected.clone()));
+    assert_eq!(hub.host_dial_target(&host).unwrap(), expected);
     assert_eq!(
         hub.host_dial_target(&format!("{host}:8333")).unwrap(),
-        DialTarget::Domain {
-            host: host.clone(),
-            port: 8333
-        },
-        "an explicit nonzero I2P port is left for the native dialer to reject"
+        DialTarget::Domain { host, port: 8333 }
     );
-
     hub.set_proxies(rbitcoin_net::NetProxies {
         dialer: rbitcoin_net::Dialer::socks("127.0.0.1:9050".parse().unwrap(), true),
         i2p_sam: None,
@@ -1726,74 +1452,80 @@ fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
     };
     assert_eq!(
         hub.host_dial_target(&onion.host_str()).unwrap(),
-        DialTarget::from_net(onion),
-        "Tor keeps the Bitcoin default port"
+        DialTarget::from_net(onion)
     );
     assert_eq!(
         hub.host_dial_target("1.1.1.1").unwrap(),
-        DialTarget::Socket("1.1.1.1:18444".parse().unwrap()),
-        "TCP keeps the Bitcoin default port"
+        DialTarget::Socket("1.1.1.1:18444".parse().unwrap())
     );
     assert_eq!(
         hub.host_dial_target("i2p-port-control.invalid").unwrap(),
         DialTarget::Domain {
             host: "i2p-port-control.invalid".into(),
             port: 18444
-        },
-        "proxied DNS keeps the Bitcoin default port"
+        }
     );
 }
 
-#[test]
-fn addnode_add_keeps_unresolved_host_for_redial() {
+fn check_addnode_dedup_and_addconnection() {
     let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    for cmd in ["add", "onetry", "remove"] {
+        assert!(hub.addnode(a, cmd).unwrap_err().contains("no dialer"));
+    }
+    assert!(hub
+        .added
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.set_dialer(tx);
+    hub.redial_remembered();
+    assert!(take_dials(&mut rx).is_empty());
+    assert!(hub
+        .addnode(a, "nope")
+        .unwrap_err()
+        .contains("unknown addnode command"));
+    let with_port = parse_peer_addr_with_port("localhost:18444", None).expect("localhost:port");
+    assert!(with_port.is_ipv4() && with_port.port() == 18444);
+    let bare = parse_peer_addr_with_port("localhost", Some(18444)).expect("localhost default");
+    assert!(bare.is_ipv4() && bare.port() == 18444);
+    let lit: SocketAddr = "127.0.0.1:18444".parse().unwrap();
+    assert_eq!(
+        parse_peer_addr_with_port("127.0.0.1:18444", None).unwrap(),
+        lit
+    );
+    assert!(parse_peer_addr_with_port("not-a-real-host.invalid", Some(18444)).is_err());
     hub.addnode_host("not-a-real-host.invalid", "add", 18444)
-        .expect("unresolved add is remembered");
+        .unwrap();
     assert!(take_dials(&mut rx).is_empty());
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
     hub.redial_remembered_with(|_| Ok(DialTarget::Socket(addr)));
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "later resolve must dial: {got:?}");
-    assert!(matches!(got[0].target, DialTarget::Socket(a) if a == addr));
+    assert_eq!(got.len(), 1);
+    assert!(matches!(got[0].target, DialTarget::Socket(x) if x == addr));
     assert!(hub
         .addnode_host("not-a-real-host.invalid", "onetry", 18444)
         .is_err());
+
+    // Redial deduplicates addnode + connect; connect hosts and addrs share one dial.
+    check_redial_dedup_and_addconnection();
 }
 
-#[test]
-fn redial_same_endpoint_in_addnode_and_connect_dials_once() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
+fn check_redial_dedup_and_addconnection() {
+    let (hub, mut rx) = hub_with_dialer();
     hub.addnode_host("127.0.0.1:18444", "add", 18444).unwrap();
     assert_eq!(take_dials(&mut rx).len(), 1);
     hub.set_connect_hosts(vec!["127.0.0.1:18444".into()], 18444);
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(
-        got.len(),
-        1,
-        "addnode and --connect of one endpoint share one dial per pass: {got:?}"
-    );
-    assert!(matches!(got[0].typ, PeerConnType::Manual));
-
-    // A --connect host on its own redials as `manual` too (Core `-connect`).
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
+    assert_eq!((got.len(), got[0].typ), (1, PeerConnType::Manual));
+    let (hub, mut rx) = hub_with_dialer();
     hub.set_connect_hosts(vec!["127.0.0.1:18445".into()], 18444);
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert!(matches!(got[0].typ, PeerConnType::Manual), "{got:?}");
-    // A queued request counts as in flight; dropping it ends that dial.
+    assert_eq!((got.len(), got[0].typ), (1, PeerConnType::Manual));
     drop(got);
-
-    // A --connect address (IP or overlay) redials in the same pass. One
-    // that meets a hostname at an endpoint shares its dial, and a live
-    // session is not dialled again.
     let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
     let onion: rbitcoin_net::NetAddr =
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
@@ -1802,10 +1534,10 @@ fn redial_same_endpoint_in_addnode_and_connect_dials_once() {
     hub.set_connect_addrs(vec![rbitcoin_net::NetAddr::Ip(ip), onion]);
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.iter().all(|d| d.typ == PeerConnType::Manual), "{got:?}");
-    assert_eq!(got[0].target, DialTarget::Socket(ip), "{got:?}");
-    assert_eq!(got[1].target, DialTarget::from_net(onion), "{got:?}");
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|d| d.typ == PeerConnType::Manual));
+    assert_eq!(got[0].target, DialTarget::Socket(ip));
+    assert_eq!(got[1].target, DialTarget::from_net(onion));
     drop(got);
     let _live = hub.register(
         ip,
@@ -1816,15 +1548,13 @@ fn redial_same_endpoint_in_addnode_and_connect_dials_once() {
     );
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "only the onion has no live session: {got:?}");
-    assert_eq!(got[0].target, DialTarget::from_net(onion), "{got:?}");
-}
+    assert_eq!(
+        (got.len(), got[0].target.clone()),
+        (1, DialTarget::from_net(onion))
+    );
 
-#[test]
-fn addnode_skips_an_endpoint_that_is_connected_or_dialling() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
+    // Skips connected/dialling endpoints; addconnection refuses inbound/private_broadcast.
+    let (hub, mut rx) = hub_with_dialer();
     let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18446);
     let live = hub.register(
         ip,
@@ -1833,85 +1563,64 @@ fn addnode_skips_an_endpoint_that_is_connected_or_dialling() {
         false,
         PeerConnType::OutboundFullRelay,
     );
-    // Core `AlreadyConnectedToHost` / `AlreadyConnectedToAddressPort`.
     hub.addnode_host("127.0.0.1:18446", "onetry", 18444)
         .unwrap();
     hub.addnode_host("127.0.0.1:18446", "add", 18444).unwrap();
     hub.addnode(ip, "onetry").unwrap();
-    let got = take_dials(&mut rx);
-    assert!(
-        got.is_empty(),
-        "a connected endpoint is not dialled again: {got:?}"
-    );
-
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
+    assert!(take_dials(&mut rx).is_empty());
     let dialing = hub.dial_in_flight(&DialTarget::from_net(onion));
     hub.addnode_host(&onion.to_string(), "onetry", 18444)
         .unwrap();
-    let got = take_dials(&mut rx);
-    assert!(got.is_empty(), "nor is one still dialling: {got:?}");
+    assert!(take_dials(&mut rx).is_empty());
     drop(dialing);
-    // A dial counts from the moment it is queued, before the dial task
-    // picks it up: `onetry`, `add` and a redial pass right behind it
-    // queue nothing more.
     hub.addnode_host(&onion.to_string(), "onetry", 18444)
         .unwrap();
     hub.addnode_host(&onion.to_string(), "add", 18444).unwrap();
     hub.redial_remembered();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "a queued dial is not queued again: {got:?}");
-    assert_eq!(got[0].target, DialTarget::from_net(onion), "{got:?}");
-
+    assert_eq!(
+        (got.len(), got[0].target.clone()),
+        (1, DialTarget::from_net(onion))
+    );
     live.request_disconnect();
     hub.addnode_host("127.0.0.1:18446", "onetry", 18444)
         .unwrap();
     let got = take_dials(&mut rx);
-    assert_eq!(got.len(), 1, "once the session ends, onetry dials: {got:?}");
-    assert_eq!(got[0].target, DialTarget::Socket(ip), "{got:?}");
-    assert_eq!(got[0].typ, PeerConnType::Manual, "{got:?}");
-}
-
-#[test]
-fn a_queued_feeler_does_not_hold_off_a_manual_dial() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18447);
-    // A feeler's probe has no connect deadline. Counted in flight, a
-    // stuck one would keep `addnode` and the redial pass off this
-    // endpoint until it ended.
-    hub.addconnection(ip, PeerConnType::Feeler).unwrap();
-    let feeler = take_dials(&mut rx);
-    assert_eq!(feeler.len(), 1, "{feeler:?}");
-    assert_eq!(feeler[0].typ, PeerConnType::Feeler, "{feeler:?}");
-    hub.addnode(ip, "onetry").unwrap();
-    let got = take_dials(&mut rx);
     assert_eq!(
-        got.len(),
-        1,
-        "a queued feeler does not block addnode: {got:?}"
+        (got.len(), got[0].target.clone(), got[0].typ),
+        (1, DialTarget::Socket(ip), PeerConnType::Manual)
     );
-    assert_eq!(got[0].typ, PeerConnType::Manual, "{got:?}");
-    drop(feeler);
+
+    let ip_refuse = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18448);
+    for typ in [PeerConnType::Inbound, PeerConnType::PrivateBroadcast] {
+        assert!(hub
+            .addconnection(ip_refuse, typ)
+            .unwrap_err()
+            .contains(typ.as_str()));
+    }
+    assert!(take_dials(&mut rx).is_empty());
+    let ip_feeler = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18447);
+    hub.addconnection(ip_feeler, PeerConnType::Feeler).unwrap();
+    let feeler = take_dials(&mut rx);
+    assert_eq!((feeler.len(), feeler[0].typ), (1, PeerConnType::Feeler));
+    hub.addnode(ip_feeler, "onetry").unwrap();
+    let got = take_dials(&mut rx);
+    assert_eq!((got.len(), got[0].typ), (1, PeerConnType::Manual));
 }
 
-/// A private-broadcast type would run the bland VERSION and then a full
-/// peer session, so `addconnection` refuses it like `Inbound`.
 #[test]
-fn addconnection_refuses_types_it_cannot_open() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18448);
-    for typ in [PeerConnType::Inbound, PeerConnType::PrivateBroadcast] {
-        let err = hub.addconnection(ip, typ).unwrap_err();
-        assert!(err.contains(typ.as_str()), "{typ:?}: {err}");
+fn dial_resolve_addnode_and_addconnection_contracts() {
+    check_resolve_replaces_socket();
+    check_bare_i2p_default_ports();
+    check_addnode_dedup_and_addconnection();
+}
+
+fn take_dials(rx: &mut mpsc::UnboundedReceiver<DialRequest>) -> Vec<DialRequest> {
+    let mut out = Vec::new();
+    while let Ok(req) = rx.try_recv() {
+        out.push(req);
     }
-    let got = take_dials(&mut rx);
-    assert!(got.is_empty(), "a refused type was dialed: {got:?}");
+    out
 }
 
 #[tokio::test]
@@ -2055,34 +1764,49 @@ fn ping_timeout_waits_for_the_peer_timeout() {
 }
 
 #[test]
-fn pick_stale_follow_evict_none_on_empty() {
+fn stale_follow_evict_selection_and_outbound_full_relay_ids() {
     assert!(pick_stale_follow_evict(&[], 7, &[]).is_none());
-}
-
-#[test]
-fn pick_stale_follow_evict_picks_only_from_candidates() {
     let ids = [3u64, 9, 12];
     let groups = [1u64, 2, 3];
     for salt in 0..16u64 {
-        let got = pick_stale_follow_evict(&ids, salt, &groups).unwrap();
-        assert!(ids.contains(&got), "salt={salt} got={got}");
+        assert!(ids.contains(&pick_stale_follow_evict(&ids, salt, &groups).unwrap()));
     }
     assert_eq!(pick_stale_follow_evict(&ids, 0, &groups), Some(3));
     assert_eq!(pick_stale_follow_evict(&ids, 1, &groups), Some(9));
     assert_eq!(pick_stale_follow_evict(&ids, 2, &groups), Some(12));
     assert_eq!(pick_stale_follow_evict(&ids, 3, &groups), Some(3));
-}
 
-#[test]
-fn pick_stale_follow_evict_prefers_duplicate_group() {
-    let ids = [1u64, 2, 3];
-    let groups = [10u64, 10, 20];
-    assert_eq!(pick_stale_follow_evict(&ids, 0, &groups), Some(1));
-    assert_eq!(pick_stale_follow_evict(&ids, 1, &groups), Some(2));
+    let dup_ids = [1u64, 2, 3];
+    let dup_groups = [10u64, 10, 20];
+    assert_eq!(pick_stale_follow_evict(&dup_ids, 0, &dup_groups), Some(1));
+    assert_eq!(pick_stale_follow_evict(&dup_ids, 1, &dup_groups), Some(2));
     for salt in 0..16u64 {
-        let got = pick_stale_follow_evict(&ids, salt, &groups).unwrap();
-        assert!(got == 1 || got == 2, "salt={salt} got={got}");
+        let got = pick_stale_follow_evict(&dup_ids, salt, &dup_groups).unwrap();
+        assert!(got == 1 || got == 2);
     }
+
+    let hub = PeerHub::new();
+    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
+    let c = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3);
+    let _in = hub.register(a, a, &ver("/rbitcoin:0.1.0/"), true, PeerConnType::Inbound);
+    let out = hub.register(
+        b,
+        b,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    let _br = hub.register(
+        c,
+        c,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::BlockRelay,
+    );
+    assert_eq!(hub.outbound_full_relay_ids(), vec![out.id]);
+    hub.set_noban(true);
+    assert!(hub.outbound_full_relay_ids().is_empty());
 }
 
 /// An outbound onion or I2P session keys `addr` as `0.0.0.0:<port>`. Stale
@@ -2128,36 +1852,6 @@ fn stale_follow_groups_overlay_peers_apart() {
     assert!(
         picked.contains(&clear.id),
         "two onion peers must not share one group: groups={groups:?}"
-    );
-}
-
-#[test]
-fn outbound_full_relay_ids_skips_inbound_and_noban() {
-    let hub = PeerHub::new();
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
-    let c = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3);
-    let _in = hub.register(a, a, &ver("/rbitcoin:0.1.0/"), true, PeerConnType::Inbound);
-    let out = hub.register(
-        b,
-        b,
-        &ver("/rbitcoin:0.1.0/"),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let _br = hub.register(
-        c,
-        c,
-        &ver("/rbitcoin:0.1.0/"),
-        false,
-        PeerConnType::BlockRelay,
-    );
-    let ids = hub.outbound_full_relay_ids();
-    assert_eq!(ids, vec![out.id]);
-    hub.set_noban(true);
-    assert!(
-        hub.outbound_full_relay_ids().is_empty(),
-        "noban hub must not offer rotate victims"
     );
 }
 
@@ -2236,8 +1930,17 @@ fn addr_ips(v: &[(u32, Address)]) -> Vec<IpAddr> {
         .collect()
 }
 
+fn gossip_row(time: u32) -> AddrV2Message {
+    AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+        port: 8333,
+    }
+}
+
 #[test]
-fn getaddr_cache_bind_key_and_ttl() {
+fn getaddr_cache_bind_ttl_unroutable_and_bogon_filter() {
     let hub = PeerHub::new();
     hub.set_mock_now(1_700_000_000);
     hub.set_addrman(Arc::new(Mutex::new(fill_addrman(5_000))));
@@ -2248,248 +1951,104 @@ fn getaddr_cache_bind_key_and_ttl() {
         Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped(),
         18444,
     ))));
-    assert_eq!(a.len(), 1000);
-    assert_eq!(b.len(), 1000);
-    assert_eq!(c.len(), 1000);
-    assert_eq!(
-        a, mapped,
-        "IPv4-mapped IPv6 must share the clearnet cache key"
-    );
-    assert_ne!(a, b);
-    assert_ne!(a, c);
-    assert_ne!(b, c);
+    assert_eq!((a.len(), b.len(), c.len()), (1000, 1000, 1000));
+    assert_eq!(a, mapped);
+    assert!(a != b && a != c && b != c);
     hub.set_mock_now(1_700_000_000 + 24 * 60 * 60);
     let expired = addr_ips(&hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444))));
     assert_eq!(expired.len(), 1000);
     assert_ne!(a, expired);
-}
 
-#[test]
-fn getaddr_omits_unroutable_clearnet() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
+    let hub_unr = PeerHub::new();
+    hub_unr.set_mock_now(1_700_000_000);
     let mut am = rbitcoin_net::seeds::AddrMan::new();
     for addr in ["10.0.0.1:8333", "100.64.0.1:8333", "127.0.0.1:8333"] {
         let addr: SocketAddr = addr.parse().unwrap();
         assert!(am.add_learned(addr, addr, 64));
     }
-    hub.set_addrman(Arc::new(Mutex::new(am)));
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert!(
-        got.is_empty(),
-        "getaddr must not advertise unroutable clearnet: {got:?}"
-    );
-}
+    hub_unr.set_addrman(Arc::new(Mutex::new(am)));
+    assert!(hub_unr
+        .addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)))
+        .is_empty());
 
-/// A `getaddr` reply carries the time the row was learned. Stamping the
-/// reply time makes a dead row look freshly seen to the receiver, which keeps
-/// it in that node's book and on the wire: addr stamping.
-#[test]
-fn getaddr_reply_keeps_the_learned_time() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
-    let learned_at = 1_699_000_000;
-    hub.learn_addrv2(
-        source,
-        &[AddrV2Message {
-            time: learned_at,
-            services: ServiceFlags::NETWORK,
-            addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-            port: 8333,
-        }],
-        1_700_000_000,
-    );
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(
-        got[0].0,
-        learned_at - 2 * 60 * 60,
-        "reply must not restamp the row, and gossip is discounted"
-    );
-}
-
-/// A row with no learned time (seed, `peers` file, `addnode`) is reported as
-/// Core backdates an untrusted time: five days old, never `now`.
-#[test]
-fn getaddr_reply_backdates_a_row_with_no_time() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    let mut am = rbitcoin_net::seeds::AddrMan::new();
-    am.add(SocketAddr::from(([9, 9, 9, 9], 8333)));
-    hub.set_addrman(Arc::new(Mutex::new(am)));
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, 1_700_000_000 - 5 * 24 * 60 * 60);
-}
-
-/// A gossiped time outside Core's trust window (before 1973, or more than ten
-/// minutes ahead) is dropped: the row keeps no time instead of a fresh one.
-#[test]
-fn getaddr_reply_drops_an_insane_gossiped_time() {
-    let now = 1_700_000_000u64;
-    for time in [0u32, now as u32 + 3_600] {
-        let hub = PeerHub::new();
-        hub.set_mock_now(now);
-        hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-        hub.learn_addrv2(
-            rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
-            &[AddrV2Message {
-                time,
-                services: ServiceFlags::NETWORK,
-                addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-                port: 8333,
-            }],
-            now,
-        );
-        let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(
-            got[0].0,
-            now as u32 - 5 * 24 * 60 * 60 - 2 * 60 * 60,
-            "gossiped time {time} is outside Core's window"
-        );
-    }
-}
-
-/// Re-gossip of a held row cannot move its time forward: otherwise a spammer
-/// keeps a dead row fresh by repeating it.
-#[test]
-fn getaddr_reply_does_not_refresh_a_held_row() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
-    let row = |time: u32| AddrV2Message {
-        time,
-        services: ServiceFlags::NETWORK,
-        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-        port: 8333,
-    };
-    hub.learn_addrv2(source, &[row(1_699_996_400)], 1_700_000_000);
-    hub.learn_addrv2(source, &[row(1_700_000_000)], 1_700_000_000);
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, 1_699_996_400 - 2 * 60 * 60);
-}
-
-/// Core `ProcessAddrs` charges a source's gossip two hours, so the row we
-/// report is not fresher than Core's book would hold.
-#[test]
-fn getaddr_reply_discounts_gossip_by_two_hours() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-    hub.learn_addrv2(
-        rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
-        &[AddrV2Message {
-            time: 1_699_996_400,
-            services: ServiceFlags::NETWORK,
-            addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-            port: 8333,
-        }],
-        1_700_000_000,
-    );
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, 1_699_996_400 - 2 * 60 * 60);
-}
-
-/// A held row moves to newer gossip after Core's interval, so a peer that
-/// keeps vouching for a live row does not let it age out.
-#[test]
-fn getaddr_reply_refreshes_a_held_row_after_the_interval() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
-    let row = |time: u32| AddrV2Message {
-        time,
-        services: ServiceFlags::NETWORK,
-        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-        port: 8333,
-    };
-    hub.learn_addrv2(source, &[row(1_699_996_400)], 1_700_000_000);
-    // Now, one hour later: after the two-hour penalty the claim is older, so
-    // the held row keeps its time.
-    hub.learn_addrv2(source, &[row(1_700_000_000)], 1_700_000_000);
-    let first = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(first[0].0, 1_699_996_400 - 2 * 60 * 60);
-    // Six hours later the claim is four hours newer and past the interval.
-    hub.set_mock_now(1_700_021_600);
-    hub.learn_addrv2(source, &[row(1_700_021_600)], 1_700_021_600);
-    let later = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18445)));
-    assert_eq!(later[0].0, 1_700_021_600 - 2 * 60 * 60);
-}
-
-/// The refresh interval uses the peer's claim, not the two-hour discounted
-/// time: a 23-hour-old third-party claim is still inside Core's one-hour
-/// band, even though the stored time is 27 hours old.
-#[test]
-fn getaddr_reply_selects_the_interval_before_the_gossip_penalty() {
-    let now = 1_700_000_000u64;
-    let hub = PeerHub::new();
-    hub.set_mock_now(now);
-    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
-    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
-    let row = |time: u32| AddrV2Message {
-        time,
-        services: ServiceFlags::NETWORK,
-        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
-        port: 8333,
-    };
-    // Claim now-25h: stored now-27h after the penalty.
-    hub.learn_addrv2(source, &[row((now - 25 * 3_600) as u32)], now);
-    // Claim now-23h: online, discounted to now-25h, one hour past stored+1h.
-    hub.learn_addrv2(source, &[row((now - 23 * 3_600) as u32)], now);
-    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, (now - 25 * 3_600) as u32);
-}
-
-/// A row no peer taught a time is backdated once, on its first serve, and
-/// ages from there instead of looking five days old on every reply.
-#[test]
-fn a_row_with_no_time_ages_from_its_first_reply() {
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    let mut am = rbitcoin_net::seeds::AddrMan::new();
-    am.add(SocketAddr::from(([9, 9, 9, 9], 8333)));
-    hub.set_addrman(Arc::new(Mutex::new(am)));
-    let first = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
-    assert_eq!(first[0].0, 1_700_000_000 - 5 * 24 * 60 * 60);
-    hub.set_mock_now(1_700_000_000 + 10 * 24 * 60 * 60);
-    let later = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18445)));
-    assert_eq!(
-        later[0].0,
-        1_700_000_000 - 5 * 24 * 60 * 60,
-        "the backdate is fixed once, not recomputed"
-    );
-}
-
-include!("overlay_addrman_journey.rs");
-
-#[test]
-fn external_ip_uses_the_clearnet_bogon_filter() {
-    let blocked = [
+    for ip in [
         IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
         IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
         IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1)),
-    ];
-    for ip in blocked {
-        assert!(
-            !ip_is_advertisable(&ip, true),
-            "{ip} must not be self-announced"
-        );
+    ] {
+        assert!(!ip_is_advertisable(&ip, true), "{ip}");
     }
     assert!(ip_is_advertisable(
         &IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
         false
     ));
 }
+
+#[test]
+fn getaddr_reply_time_discount_refresh_and_interval() {
+    let now = 1_700_000_000u64;
+    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
+    let bind0 = SocketAddr::from(([127, 0, 0, 1], 18444));
+    let bind1 = SocketAddr::from(([127, 0, 0, 1], 18445));
+    let fresh_hub = || {
+        let hub = PeerHub::new();
+        hub.set_mock_now(now);
+        hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+        hub
+    };
+    for (learned_at, want) in [
+        (1_699_000_000u32, 1_699_000_000 - 2 * 3_600),
+        (1_699_996_400, 1_699_996_400 - 2 * 3_600),
+        (0, now as u32 - 5 * 24 * 3_600 - 2 * 3_600),
+        (now as u32 + 3_600, now as u32 - 5 * 24 * 3_600 - 2 * 3_600),
+    ] {
+        let hub = fresh_hub();
+        hub.learn_addrv2(source, &[gossip_row(learned_at)], now);
+        let got = hub.addr_response_for_bind(bind0);
+        assert_eq!((got.len(), got[0].0), (1, want));
+    }
+
+    let hub_no_time = PeerHub::new();
+    hub_no_time.set_mock_now(now);
+    let mut am = rbitcoin_net::seeds::AddrMan::new();
+    am.add(SocketAddr::from(([9, 9, 9, 9], 8333)));
+    hub_no_time.set_addrman(Arc::new(Mutex::new(am)));
+    assert_eq!(
+        (
+            hub_no_time.addr_response_for_bind(bind0).len(),
+            hub_no_time.addr_response_for_bind(bind0)[0].0
+        ),
+        (1, now as u32 - 5 * 24 * 3_600)
+    );
+    hub_no_time.set_mock_now(now + 10 * 24 * 3_600);
+    assert_eq!(
+        hub_no_time.addr_response_for_bind(bind1)[0].0,
+        now as u32 - 5 * 24 * 3_600
+    );
+
+    // Held-row refresh and 24h interval selection.
+    let hub = fresh_hub();
+    hub.learn_addrv2(source, &[gossip_row(1_699_996_400)], now);
+    hub.learn_addrv2(source, &[gossip_row(1_700_000_000)], now);
+    let first = hub.addr_response_for_bind(bind0);
+    assert_eq!((first.len(), first[0].0), (1, 1_699_996_400 - 2 * 3_600));
+    hub.set_mock_now(1_700_021_600);
+    hub.learn_addrv2(source, &[gossip_row(1_700_021_600)], 1_700_021_600);
+    assert_eq!(
+        hub.addr_response_for_bind(bind1)[0].0,
+        1_700_021_600 - 2 * 3_600
+    );
+
+    let hub2 = fresh_hub();
+    hub2.learn_addrv2(source, &[gossip_row((now - 25 * 3_600) as u32)], now);
+    hub2.learn_addrv2(source, &[gossip_row((now - 23 * 3_600) as u32)], now);
+    let got = hub2.addr_response_for_bind(bind0);
+    assert_eq!((got.len(), got[0].0), (1, (now - 25 * 3_600) as u32));
+}
+
+include!("overlay_addrman_journey.rs");
 
 /// Tx-relaying newcomers finish their handshakes at the same moment. Each
 /// check evicts its own peer: none is closed while an unprotected resident
@@ -2554,51 +2113,32 @@ fn concurrent_tx_relay_newcomers_keep_the_inbound_share() {
     }
 }
 
-#[test]
-fn second_dial_of_the_same_target_stacks() {
+fn check_eviction_dial_stack_i2p_and_keyed_netgroup() {
+    use rbitcoin_net::NetAddr;
     let hub = PeerHub::new();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
-    let target = DialTarget::Socket(addr);
-    let first = hub.dial_in_flight(&target);
-    let second = hub.dial_in_flight(&target);
-    let n = first
-        .counts
-        .lock()
-        .unwrap()
-        .get(&first.key)
-        .expect("in flight")
-        .n;
-    assert_eq!(n, 2, "two guards on one target count two dials");
+    let target = DialTarget::Socket(SocketAddr::from(([1, 2, 3, 4], 8333)));
+    let (first, second) = (hub.dial_in_flight(&target), hub.dial_in_flight(&target));
+    assert_eq!(first.counts.lock().unwrap().get(&first.key).unwrap().n, 2);
     drop((first, second));
-}
-
-#[test]
-fn try_evict_inbound_disconnects_one_peer() {
-    let hub = PeerHub::new();
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+    let bind = SocketAddr::from(([127, 0, 0, 1], 8333));
     for i in 0..30u8 {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(i + 1, 1, 0, 1)), 8333);
-        hub.register_connecting(addr, bind, true, PeerConnType::Inbound);
+        hub.register_connecting(
+            SocketAddr::from(([i + 1, 1, 0, 1], 8333)),
+            bind,
+            true,
+            PeerConnType::Inbound,
+        );
     }
     let before = hub.snapshot().len();
-    assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
-    assert_eq!(
-        hub.snapshot().len(),
-        before - 1,
-        "eviction disconnects that peer"
-    );
-}
+    assert!(hub.try_evict_inbound() && hub.snapshot().len() == before - 1);
 
-#[test]
-fn native_i2p_eviction_groups_remote_destinations_but_pauses_only_the_victim() {
-    use rbitcoin_net::NetAddr;
+    // Native I2P eviction groups remote destinations, pauses only the victim.
     let hub = PeerHub::new();
     let local = NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,
     };
-    let mut endpoints = Vec::new();
-    let mut group = None;
+    let (mut endpoints, mut group) = (Vec::new(), None);
     for n in 0..30u8 {
         let mut dest = [0x22; 32];
         dest[31] = n;
@@ -2608,66 +2148,57 @@ fn native_i2p_eviction_groups_remote_destinations_but_pauses_only_the_victim() {
             addrbind: local,
         };
         let peer = hub.register_connecting_endpoint(endpoint.clone(), true, PeerConnType::Inbound);
-        assert_eq!(
-            *group.get_or_insert(peer.netgroup()),
-            peer.netgroup(),
-            "Core groups I2P peers by the remote destination's high nibble"
-        );
+        assert_eq!(*group.get_or_insert(peer.netgroup()), peer.netgroup());
         assert_ne!(
             peer.netgroup(),
-            rbitcoin_net::netgroup::netgroup_net(local, None),
-            "the local SAM destination is not the remote peer's eviction group"
+            rbitcoin_net::netgroup::netgroup_net(local, None)
         );
         endpoints.push((peer.id, endpoint));
     }
-    assert!(hub.try_evict_inbound());
-    assert_eq!(hub.snapshot().len(), 29);
+    assert!(hub.try_evict_inbound() && hub.snapshot().len() == 29);
     let (_, victim) = endpoints
         .iter()
         .find(|(id, _)| hub.get(*id).is_none())
         .unwrap();
     assert!(hub.inbound_endpoint_discouraged(victim));
-    assert!(
-        endpoints
-            .iter()
-            .filter(|(id, _)| hub.get(*id).is_some())
-            .all(|(_, endpoint)| !hub.inbound_endpoint_discouraged(endpoint)),
-        "slot eviction does not pause other destinations sharing the router or I2P group"
-    );
-}
+    assert!(endpoints
+        .iter()
+        .filter(|(id, _)| hub.get(*id).is_some())
+        .all(|(_, ep)| !hub.inbound_endpoint_discouraged(ep)));
 
-/// The netgroup protect orders peers by this hub's secret key, not by the
-/// raw group: 24 inbound peers, each alone in a /16 that rises with its id.
-/// By raw group the newest peer is always among the four protected; keyed,
-/// it is left to evict in most hubs.
-#[test]
-fn eviction_orders_netgroups_by_the_hub_key() {
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+    // Keyed netgroup protect leaves the highest raw /16 evicted on some hubs.
     let mut newest_evicted = 0;
     for _ in 0..32 {
         let hub = PeerHub::new();
         let mut newest = None;
         for i in 0..24u8 {
-            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(i + 1, 1, 0, 1)), 8333);
             newest = Some(
-                hub.register_connecting(addr, bind, true, PeerConnType::Inbound)
-                    .id,
+                hub.register_connecting(
+                    SocketAddr::from(([i + 1, 1, 0, 1], 8333)),
+                    bind,
+                    true,
+                    PeerConnType::Inbound,
+                )
+                .id,
             );
         }
-        assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
-        let newest = newest.unwrap();
-        if !hub.snapshot().iter().any(|p| p.id == newest) {
+        assert!(hub.try_evict_inbound());
+        if !hub.snapshot().iter().any(|p| p.id == newest.unwrap()) {
             newest_evicted += 1;
         }
     }
-    assert!(
-        newest_evicted > 0,
-        "the newest peer's raw /16 is the highest, and a keyed order leaves it unprotected"
-    );
+    assert!(newest_evicted > 0);
 }
 
 #[test]
-fn onion_bind_eviction_skips_the_forwarder_group() {
+fn eviction_dial_stack_i2p_netgroup_onion_and_cjdns() {
+    use rbitcoin_net::error::NetError::Protocol;
+    use rbitcoin_net::peer::{punish_disconnect, rate_limit_disconnect, BAN_SCORE_THRESHOLD};
+    use std::net::Ipv6Addr;
+
+    check_eviction_dial_stack_i2p_and_keyed_netgroup();
+
+    // Onion bind eviction skips forwarder group.
     for (local, evicted_source, next_source, marked) in [
         ([127, 0, 0, 1], [127, 0, 0, 1], [127, 0, 0, 1], false),
         ([127, 0, 0, 1], [127, 0, 0, 1], [127, 0, 0, 1], true),
@@ -2675,8 +2206,10 @@ fn onion_bind_eviction_skips_the_forwarder_group() {
         ([10, 0, 3, 2], [10, 0, 3, 1], [10, 0, 3, 1], true),
         ([10, 0, 3, 2], [10, 0, 4, 9], [10, 0, 3, 1], false),
     ] {
-        let ordinary = SocketAddr::from((local, 8333));
-        let onion = SocketAddr::from((local, 8334));
+        let (ordinary, onion) = (
+            SocketAddr::from((local, 8333)),
+            SocketAddr::from((local, 8334)),
+        );
         let bind = if marked { onion } else { ordinary };
         let hub = PeerHub::new();
         hub.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
@@ -2691,29 +2224,18 @@ fn onion_bind_eviction_skips_the_forwarder_group() {
                 PeerConnType::Inbound,
             );
         }
-        assert!(hub.try_evict_inbound(), "an inbound session is evicted");
-        assert_eq!(hub.snapshot().len(), 29);
+        assert!(hub.try_evict_inbound() && hub.snapshot().len() == 29);
         let next = SocketAddr::from((next_source, 40030));
-        assert_eq!(
-            hub.inbound_discouraged(next, ordinary),
-            !marked,
-            "unexpected refusal state for eviction on {bind}"
-        );
-        assert!(
-            !hub.inbound_discouraged(next, onion),
-            "the marked listener skips the group cooldown for {next}"
-        );
+        assert_eq!(hub.inbound_discouraged(next, ordinary), !marked);
+        assert!(!hub.inbound_discouraged(next, onion));
     }
-}
 
-#[test]
-fn onion_bind_disconnects_are_session_local() {
-    use rbitcoin_net::error::NetError::Protocol;
-    use rbitcoin_net::peer::{punish_disconnect, rate_limit_disconnect, BAN_SCORE_THRESHOLD};
-
+    // Onion bind disconnects are session-local.
     let hub = PeerHub::new();
-    let ordinary = "10.0.3.2:8333".parse().unwrap();
-    let onion = "10.0.3.2:8334".parse().unwrap();
+    let (ordinary, onion): (SocketAddr, SocketAddr) = (
+        "10.0.3.2:8333".parse().unwrap(),
+        "10.0.3.2:8334".parse().unwrap(),
+    );
     let source = |port| SocketAddr::from(([10, 0, 3, 1], port));
     hub.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
         onion_bind: Some(onion),
@@ -2723,10 +2245,8 @@ fn onion_bind_disconnects_are_session_local() {
         |port, bind| hub.register_connecting(source(port), bind, true, PeerConnType::Inbound);
     let mut score = 0;
     punish_disconnect(&mut score, Some(&register(40000, onion)));
-    assert!(score >= BAN_SCORE_THRESHOLD);
-    assert!(hub.snapshot().is_empty());
+    assert!(score >= BAN_SCORE_THRESHOLD && hub.snapshot().is_empty());
     assert!(!hub.inbound_discouraged(source(40001), ordinary));
-
     for (port, bind) in [(40001, onion), (40002, ordinary), (40003, onion)] {
         assert!(matches!(
             rate_limit_disconnect(Some(&register(port, bind))),
@@ -2738,21 +2258,12 @@ fn onion_bind_disconnects_are_session_local() {
         Protocol("peer misbehavior threshold")
     ));
     for bind in [ordinary, onion] {
-        assert!(
-            hub.inbound_discouraged(source(40005), bind),
-            "an ordinary session's IP refusal still applies at admission on {bind}"
-        );
+        assert!(hub.inbound_discouraged(source(40005), bind));
     }
-}
 
-/// Thirty CJDNS inbound peers share one four-bit eviction group and sit in
-/// thirty `/32`s. The pause after a slot eviction refuses the evicted
-/// peer's `/32` only, not the sixteenth of CJDNS its group covers.
-#[test]
-fn slot_eviction_pauses_a_cjdns_slash32_not_its_group() {
-    use std::net::Ipv6Addr;
-    let hub = PeerHub::new();
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+    // CJDNS /32 slot eviction and tx-relay room.
+    let hub1 = PeerHub::new();
+    let bind = SocketAddr::from(([127, 0, 0, 1], 8333));
     let cjdns = |net: u16, host: u16| {
         SocketAddr::new(
             IpAddr::V6(Ipv6Addr::new(0xfc10, net, 0, 0, 0, 0, 0, host)),
@@ -2760,29 +2271,27 @@ fn slot_eviction_pauses_a_cjdns_slash32_not_its_group() {
         )
     };
     for net in 1..=30u16 {
-        hub.register_connecting(cjdns(net, 1), bind, true, PeerConnType::Inbound);
+        hub1.register_connecting(cjdns(net, 1), bind, true, PeerConnType::Inbound);
     }
-    assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
-    let paused = (1..=30u16)
-        .filter(|net| hub.inbound_discouraged(cjdns(*net, 2), bind))
-        .count();
-    assert_eq!(paused, 1, "only the evicted peer's /32 waits");
-    assert!(!hub.inbound_discouraged(cjdns(0xffff, 1), bind));
-}
+    assert!(hub1.try_evict_inbound());
+    assert_eq!(
+        (1..=30u16)
+            .filter(|net| hub1.inbound_discouraged(cjdns(*net, 2), bind))
+            .count(),
+        1
+    );
+    assert!(!hub1.inbound_discouraged(cjdns(0xffff, 1), bind));
 
-#[test]
-fn tx_relay_room_ignores_outbound_and_non_relay() {
-    let hub = PeerHub::new();
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
-    let newcomer = hub.register(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 8333),
+    let hub2 = PeerHub::new();
+    let newcomer = hub2.register(
+        SocketAddr::from(([1, 0, 0, 1], 8333)),
         bind,
         &ver("/new/"),
         true,
         PeerConnType::Inbound,
     );
-    hub.register(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(2, 0, 0, 1)), 8333),
+    hub2.register(
+        SocketAddr::from(([2, 0, 0, 1], 8333)),
         bind,
         &ver("/out/"),
         false,
@@ -2790,48 +2299,14 @@ fn tx_relay_room_ignores_outbound_and_non_relay() {
     );
     let mut quiet = ver("/quiet/");
     quiet.relay = false;
-    hub.register(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(3, 0, 0, 1)), 8333),
+    hub2.register(
+        SocketAddr::from(([3, 0, 0, 1], 8333)),
         bind,
         &quiet,
         true,
         PeerConnType::Inbound,
     );
-    assert!(
-        hub.make_room_for_tx_relay_inbound(&newcomer, 2),
-        "outbound relay and a non-relaying inbound are outside the tx-relay cap"
-    );
-}
-
-/// A `--proxy --connect name` session carries the proxy link like a proxied IP
-/// does, so the peer is told the onion address we listen on.
-#[test]
-fn a_proxied_name_session_is_told_the_onion_we_listen_on() {
-    let (hub, _rx) = proxied_hub();
-    hub.set_discover(true);
-    hub.set_p2p_onion(
-        "24yjwaf2ni6wz44pmqpw3jyjhksoko7wxzelp6uyep2pdlgb5epbnoqd.onion".into(),
-        8333,
-    );
-    let target = hub.host_dial_target("peer.invalid:8333").unwrap();
-    let session = hub.register_connecting_net(
-        target.version_socket(),
-        target.net_addr(),
-        target.version_socket(),
-        false,
-        PeerConnType::Manual,
-    );
-    session.set_wants_addrv2();
-    match session.take_self_announce_msg() {
-        Some(NetworkMessage::AddrV2(v)) => {
-            assert!(
-                v.iter()
-                    .any(|m| matches!(m.addr, bitcoin::p2p::address::AddrV2::TorV3(_))),
-                "{v:?}"
-            );
-        }
-        other => panic!("expected the onion in an AddrV2, got {other:?}"),
-    }
+    assert!(hub2.make_room_for_tx_relay_inbound(&newcomer, 2));
 }
 
 /// With 1024 names interned, a new name has no key of its own. The dial is
@@ -2870,66 +2345,6 @@ fn a_full_interner_refuses_a_name_dial_instead_of_sharing_one_key() {
     assert!(err.contains("too many distinct"), "{err}");
 }
 
-/// Asking about a name nobody added (a live check, `addnode remove`) must not
-/// spend one of the interner's slots, or a flood of removes fills it for good.
-#[test]
-fn asking_about_unknown_names_leaves_the_interner_alone() {
-    let hub = PeerHub::new();
-    for i in 0..2000 {
-        let target = DialTarget::Domain {
-            host: format!("never-added-{i}.example"),
-            port: 8333,
-        };
-        assert!(!hub.is_target_live(&target));
-        assert!(!hub.disconnect_target(&target));
-    }
-    assert!(rbitcoin_net::NetAddr::name("added-after.example", 8333).is_some());
-}
-
-/// With `--proxy`, a `--connect` or `addnode` name goes to the proxy as a
-/// domain (SOCKS address type 3). The node never asks the OS resolver, so
-/// the unresolvable `.invalid` name still produces a dial.
-#[test]
-fn proxy_dials_connect_host_by_name() {
-    let hub = PeerHub::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.set_dialer(tx);
-    hub.set_proxies(rbitcoin_net::NetProxies {
-        dialer: rbitcoin_net::Dialer::socks("127.0.0.1:9050".parse().unwrap(), true),
-        i2p_sam: None,
-    });
-    hub.set_connect_hosts(vec!["peer.invalid:8333".into()], 8333);
-    hub.redial_remembered();
-    hub.addnode_host("other.invalid", "onetry", 8333).unwrap();
-    let got = take_dials(&mut rx);
-    let names: Vec<_> = got
-        .iter()
-        .map(|d| match &d.target {
-            DialTarget::Domain { host, port } => format!("{host}:{port}"),
-            DialTarget::Socket(a) => panic!("resolved locally to {a}"),
-        })
-        .collect();
-    assert_eq!(names, ["peer.invalid:8333", "other.invalid:8333"]);
-}
-
-/// An IPv6 literal needs no lookup. Under `--proxy` it stays a socket target,
-/// not a domain cut at its last colon.
-#[test]
-fn proxy_keeps_ipv6_literals_as_sockets() {
-    let hub = PeerHub::new();
-    hub.set_proxies(rbitcoin_net::NetProxies {
-        dialer: rbitcoin_net::Dialer::socks("127.0.0.1:9050".parse().unwrap(), true),
-        i2p_sam: None,
-    });
-    hub.note_default_port(8333);
-    for literal in ["::1", "2001:db8::1"] {
-        match hub.host_dial_target(literal).unwrap() {
-            DialTarget::Socket(addr) => assert_eq!(addr.port(), 8333),
-            DialTarget::Domain { host, .. } => panic!("{literal} became domain {host}"),
-        }
-    }
-}
-
 fn proxied_hub() -> (
     std::sync::Arc<PeerHub>,
     mpsc::UnboundedReceiver<DialRequest>,
@@ -2944,20 +2359,77 @@ fn proxied_hub() -> (
     (hub, rx)
 }
 
-/// A `--proxy` name is the live key of its session. A redial pass while the
-/// session is up opens no second one, and two names on one port stay apart.
 #[test]
-fn proxy_names_are_the_live_key_of_their_sessions() {
+fn proxy_name_dialing_ipv6_literals_and_interner_lookup() {
+    let hub_int = PeerHub::new();
+    for i in 0..2000 {
+        let target = DialTarget::Domain {
+            host: format!("never-added-{i}.example"),
+            port: 8333,
+        };
+        assert!(!hub_int.is_target_live(&target) && !hub_int.disconnect_target(&target));
+    }
+    assert!(rbitcoin_net::NetAddr::name("added-after.example", 8333).is_some());
+
     let (hub, mut rx) = proxied_hub();
-    hub.set_connect_hosts(vec!["a.invalid:8333".into(), "b.invalid:8333".into()], 8333);
+    hub.set_connect_hosts(vec!["peer.invalid:8333".into()], 8333);
     hub.redial_remembered();
-    let first = take_dials(&mut rx);
+    hub.addnode_host("other.invalid", "onetry", 8333).unwrap();
+    let names: Vec<_> = take_dials(&mut rx)
+        .into_iter()
+        .map(|d| match d.target {
+            DialTarget::Domain { host, port } => format!("{host}:{port}"),
+            DialTarget::Socket(a) => panic!("resolved locally to {a}"),
+        })
+        .collect();
+    assert_eq!(names, ["peer.invalid:8333", "other.invalid:8333"]);
+
+    let (hub_v6, _rx6) = proxied_hub();
+    hub_v6.note_default_port(8333);
+    for literal in ["::1", "2001:db8::1"] {
+        match hub_v6.host_dial_target(literal).unwrap() {
+            DialTarget::Socket(addr) => assert_eq!(addr.port(), 8333),
+            DialTarget::Domain { host, .. } => panic!("{literal} became domain {host}"),
+        }
+    }
+}
+
+#[test]
+fn proxy_name_live_keys_onion_announce_and_trust_peer() {
+    let (hub1, _rx1) = proxied_hub();
+    hub1.set_discover(true);
+    hub1.set_p2p_onion(
+        "24yjwaf2ni6wz44pmqpw3jyjhksoko7wxzelp6uyep2pdlgb5epbnoqd.onion".into(),
+        8333,
+    );
+    let target1 = hub1.host_dial_target("peer.invalid:8333").unwrap();
+    let session = hub1.register_connecting_net(
+        target1.version_socket(),
+        target1.net_addr(),
+        target1.version_socket(),
+        false,
+        PeerConnType::Manual,
+    );
+    session.set_wants_addrv2();
+    match session.take_self_announce_msg() {
+        Some(NetworkMessage::AddrV2(v)) => {
+            assert!(v
+                .iter()
+                .any(|m| matches!(m.addr, bitcoin::p2p::address::AddrV2::TorV3(_))));
+        }
+        other => panic!("expected the onion in an AddrV2, got {other:?}"),
+    }
+
+    let (hub2, mut rx2) = proxied_hub();
+    hub2.set_connect_hosts(vec!["a.invalid:8333".into(), "b.invalid:8333".into()], 8333);
+    hub2.redial_remembered();
+    let first = take_dials(&mut rx2);
     assert_eq!(first.len(), 2);
     let a = first
         .iter()
         .find(|d| matches!(&d.target, DialTarget::Domain { host, .. } if host == "a.invalid"))
         .unwrap();
-    let _session = hub.register_connecting_net(
+    let _session = hub2.register_connecting_net(
         a.target.version_socket(),
         a.target.net_addr(),
         a.target.version_socket(),
@@ -2965,45 +2437,36 @@ fn proxy_names_are_the_live_key_of_their_sessions() {
         PeerConnType::Manual,
     );
     drop(first);
-    hub.redial_remembered();
-    let again: Vec<_> = take_dials(&mut rx)
+    hub2.redial_remembered();
+    let again: Vec<_> = take_dials(&mut rx2)
         .into_iter()
         .map(|d| match d.target {
             DialTarget::Domain { host, .. } => host,
             DialTarget::Socket(a) => panic!("resolved locally to {a}"),
         })
         .collect();
-    assert_eq!(
-        again,
-        ["b.invalid"],
-        "a.invalid is live; only b.invalid is dialed"
-    );
-}
+    assert_eq!(again, ["b.invalid"]);
 
-/// The session of the `--trust-peer` hostname is the trusted session, so the
-/// block and tx waiver applies to it.
-#[test]
-fn proxied_trust_peer_hostname_is_the_trusted_session() {
-    let (hub, _rx) = proxied_hub();
-    hub.set_trust_peer(None, Some("trusted.invalid".into()));
-    let target = hub.host_dial_target("trusted.invalid:8333").unwrap();
-    let trusted = hub.register_connecting_net(
-        target.version_socket(),
-        target.net_addr(),
-        target.version_socket(),
+    let (hub3, _rx3) = proxied_hub();
+    hub3.set_trust_peer(None, Some("trusted.invalid".into()));
+    let t_ok = hub3.host_dial_target("trusted.invalid:8333").unwrap();
+    let trusted = hub3.register_connecting_net(
+        t_ok.version_socket(),
+        t_ok.net_addr(),
+        t_ok.version_socket(),
         false,
         PeerConnType::Manual,
     );
-    assert!(hub.session_is_trusted_peer(&trusted));
-    let other = hub.host_dial_target("other.invalid:8333").unwrap();
-    let stranger = hub.register_connecting_net(
-        other.version_socket(),
-        other.net_addr(),
-        other.version_socket(),
+    assert!(hub3.session_is_trusted_peer(&trusted));
+    let t_other = hub3.host_dial_target("other.invalid:8333").unwrap();
+    let stranger = hub3.register_connecting_net(
+        t_other.version_socket(),
+        t_other.net_addr(),
+        t_other.version_socket(),
         false,
         PeerConnType::Manual,
     );
-    assert!(!hub.session_is_trusted_peer(&stranger));
+    assert!(!hub3.session_is_trusted_peer(&stranger));
 }
 
 /// Filter replies and a served compact block take their consensus payload
@@ -3060,7 +2523,7 @@ fn filter_and_compact_block_replies_charge_their_consensus_payload() {
         cfcheckpt_n
     );
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let fat = bitcoin::Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -3109,7 +2572,7 @@ fn every_message_kind_is_charged_its_payload() {
     const ROW_COUNT_MAX: usize = 9;
     const WIRE_HEADER: usize = 24;
 
-    let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let block = rbitcoin_consensus::testutil::regtest_genesis();
     let hash = block.block_hash();
     let tx = block.txdata[0].clone();
     let mut fat = block.clone();
@@ -3263,16 +2726,16 @@ fn pong_reads_eight_byte_nonce_and_rejects_short() {
     assert!(mismatch.contains("Nonce mismatch"), "{mismatch}");
 }
 
-/// An externally forwarded onion without its own bind delivers peers
-/// from loopback onto the ordinary listener. They share
-/// the forwarder's address, so as on the marked onion bind they skip the
-/// per-address handshake budget and the slot-eviction group cooldown there.
-/// Without forwarding, loopback is an ordinary source and keeps both.
 #[test]
-fn forwarded_loopback_skips_the_address_budget_and_group_cooldown() {
+fn forwarded_loopback_i2p_budget_and_own_address_learning() {
+    use rbitcoin_net::net_permissions::{parse_whitebind, NetPermTable};
+    use rbitcoin_net::netaddr::ExternalEndpoint;
     use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    use rbitcoin_net::NetAddr;
+
+    // 1. Forwarded onion loopback skips budget and group cooldown.
     let ordinary: SocketAddr = "0.0.0.0:8333".parse().unwrap();
-    let lo = std::net::IpAddr::from([127, 0, 0, 1]);
+    let lo = IpAddr::from([127, 0, 0, 1]);
     for forward in [true, false] {
         let hub = PeerHub::new();
         if forward {
@@ -3285,13 +2748,8 @@ fn forwarded_loopback_skips_the_address_budget_and_group_cooldown() {
         let held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
             .map(|_| hub.try_reserve_incomplete(lo, ordinary).unwrap())
             .collect();
-        assert_eq!(
-            hub.try_reserve_incomplete(lo, ordinary).is_some(),
-            forward,
-            "a further unfinished loopback handshake, forward={forward}"
-        );
+        assert_eq!(hub.try_reserve_incomplete(lo, ordinary).is_some(), forward);
         drop(held);
-
         for port in 40000..40030 {
             hub.register_connecting(
                 SocketAddr::from(([127, 0, 0, 1], port)),
@@ -3300,27 +2758,16 @@ fn forwarded_loopback_skips_the_address_budget_and_group_cooldown() {
                 PeerConnType::Inbound,
             );
         }
-        assert!(hub.try_evict_inbound(), "an inbound session is evicted");
+        assert!(hub.try_evict_inbound());
         assert_eq!(
             hub.inbound_discouraged(SocketAddr::from(([127, 0, 0, 1], 40030)), ordinary),
-            !forward,
-            "loopback group cooldown, forward={forward}"
+            !forward
         );
     }
-}
 
-/// Forwarding is also an operator's hidden service with no marked bind: the
-/// node only knows its onion from `--external-ip`. The exemption stays off
-/// a clearnet source and off a `v1` wallet bind, which forwarders never
-/// reach.
-#[test]
-fn forwarded_loopback_exemption_follows_the_forwarder_only() {
-    use rbitcoin_net::net_permissions::{parse_whitebind, NetPermTable};
-    use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
-    let ordinary: SocketAddr = "0.0.0.0:8333".parse().unwrap();
+    // 2. Exemption stays off clearnet and v1 wallet bind.
     let wallet: SocketAddr = "127.0.0.1:8335".parse().unwrap();
-    let lo = std::net::IpAddr::from([127, 0, 0, 1]);
-    let clear = std::net::IpAddr::from([10, 0, 3, 1]);
+    let clear = IpAddr::from([10, 0, 3, 1]);
     let hub = PeerHub::new();
     let mut t = NetPermTable::default();
     t.whitebind
@@ -3339,66 +2786,45 @@ fn forwarded_loopback_exemption_follows_the_forwarder_only() {
         drop(held);
         over
     };
-    assert!(
-        !capped(lo, ordinary),
-        "an external onion forwards from loopback"
-    );
-    assert!(capped(lo, wallet), "the v1 wallet bind keeps its cap");
-    assert!(capped(clear, ordinary), "a clearnet source keeps its cap");
-    assert!(capped(lo, wallet), "forwarding does not reach the v1 bind");
-    assert!(
-        capped(clear, ordinary),
-        "forwarding does not exempt clearnet"
-    );
-}
+    assert!(!capped(lo, ordinary) && capped(lo, wallet) && capped(clear, ordinary));
 
-#[test]
-fn native_i2p_handshake_budget_uses_remote_destination() {
-    use rbitcoin_net::NetAddr;
+    // 3. Native I2P handshake budget tracks remote destination.
     let hub = PeerHub::new();
-    let local = NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    };
-    let remote = NetAddr::I2p {
-        dest: [0x22; 32],
-        port: 0,
-    };
-    let other = NetAddr::I2p {
-        dest: [0x33; 32],
-        port: 0,
-    };
+    let (local, remote, other) = (
+        NetAddr::I2p {
+            dest: [0x11; 32],
+            port: 0,
+        },
+        NetAddr::I2p {
+            dest: [0x22; 32],
+            port: 0,
+        },
+        NetAddr::I2p {
+            dest: [0x33; 32],
+            port: 0,
+        },
+    );
     let mut held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
-        .map(|_| {
-            hub.try_reserve_incomplete_net(remote, local)
-                .expect("source slot")
-        })
+        .map(|_| hub.try_reserve_incomplete_net(remote, local).unwrap())
         .collect();
-    assert!(
-        hub.try_reserve_incomplete_net(remote, local).is_none(),
-        "one destination exhausts its unfinished-handshake budget"
-    );
-    assert!(
-        hub.try_reserve_incomplete_net(other, local).is_some(),
-        "another destination sharing SAM keeps its budget"
-    );
+    assert!(hub.try_reserve_incomplete_net(remote, local).is_none());
+    assert!(hub.try_reserve_incomplete_net(other, local).is_some());
     held.pop();
-    assert!(
-        hub.try_reserve_incomplete_net(remote, local).is_some(),
-        "closing a handshake releases its destination slot"
-    );
-}
+    assert!(hub.try_reserve_incomplete_net(remote, local).is_some());
 
-#[test]
-fn address_learning_keeps_other_ports_on_our_ip_without_relaying_our_ip() {
-    use rbitcoin_net::netaddr::ExternalEndpoint;
-    use rbitcoin_net::NetAddr;
-
+    // 4. Own IP learning keeps other ports without relaying our IP; recycled I2P skipped.
     let ipv4 = SocketAddr::from(([8, 8, 4, 4], 8333));
     let mapped = SocketAddr::new(Ipv4Addr::new(8, 8, 4, 4).to_ipv6_mapped().into(), 8333);
     let cjdns: SocketAddr = "[fc00::1]:8333".parse().unwrap();
     let foreign = NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333)));
-    let cases = [
+    let now = 1_700_000_000;
+    let to_row = |addr: NetAddr| AddrV2Message {
+        time: now as u32,
+        services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+        addr: addr.to_addrv2(),
+        port: addr.port(),
+    };
+    for (external, own_socket) in [
         (ExternalEndpoint::Explicit(NetAddr::Ip(ipv4)), ipv4),
         (ExternalEndpoint::BareIp(ipv4.ip()), ipv4),
         (ExternalEndpoint::Explicit(NetAddr::Ip(mapped)), ipv4),
@@ -3411,10 +2837,8 @@ fn address_learning_keeps_other_ports_on_our_ip_without_relaying_our_ip() {
             cjdns,
         ),
         (ExternalEndpoint::BareIp(cjdns.ip()), cjdns),
-    ];
-    for (external, own_socket) in cases {
+    ] {
         let hub = PeerHub::new();
-        let now = 1_700_000_000;
         hub.set_mock_now(now);
         hub.set_listen_port(8333);
         hub.set_external_endpoints(vec![external]);
@@ -3422,89 +2846,68 @@ fn address_learning_keeps_other_ports_on_our_ip_without_relaying_our_ip() {
         addrman.set_cjdns_reachable(true);
         let book = Arc::new(Mutex::new(addrman));
         hub.set_addrman(book.clone());
-        let own = NetAddr::from_socket(own_socket);
-        let other_port = NetAddr::from_socket(SocketAddr::new(own_socket.ip(), 28333));
-        let rows = [own, other_port, foreign]
-            .into_iter()
-            .map(|addr| AddrV2Message {
-                time: now as u32,
-                services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
-                addr: addr.to_addrv2(),
-                port: addr.port(),
-            })
-            .collect::<Vec<_>>();
+        let (own, other_port) = (
+            NetAddr::from_socket(own_socket),
+            NetAddr::from_socket(SocketAddr::new(own_socket.ip(), 28333)),
+        );
         hub.learn_addrv2(
             NetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 8333))),
-            &rows,
+            &[to_row(own), to_row(other_port), to_row(foreign)],
             now,
         );
-        let learned: HashSet<_> = book.lock().unwrap().dial_order().iter().copied().collect();
         assert_eq!(
-            learned,
-            HashSet::from([other_port, foreign]),
-            "only our exact advertised socket is excluded from learning: {own_socket}"
+            book.lock()
+                .unwrap()
+                .dial_order()
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>(),
+            HashSet::from([other_port, foreign])
         );
-        assert!(
-            hub.is_own_address(other_port),
-            "relay filtering still protects the whole configured IP: {other_port}"
-        );
-        let reply = hub.addr_response_net("127.0.0.1:18444".parse().unwrap(), true);
+        assert!(hub.is_own_address(other_port));
         assert_eq!(
-            reply.into_iter().map(|(_, addr)| addr).collect::<Vec<_>>(),
-            vec![foreign],
-            "GETADDR isolation is unchanged for {own_socket}"
+            hub.addr_response_net("127.0.0.1:18444".parse().unwrap(), true)
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>(),
+            vec![foreign]
         );
     }
-}
-
-#[test]
-fn i2p_recycled_own_addresses_are_not_learned() {
-    use bitcoin::p2p::address::AddrV2Message;
-    use rbitcoin_net::NetAddr;
-
     let hub = PeerHub::new();
-    let own = NetAddr::I2p {
-        dest: [17; 32],
-        port: 0,
-    };
-    let own_other_port = NetAddr::I2p {
-        dest: [17; 32],
-        port: 8333,
-    };
-    let other = NetAddr::I2p {
-        dest: [18; 32],
-        port: 0,
-    };
-    let other_nonzero_port = NetAddr::I2p {
-        dest: [18; 32],
-        port: 8333,
-    };
-    let source = NetAddr::I2p {
-        dest: [19; 32],
-        port: 0,
-    };
+    let (own, own_p, other_i, other_p, src) = (
+        NetAddr::I2p {
+            dest: [17; 32],
+            port: 0,
+        },
+        NetAddr::I2p {
+            dest: [17; 32],
+            port: 8333,
+        },
+        NetAddr::I2p {
+            dest: [18; 32],
+            port: 0,
+        },
+        NetAddr::I2p {
+            dest: [18; 32],
+            port: 8333,
+        },
+        NetAddr::I2p {
+            dest: [19; 32],
+            port: 0,
+        },
+    );
     hub.set_p2p_i2p(own);
     hub.set_p2p_i2p_down(true);
     hub.set_i2p_reachable(true);
     let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
     hub.set_addrman(book.clone());
-    let now = 1_700_000_000;
-    let rows = [own, own_other_port, other, other_nonzero_port]
-        .into_iter()
-        .map(|addr| AddrV2Message {
-            time: now as u32,
-            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
-            addr: addr.to_addrv2(),
-            port: addr.port(),
-        })
-        .collect::<Vec<_>>();
-    hub.learn_addrv2(source, &rows, now);
-    assert_eq!(
-        book.lock().unwrap().dial_order(),
-        vec![other],
-        "only foreign destinations with a SAM 3.1 port enter the dial book"
+    hub.learn_addrv2(
+        src,
+        &[to_row(own), to_row(own_p), to_row(other_i), to_row(other_p)],
+        now,
     );
-    assert!(!book.lock().unwrap().dialable(other_nonzero_port));
+    assert_eq!(book.lock().unwrap().dial_order(), vec![other_i]);
+    assert!(!book.lock().unwrap().dialable(other_p));
 }
 
 /// Neighborhood of `is_pruned`, `is_relay_perm`, `ensure_host_port`,
@@ -3567,7 +2970,7 @@ fn peer_hub_flags_host_port_and_charge_neighborhood() {
 
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let extra = bitcoin::Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,

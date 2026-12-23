@@ -15,15 +15,10 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-async fn published_listener(datadir: &Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::published_listener;
 
 async fn handshake(bind_ip: Ipv4Addr, to: SocketAddr, agent: &str) -> V2PlainSession {
     let sock = tokio::net::TcpSocket::new_v4().expect("v4 socket");
@@ -73,18 +68,20 @@ fn mapped_as(rows: &Value, ip: Ipv4Addr) -> u64 {
 }
 
 async fn wait_peers(rpc: SocketAddr, n: usize) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
-        let count = info["result"].as_array().map(|a| a.len()).unwrap_or(0);
-        if count >= n {
-            return info["result"].clone();
-        }
-        if Instant::now() >= deadline {
-            panic!("expected {n} peers, got {info}");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || async {
+            let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+            let count = info["result"].as_array().map(|a| a.len()).unwrap_or(0);
+            if count >= n {
+                Ok(info["result"].clone())
+            } else {
+                Err(format!("expected {n} peers, got {info}"))
+            }
+        },
+    )
+    .await
 }
 
 fn node_bin() -> PathBuf {

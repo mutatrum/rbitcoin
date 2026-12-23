@@ -52,14 +52,23 @@ fn recycled_handle_pread_completes() {
         let _ = std::fs::remove_file(&p);
     }
 
-    let path = tmp("recycle-reused");
-    let f = open_overlapped(&path);
+    // Tests on other threads open and close handles too, so the first open
+    // can land in a slot one of them just freed. Files that miss stay open,
+    // which keeps their slots taken, until an open gets a closed value.
+    let mut missed = Vec::new();
+    let (path, f) = loop {
+        let path = tmp(&format!("recycle-reused-{}", missed.len()));
+        let f = open_overlapped(&path);
+        if bound.contains(&IoHandle::from_file(&f).as_raw_handle()) {
+            break (path, f);
+        }
+        missed.push((path, f));
+        assert!(
+            missed.len() < 1024,
+            "no open got one of the closed values {bound:?}"
+        );
+    };
     let h = IoHandle::from_file(&f);
-    assert!(
-        bound.contains(&h.as_raw_handle()),
-        "file HANDLE {:?} was not one of the closed values {bound:?}",
-        h.as_raw_handle()
-    );
     assert!(h.pwrite(0, b"hello") > 0);
     let mut buf = [0u8; 5];
     eng.push_pread(h, 0, &mut buf, 7).unwrap();
@@ -69,8 +78,11 @@ fn recycled_handle_pread_completes() {
     );
     assert_eq!(eng.harvest_ready(), vec![(7, 5)]);
     assert_eq!(&buf, b"hello");
-    drop(f);
-    let _ = std::fs::remove_file(&path);
+    missed.push((path, f));
+    for (p, f) in missed {
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+    }
 }
 
 #[test]

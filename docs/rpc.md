@@ -405,9 +405,9 @@ See [`mempool-fee-estimation.md`](./mempool-fee-estimation.md).
 
 ### `getnetworkhashps`
 
-Core `GetNetworkHashPS`: `chainwork(end) − chainwork(start)` over `(maxTime − minTime)` in the lookup window. Default `nblocks` 120. `nblocks<=0` uses `height % difficulty_adjustment_interval + 1` (capped to height).
+Core `GetNetworkHashPS`: `chainwork(end) − chainwork(start)` over `(maxTime − minTime)` in the lookup window. Default `nblocks` 120. `nblocks` `-1` uses `height % difficulty_adjustment_interval + 1`, or every block when that interval is 0 (a custom signet with a block time over two weeks). A window longer than the chain is capped to `height`. `height` `-1` (the default) is the tip. Genesis / zero dt → `0.0`.
 
-`height<0` or past tip → tip. Genesis / zero dt → `0.0`.
+As in Core, `nblocks` 0 or below `-1` is `-8` `Invalid nblocks. Must be a positive number or -1.`, and a `height` below `-1` or past the tip is `-8` `Block does not exist at specified height`. A number that is not an `int` is `-1` `JSON integer out of range`, and another JSON type is `-3` `Wrong type passed`; null or omitted is the default.
 
 ### `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate`
 
@@ -423,7 +423,7 @@ A nonempty pool before maintenance returns `-10`. `-blocksonly` returns a perman
 
 `-blockmintxfee` skips whole chunks under the floor (Core chunk feerate). `rules` must include `segwit`, `signet` on signet, and `consensuscleanup` on testnet5 (`-8` `Support for 'consensuscleanup' rule requires explicit client support`: BIP 54 changes the coinbase a miner must build). A rule that is not a string is `-3`.
 
-A proposal needs no rules. One without string `data` is `-3`. A mode other than `template` or `proposal` is `-8` `Invalid mode`.
+A `template_request` that is not an object is `-3` `Wrong type passed`, whatever the pool state; null counts as omitted. A proposal needs no rules. One without string `data` is `-3`. A mode other than `template` or `proposal` is `-8` `Invalid mode`.
 
 The template has Core's `rules` (`csv`, `!segwit` and `taproot` once segwit is active, `!signet`, `!consensuscleanup` on testnet5, `testdummy` once active), `vbavailable`, `vbrequired` `0`, `coinbaseaux` `{}`, and `signet_challenge` on signet. Before segwit it has the legacy sigop and size limits and no `weightlimit`. `default_witness_commitment` is always present, as in Core 32.
 
@@ -483,7 +483,7 @@ All networks. `MempoolHub::submit_package_rpc` admits each tx with trim deferred
 
 An in-mempool parent outside the remainder still supplies prevouts. When that remainder's combined fee meets static min relay, those members skip the dynamic floor. `fees.effective-feerate` / `effective-includes` for an individually admitted tx are that tx's modified fee and its own wtxid.
 
-For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One unprotected trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
+For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
 
 Package-admitted txs use the same relay-age clock as an individual admit. RPC `maxfeerate` / `maxburnamount` / `"version"` pre-checks. A member whose own feerate exceeds `maxfeerate`, including a parent that exists only in the package, is rejected (`max feerate exceeded`) and is not used to rescue the rest.
 
@@ -577,9 +577,9 @@ A tip at or above an invalidated block or a kept connect failure is `invalid`, a
 
 ### `getdeploymentinfo`
 
-All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `p2mr` (the P2MR and OP_CHECKSHRINCS drafts) has a row only where it has a height: regtest (1) or a `p2mr@H` overlay. Core leaves out a deployment that is not enabled.
+All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `hashstone` (the P2MR and leaf version 0xc2 drafts) has a row only where it has a height: regtest (1) or a `hashstone@H` overlay. Core leaves out a deployment that is not enabled.
 
-A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so with default parameters only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers.
+A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so with default parameters only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers. A `blockhash` that is not a string is `-3` `Wrong type passed`; null or omitted is the tip.
 
 ### `submitheader`
 

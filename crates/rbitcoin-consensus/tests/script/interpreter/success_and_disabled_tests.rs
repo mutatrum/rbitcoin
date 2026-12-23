@@ -2,9 +2,10 @@ use bitcoin::absolute::LockTime;
 use bitcoin::script::Script;
 use bitcoin::script::ScriptBuf;
 use bitcoin::{Amount, Sequence, Transaction};
-use bitcoin::{OutPoint, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, TxIn, Witness};
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::interpreter::*;
+use rbitcoin_consensus::script::stack_item::StackItem;
 
 fn fad(script: &[u8], data: &[u8]) -> Vec<u8> {
     find_and_delete(script, ScriptElem::new(data).unwrap()).into_owned()
@@ -19,20 +20,10 @@ fn eval_with_null_dummy(
     sig_version: SigVersion,
     null_dummy: bool,
 ) -> Result<bool, ConsensusError> {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(script_bytes);
     let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
     ctx.null_dummy = null_dummy;
@@ -44,85 +35,19 @@ fn eval_stack(
     script_bytes: &[u8],
     sig_version: SigVersion,
 ) -> Result<Vec<Vec<u8>>, ConsensusError> {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(script_bytes);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
     let mut stack = Vec::new();
     eval_script(script, &mut stack, &ctx)?;
-    Ok(stack)
+    Ok(stack.iter().map(|item| item.to_vec()).collect())
 }
 
 fn num(n: u8) -> Vec<u8> {
     vec![n]
-}
-
-#[test]
-fn tapscript_op_success126_accepts() {
-    // Real signet leaf fragment starts with normal ops then hits 0x7e (OP_SUCCESS126).
-    let leaf = hex_literal(
-        "60947600a2697601409f697601407c94b2750200006b760120a2636c04000000007e6b012094687660a2636c0200007e6b6094687658a2636c01007e",
-    );
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
-    let need_clean = eval(&leaf, SigVersion::TapScript).expect("tapscript success");
-    assert!(!need_clean, "OP_SUCCESS skips cleanstack");
-}
-
-#[test]
-fn legacy_op_cat_disabled_rejects() {
-    // Minimal: push empty, push empty, OP_CAT
-    let script = vec![0x00, 0x00, 0x7e];
-    let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("disabled") || msg.contains("0x7e"),
-        "unexpected: {msg}"
-    );
-}
-
-/// Core: disabled opcodes fail even in unexecuted IF branches.
-#[test]
-fn unexecuted_disabled_opcode_still_rejects() {
-    // OP_0 IF OP_CAT ELSE OP_1 ENDIF → IF body not taken, but CAT still fails.
-    let script = vec![0x00, 0x63, 0x7e, 0x67, 0x51, 0x68];
-    let err = eval(&script, SigVersion::Base).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("disabled") || msg.contains("0x7e"),
-        "Core rejects unexecuted CAT: {msg}"
-    );
-}
-
-/// Core: OP_VERIF always fails even when not executing.
-#[test]
-fn unexecuted_verif_still_rejects() {
-    // OP_0 IF OP_VERIF ELSE OP_1 ENDIF
-    let script = vec![0x00, 0x63, 0x65, 0x67, 0x51, 0x68];
-    let err = eval(&script, SigVersion::Base).unwrap_err();
-    assert!(
-        format!("{err}").contains("VERIF") || format!("{err}").contains("opcode"),
-        "{err}"
-    );
-}
-
-#[test]
-fn bare_op_success_byte_not_success_on_legacy() {
-    // On legacy, 0x7e is disabled CAT, not SUCCESS.
-    assert!(tapscript_scan(Script::from_bytes(&[0x51]), false) != TapscriptScan::OpSuccess); // no success
-    let script = vec![0x7e];
-    assert!(eval(&script, SigVersion::Base).is_err());
 }
 
 fn hex_literal(s: &str) -> Vec<u8> {
@@ -132,121 +57,132 @@ fn hex_literal(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// strip_op_codeseparator + script_code_bytes + OP_PUSHDATA lengths.
-#[test]
-fn strip_codeseparator_and_pushdata_lens() {
-    // CODESEPARATOR (0xab) stripped; surrounding ops kept.
-    let script = vec![0x51, 0xab, 0x52]; // OP_1 CODESEPARATOR OP_2
-    let stripped = strip_op_codeseparator(&script);
-    assert_eq!(stripped, vec![0x51, 0x52]);
-    // PUSHDATA1 / 2 / 4 inside strip
-    let mut s = vec![0x4c, 0x02, 0xaa, 0xbb, 0xab, 0x51];
-    let st = strip_op_codeseparator(&s);
-    assert!(st.contains(&0x4c));
-    assert!(!st.contains(&0xab));
-    s = vec![0x4d, 0x01, 0x00, 0xcc, 0xab];
-    let st = strip_op_codeseparator(&s);
-    assert!(st.windows(2).any(|w| w == [0x4d, 0x01]));
-    s = vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xdd];
-    let st = strip_op_codeseparator(&s);
-    assert_eq!(st.last(), Some(&0xdd));
-    // Truncated pushdata lengths break cleanly
-    let _ = strip_op_codeseparator(&[0x4c]);
-    let _ = strip_op_codeseparator(&[0x4d, 0x01]);
-    let _ = strip_op_codeseparator(&[0x4e, 0x01, 0x00]);
-    // script_code_bytes via EvalContext with codeseparator offset
-    let need = eval(&[0x51], SigVersion::Base).unwrap();
-    assert!(need);
+fn dummy_tx(
+    version: bitcoin::transaction::Version,
+    lock_time: LockTime,
+    sequence: Sequence,
+) -> Transaction {
+    Transaction {
+        version,
+        lock_time,
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            sequence,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    }
 }
 
 #[test]
-fn tapscript_checksigadd_empty_sig_keeps_n() {
-    // stack: empty_sig, n=2, unknown_key(1 byte) → CHECKSIGADD → n=2; OP_TRUE
-    // Unknown key + empty sig → EmptySig path; push n.
-    let script = vec![
-        0x00, // empty sig
-        0x52, // OP_2 (n)
-        0x01, 0xaa, // push 1-byte unknown key type
-        0xba, // OP_CHECKSIGADD
-        0x52, // OP_2
-        0x87, // OP_EQUAL
-    ];
-    let need = eval(&script, SigVersion::TapScript).expect("eval");
-    assert!(need);
-}
-
-#[test]
-fn tapscript_checksigadd_unknown_key_nonempty_sig_increments() {
-    // nonempty garbage sig + unknown key = Valid (soft-fork hook) → n+1
-    let script = vec![
-        0x01, 0x01, // 1-byte sig (non-empty)
-        0x51, // OP_1 (n=1)
-        0x01, 0xaa, // unknown key
-        0xba, // CHECKSIGADD → 2
-        0x52, // OP_2
-        0x87, // EQUAL
-    ];
-    let need = eval(&script, SigVersion::TapScript).expect("eval");
-    assert!(need);
-}
-
-#[test]
-fn tapscript_checksigadd_legacy_unknown() {
-    // On witness v0, 0xba is still unknown.
-    let script = vec![0x00, 0x51, 0x01, 0xaa, 0xba];
-    let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
-    assert!(format!("{err}").contains("0xba"));
-}
-
-#[test]
-fn tapscript_checkmultisig_disabled() {
-    let script = vec![0x00, 0x00, 0x00, 0x51, 0x51, 0xae]; // junk + CHECKMULTISIG
-    let err = eval(&script, SigVersion::TapScript).unwrap_err();
-    assert!(format!("{err}").contains("CHECKMULTISIG"));
-}
-
-#[test]
-fn tapscript_checksig_empty_pubkey_fails() {
-    // empty sig, empty pubkey (OP_0 OP_0 CHECKSIG)
-    let script = vec![0x00, 0x00, 0xac];
-    let err = eval(&script, SigVersion::TapScript).unwrap_err();
-    assert!(format!("{err}").contains("empty pubkey"));
-}
-
-#[test]
-fn tapscript_empty_pubkey_reports_weight_when_budget_exhausted() {
-    // OP_1 OP_1 CHECKSIG then OP_1 OP_0 CHECKSIG.
-    // Dummy witness init weight is 51; first non-empty sig burns 50.
-    // Core decrements weight before the empty-pubkey fail, so the second
-    // CHECKSIG is TAPSCRIPT_VALIDATION_WEIGHT, not empty pubkey.
-    let script = vec![0x51, 0x51, 0xac, 0x51, 0x00, 0xac];
-    let err = eval(&script, SigVersion::TapScript).unwrap_err();
-    assert!(
-        format!("{err}").contains("validation weight"),
-        "Core order: weight before empty pubkey, got {err}"
+fn tapscript_op_success_disabled_and_checksig_contracts() {
+    // Real signet leaf fragment starts with normal ops then hits 0x7e (OP_SUCCESS126).
+    let leaf = hex_literal(
+        "60947600a2697601409f697601407c94b2750200006b760120a2636c04000000007e6b012094687660a2636c0200007e6b6094687658a2636c01007e",
     );
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf)));
+    assert!(!eval(&leaf, SigVersion::TapScript).expect("tapscript success"));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x51])));
+    assert!(eval(&[0x7e], SigVersion::Base).is_err());
+
+    for (script, sigv, needles) in [
+        (
+            &[0x00u8, 0x00, 0x7e][..],
+            SigVersion::WitnessV0,
+            &["disabled", "0x7e"][..],
+        ),
+        (
+            &[0x00, 0x63, 0x7e, 0x67, 0x51, 0x68],
+            SigVersion::Base,
+            &["disabled", "0x7e"],
+        ),
+        (
+            &[0x00, 0x63, 0x65, 0x67, 0x51, 0x68],
+            SigVersion::Base,
+            &["VERIF", "opcode"],
+        ),
+        (
+            &[0x00, 0x51, 0x01, 0xaa, 0xba],
+            SigVersion::WitnessV0,
+            &["0xba"],
+        ),
+        (
+            &[0x00, 0x00, 0x00, 0x51, 0x51, 0xae],
+            SigVersion::TapScript,
+            &["CHECKMULTISIG"],
+        ),
+        (
+            &[0x00, 0x00, 0xac],
+            SigVersion::TapScript,
+            &["empty pubkey"],
+        ),
+        (
+            &[0x51, 0x51, 0xac, 0x51, 0x00, 0xac],
+            SigVersion::TapScript,
+            &["validation weight"],
+        ),
+    ] {
+        let msg = eval(script, sigv).unwrap_err().to_string();
+        assert!(
+            needles.iter().any(|n| msg.contains(n)),
+            "{script:?} -> {msg}"
+        );
+    }
+
+    // CHECKSIGADD unknown key: empty sig keeps n, nonempty sig increments.
+    assert!(eval(
+        &[0x00, 0x52, 0x01, 0xaa, 0xba, 0x52, 0x87],
+        SigVersion::TapScript
+    )
+    .unwrap());
+    assert!(eval(
+        &[0x01, 0x01, 0x51, 0x01, 0xaa, 0xba, 0x52, 0x87],
+        SigVersion::TapScript
+    )
+    .unwrap());
 
     // One nonempty unknown-key sig at remaining weight exactly 0 is allowed.
-    let script = vec![0x01, 0x02, 0x01, 0xaa, 0xac];
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let script = [0x01u8, 0x02, 0x01, 0xaa, 0xac];
+    let tx = dummy_tx(
+        bitcoin::transaction::Version::TWO,
+        LockTime::ZERO,
+        Sequence::MAX,
+    );
     let sc = Script::from_bytes(&script);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), sc, SigVersion::TapScript);
     ctx.validation_weight_left
         .set(TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP);
     eval_script(sc, &mut Vec::new(), &ctx).expect("remaining weight 0 still passes");
+}
+
+#[test]
+fn strip_codeseparator_and_find_and_delete_pushdata_bounds() {
+    assert_eq!(
+        strip_op_codeseparator(&[0x51, 0xab, 0x52]),
+        vec![0x51, 0x52]
+    );
+    let st = strip_op_codeseparator(&[0x4c, 0x02, 0xaa, 0xbb, 0xab, 0x51]);
+    assert!(st.contains(&0x4c) && !st.contains(&0xab));
+    assert!(strip_op_codeseparator(&[0x4d, 0x01, 0x00, 0xcc, 0xab])
+        .windows(2)
+        .any(|w| w == [0x4d, 0x01]));
+    assert_eq!(
+        strip_op_codeseparator(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0xdd]).last(),
+        Some(&0xdd)
+    );
+    for trunc in [&[0x4cu8][..], &[0x4d, 0x01][..], &[0x4e, 0x01, 0x00][..]] {
+        let _ = strip_op_codeseparator(trunc);
+    }
+    assert!(eval(&[0x51], SigVersion::Base).unwrap());
+    assert_eq!(
+        strip_op_codeseparator(&[0x4c, 0x02, 0x00, 0xab, 0xab]).as_ref(),
+        &[0x4c, 0x02, 0x00, 0xab][..]
+    );
+    let pd4 = vec![0x4e, 0x04, 0x00, 0x00, 0x00, 0x03, 0x11, 0x11, 0x11, 0x51];
+    let out = fad(&pd4, &[0x11, 0x11, 0x11]);
+    assert!(
+        out == pd4 && out.last() == Some(&0x51) && out.windows(3).any(|w| w == [0x11, 0x11, 0x11])
+    );
+    assert_eq!(fad(&[0x4e, 0x01, 0x00], &[0xff]).first(), Some(&0x4e));
 }
 
 #[test]
@@ -262,30 +198,20 @@ fn tapscript_allows_scripts_over_10k() {
     let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
     assert!(format!("{err}").contains("too large"));
 
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let nop = Script::from_bytes(&[0x61]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), nop, SigVersion::TapScript);
-    let mut at_limit = vec![vec![1u8]; MAX_STACK_SIZE];
+    let mut at_limit = vec![StackItem::borrowed(&[1]); MAX_STACK_SIZE];
     eval_script(nop, &mut at_limit, &ctx).expect("1000 stack items");
-    let mut over_stack = vec![vec![1u8]; MAX_STACK_SIZE + 1];
+    let mut over_stack = vec![StackItem::borrowed(&[1]); MAX_STACK_SIZE + 1];
     let err = eval_script(nop, &mut over_stack, &ctx).unwrap_err();
     assert!(format!("{err}").contains("stack size"), "{err}");
-    let mut at_elem = vec![vec![0u8; MAX_SCRIPT_ELEMENT_SIZE]];
+    let mut at_elem = vec![StackItem::borrowed(&[0; MAX_SCRIPT_ELEMENT_SIZE])];
     eval_script(nop, &mut at_elem, &ctx).expect("520-byte element");
-    let mut over_elem = vec![vec![0u8; MAX_SCRIPT_ELEMENT_SIZE + 1]];
+    let mut over_elem = vec![StackItem::borrowed(&[0; MAX_SCRIPT_ELEMENT_SIZE + 1])];
     let err = eval_script(nop, &mut over_elem, &ctx).unwrap_err();
     assert!(format!("{err}").contains("PUSH_SIZE"), "{err}");
 }
@@ -427,10 +353,7 @@ fn csv_fails_when_tx_version_below_2() {
             sequence: Sequence::from_consensus(0), // would fail real CSV
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     // v1: Core fails (not NOP) when BIP112 active and disable bit clear.
     let tx1 = mk(1);
@@ -487,20 +410,13 @@ fn csv_fails_when_tx_version_below_2() {
     eval_script(nop_script, &mut stack_nop, &ctx_nop).expect("CSV disable bit does not enforce");
 
     // Input disable flag fails even when the numeric lock would pass.
-    let tx_dis = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(0x8000_0001),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx_dis = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            Sequence::from_consensus(0x8000_0001),
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let ctx_dis = EvalContext::new_with_flags(
         &tx_dis,
         0,
@@ -525,11 +441,8 @@ fn script_sig_pushes_op_n_and_1negate() {
     // OP_0, OP_1NEGATE, OP_1, push bytes
     let ss = Script::from_bytes(&[0x00, 0x4f, 0x51, 0x01, 0xaa]);
     eval_script_sig_pushes(ss, &mut stack).unwrap();
-    assert_eq!(stack.len(), 4);
-    assert_eq!(stack[0], Vec::<u8>::new());
-    assert_eq!(stack[1], vec![0x81]);
-    assert_eq!(stack[2], vec![0x01]);
-    assert_eq!(stack[3], vec![0xaa]);
+    let stack: Vec<&[u8]> = stack.iter().map(|item| &**item).collect();
+    assert_eq!(stack, [&[][..], &[0x81], &[0x01], &[0xaa]]);
     // Non-push opcode fails.
     let mut s2 = Vec::new();
     assert!(eval_script_sig_pushes(Script::from_bytes(&[0xac]), &mut s2).is_err());
@@ -654,266 +567,146 @@ fn strip_codeseparator_keeps_pushdata() {
 }
 
 #[test]
-fn tapscript_scan_pushdata_scan() {
+fn tapscript_op_success_scan_skips_pushes() {
     // OP_SUCCESS via direct byte after PUSHDATA1 skip
     let leaf = vec![0x4c, 0x02, 0x00, 0x00, 0x7e]; // push 2 then OP_SUCCESS126
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf)));
     let leaf2 = vec![0x4d, 0x01, 0x00, 0xff, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf2), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf2)));
     let leaf3 = vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf3), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf3)));
     // Truncated pushdata — no success past end
-    assert!(tapscript_scan(Script::from_bytes(&[0x4c]), false) != TapscriptScan::OpSuccess);
-    assert!(tapscript_scan(Script::from_bytes(&[0x4d, 0x01]), false) != TapscriptScan::OpSuccess);
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4e, 0x01, 0x00]), false) != TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x4c])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x4d, 0x01])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4e, 0x01, 0x00
+    ])));
     // OP_SUCCESS inside a push is data. The same byte after the push is success.
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x7e]), false) != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4d, 0x01, 0x00, 0x7e]), false)
-            != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(
-            Script::from_bytes(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0x7e]),
-            false
-        ) != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x00, 0x7e]), false)
-            == TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x01, 0x7e
+    ])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4d, 0x01, 0x00, 0x7e
+    ])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4e, 0x01, 0x00, 0x00, 0x00, 0x7e
+    ])));
+    assert!(tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x01, 0x00, 0x7e
+    ])));
     // OP_SUCCESS as the PUSHDATA1 length is a length, not an opcode.
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x7e, 0x00]), false) != TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x7e, 0x00
+    ])));
     let _ = (leaf, leaf2, leaf3);
 }
 
 #[test]
-fn cltv_type_mismatch_and_final_sequence() {
-    // locktime height vs time type mismatch
-    let script_bytes = [0x51u8, 0xb1, 0x75, 0x51]; // 1 CLTV DROP TRUE
-    let script = Script::from_bytes(&script_bytes);
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::from_time(500_000_001).unwrap(),
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(0),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let ctx = EvalContext::new_with_flags(
-        &tx,
-        0,
-        Amount::from_sat(1),
-        script,
-        SigVersion::Base,
-        true,
-        true,
-        true,
-    );
-    let mut stack = Vec::new();
-    let err = eval_script(script, &mut stack, &ctx).unwrap_err();
-    assert!(format!("{err}").contains("CLTV"), "got {err}");
+fn cltv_csv_verify_and_minimalif_contracts() {
+    // Type mismatch, final sequence, and negative locktime.
+    for (bytes, lock_time, seq, needles) in [
+        (
+            &[0x51u8, 0xb1, 0x75, 0x51][..],
+            LockTime::from_time(500_000_001).unwrap(),
+            Sequence::from_consensus(0),
+            &["CLTV"][..],
+        ),
+        (
+            &[0x00, 0xb1, 0x75, 0x51],
+            LockTime::from_height(10).unwrap(),
+            Sequence::MAX,
+            &["CLTV", "final"],
+        ),
+        (
+            &[0x4f, 0xb1, 0x75, 0x51],
+            LockTime::from_height(10).unwrap(),
+            Sequence::from_consensus(0),
+            &["CLTV", "negative"],
+        ),
+    ] {
+        let script = Script::from_bytes(bytes);
+        let tx = dummy_tx(bitcoin::transaction::Version::ONE, lock_time, seq);
+        let ctx = EvalContext::new_with_flags(
+            &tx,
+            0,
+            Amount::from_sat(1),
+            script,
+            SigVersion::Base,
+            true,
+            true,
+            true,
+        );
+        let msg = eval_script(script, &mut Vec::new(), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            needles.iter().any(|n| msg.contains(n)),
+            "{bytes:?} -> {msg}"
+        );
+    }
 
-    // Final sequence rejects CLTV even when locktime ok
-    let script2 = Script::from_bytes(&[0x00, 0xb1, 0x75, 0x51]); // 0 CLTV DROP TRUE
-    let tx2 = Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::from_height(10).unwrap(),
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let ctx2 = EvalContext::new_with_flags(
-        &tx2,
-        0,
-        Amount::from_sat(1),
-        script2,
-        SigVersion::Base,
-        true,
-        true,
-        true,
-    );
-    let mut stack2 = Vec::new();
-    let err2 = eval_script(script2, &mut stack2, &ctx2).unwrap_err();
-    assert!(
-        format!("{err2}").contains("CLTV") || format!("{err2}").contains("final"),
-        "got {err2}"
-    );
-}
-
-#[test]
-fn checkmultisig_verify_fail_and_tapscript_disabled() {
-    // 1-of-1 CMSVERIFY with empty sigs fails
-    // stack: dummy empty, sig empty, m=1, pk empty, n=1 → will fail verify
-    let script = vec![0x00, 0x00, 0x51, 0x00, 0x51, 0xaf];
-    let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("CHECKMULTISIG") || msg.contains("NULLDUMMY") || msg.contains("stack"),
-        "{msg}"
-    );
-    // Tapscript: CHECKMULTISIG disabled
-    let err2 = eval(&[0x00, 0x00, 0x00, 0xae], SigVersion::TapScript).unwrap_err();
-    assert!(
-        format!("{err2}").contains("CHECKMULTISIG") || format!("{err2}").contains("disabled"),
-        "{err2}"
-    );
-    let err3 = eval(&[0x00, 0x00, 0x00, 0xaf], SigVersion::TapScript).unwrap_err();
-    assert!(
-        format!("{err3}").to_lowercase().contains("checkmultisig")
-            || format!("{err3}").contains("disabled"),
-        "{err3}"
-    );
-}
-
-#[test]
-fn minimalif_rejects_nonminimal_arg() {
-    // TapScript MINIMALIF: push byte 0x00 (non-minimal false), IF, TRUE, ENDIF.
-    // OP_0 empty is minimal; length-1 push of 0x00 is not.
-    let script = vec![0x01, 0x00, 0x63, 0x51, 0x68];
-    let err = eval(&script, SigVersion::TapScript).unwrap_err();
-    assert!(format!("{err}").contains("MINIMALIF"), "got {err}");
-    // OP_0 empty is minimal false → IF skipped → OP_TRUE after ENDIF succeeds.
-    let script_ok = vec![0x00, 0x63, 0x51, 0x68, 0x51];
-    assert!(eval(&script_ok, SigVersion::TapScript).expect("minimal empty if"));
-}
-
-/// Local extras dropped from `script_tests.json` when pinning Core v31.1.
-/// VERIFY must abort so a trailing `OP_1` cannot turn a failed check into success.
-#[test]
-fn checksigverify_then_op1_does_not_succeed() {
-    // <empty sig> <33-byte key> CHECKSIGVERIFY OP_1
-    let mut script = vec![0x00, 0x21];
-    script.extend_from_slice(&[
-        0x02, 0x86, 0x5c, 0x40, 0x29, 0x3a, 0x68, 0x0c, 0xb9, 0xc0, 0x20, 0xe7, 0xb1, 0xe1, 0x06,
-        0xd8, 0xc1, 0x91, 0x6d, 0x3c, 0xef, 0x99, 0xaa, 0x43, 0x1a, 0x56, 0xd2, 0x53, 0xe6, 0x92,
-        0x56, 0xda, 0xc0,
-    ]);
-    script.extend_from_slice(&[0xad, 0x51]); // CHECKSIGVERIFY 1
-    let err = eval(&script, SigVersion::Base).unwrap_err();
-    assert!(
-        format!("{err}").contains("CHECKSIGVERIFY"),
-        "VERIFY must hard-fail (not push false): {err}"
-    );
-
-    // Same with CHECKSIG (not VERIFY): false then 1 → script succeeds.
-    let mut soft = script.clone();
-    let n = soft.len();
-    soft[n - 2] = 0xac; // CHECKSIG
-    eval(&soft, SigVersion::Base).expect("CHECKSIG + OP_1 must succeed on a failed check");
-}
-
-#[test]
-fn checkmultisigverify_then_op1_does_not_succeed() {
-    // dummy, empty sig, m=1, <key>, n=1, CHECKMULTISIGVERIFY, OP_1
-    let mut script = vec![0x00, 0x00, 0x51, 0x21];
-    script.extend_from_slice(&[
-        0x02, 0x86, 0x5c, 0x40, 0x29, 0x3a, 0x68, 0x0c, 0xb9, 0xc0, 0x20, 0xe7, 0xb1, 0xe1, 0x06,
-        0xd8, 0xc1, 0x91, 0x6d, 0x3c, 0xef, 0x99, 0xaa, 0x43, 0x1a, 0x56, 0xd2, 0x53, 0xe6, 0x92,
-        0x56, 0xda, 0xc0,
-    ]);
-    script.extend_from_slice(&[0x51, 0xaf, 0x51]);
-    let err = eval(&script, SigVersion::Base).unwrap_err();
-    assert!(
-        format!("{err}").contains("CHECKMULTISIGVERIFY"),
-        "CMSVERIFY must hard-fail (not push false): {err}"
-    );
-}
-
-#[test]
-fn cltv_empty_stack_is_invalid() {
-    let err = eval(&[0xb1], SigVersion::Base).unwrap_err();
-    assert!(
-        format!("{err}").contains("stack"),
-        "empty-stack CLTV: {err}"
-    );
-}
-
-#[test]
-fn cltv_and_csv_negative_zero_is_not_negative() {
-    // 0x80 is scriptnum negative-zero → 0, not < 0.
+    // Empty stack, negative-zero, minimalif, checkmultisig verify/disabled.
+    assert!(eval(&[0xb1], SigVersion::Base)
+        .unwrap_err()
+        .to_string()
+        .contains("stack"));
     assert_eq!(
         rbitcoin_primitives::scriptnum_decode_locktime(&[0x80], false).unwrap(),
         0
     );
+    let cltv_err = eval(&[0x01, 0x80, 0xb1], SigVersion::Base)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !cltv_err.to_lowercase().contains("negative")
+            && (cltv_err.contains("CLTV") || cltv_err.contains("final"))
+    );
+    let csv_err = eval(&[0x01, 0x80, 0xb2], SigVersion::Base)
+        .unwrap_err()
+        .to_string();
+    assert!(!csv_err.to_lowercase().contains("negative"));
+    assert!(eval(&[0x01, 0x00, 0x63, 0x51, 0x68], SigVersion::TapScript)
+        .unwrap_err()
+        .to_string()
+        .contains("MINIMALIF"));
+    assert!(eval(&[0x00, 0x63, 0x51, 0x68, 0x51], SigVersion::TapScript).unwrap());
 
-    // eval() uses nLockTime=0 and final nSequence (Core script_tests template).
-    // CLTV(0) then fails final-sequence / unsatisfied — never "negative".
-    let cltv = vec![0x01, 0x80, 0xb1];
-    let err = eval(&cltv, SigVersion::Base).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        !msg.to_lowercase().contains("negative"),
-        "0x80 must not take the CLTV-negative branch: {msg}"
-    );
-    assert!(
-        msg.contains("CLTV") || msg.contains("final"),
-        "expected unsatisfied/final, got {msg}"
-    );
+    let msg = eval(&[0x00, 0x00, 0x51, 0x00, 0x51, 0xaf], SigVersion::WitnessV0)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("CHECKMULTISIG") || msg.contains("NULLDUMMY") || msg.contains("stack"));
+    for op in [0xaeu8, 0xaf] {
+        let m = eval(&[0x00, 0x00, 0x00, op], SigVersion::TapScript)
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(m.contains("checkmultisig") || m.contains("disabled"));
+    }
 
-    let csv = vec![0x01, 0x80, 0xb2];
-    let err = eval(&csv, SigVersion::Base).unwrap_err();
-    let msg = format!("{err}");
-    assert!(
-        !msg.to_lowercase().contains("negative"),
-        "0x80 must not take the CSV-negative branch: {msg}"
-    );
-}
+    // VERIFY hard-fails even before OP_1; non-VERIFY CHECKSIG lets OP_1 succeed.
+    const PK: [u8; 33] = [
+        0x02, 0x86, 0x5c, 0x40, 0x29, 0x3a, 0x68, 0x0c, 0xb9, 0xc0, 0x20, 0xe7, 0xb1, 0xe1, 0x06,
+        0xd8, 0xc1, 0x91, 0x6d, 0x3c, 0xef, 0x99, 0xaa, 0x43, 0x1a, 0x56, 0xd2, 0x53, 0xe6, 0x92,
+        0x56, 0xda, 0xc0,
+    ];
+    let mut csv = vec![0x00, 0x21];
+    csv.extend_from_slice(&PK);
+    csv.extend_from_slice(&[0xad, 0x51]);
+    assert!(eval(&csv, SigVersion::Base)
+        .unwrap_err()
+        .to_string()
+        .contains("CHECKSIGVERIFY"));
+    let n = csv.len();
+    csv[n - 2] = 0xac;
+    eval(&csv, SigVersion::Base).expect("CHECKSIG + OP_1 must succeed");
 
-#[test]
-fn cltv_negative_locktime_rejected() {
-    // OP_1NEGATE CLTV …
-    let script_bytes = [0x4fu8, 0xb1, 0x75, 0x51];
-    let script = Script::from_bytes(&script_bytes);
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::from_height(10).unwrap(),
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(0),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let ctx = EvalContext::new_with_flags(
-        &tx,
-        0,
-        Amount::from_sat(1),
-        script,
-        SigVersion::Base,
-        true,
-        true,
-        true,
-    );
-    let mut stack = Vec::new();
-    let err = eval_script(script, &mut stack, &ctx).unwrap_err();
-    assert!(
-        format!("{err}").contains("CLTV") || format!("{err}").contains("negative"),
-        "got {err}"
-    );
+    let mut cmsv = vec![0x00, 0x00, 0x51, 0x21];
+    cmsv.extend_from_slice(&PK);
+    cmsv.extend_from_slice(&[0x51, 0xaf, 0x51]);
+    assert!(eval(&cmsv, SigVersion::Base)
+        .unwrap_err()
+        .to_string()
+        .contains("CHECKMULTISIGVERIFY"));
 }
 
 #[test]
@@ -1003,17 +796,10 @@ fn find_and_delete_clean_script_matches_the_input() {
     let sep = [0x51, 0xab, 0x52];
     assert_eq!(strip_op_codeseparator(&sep).as_ref(), &[0x51, 0x52]);
 
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![],
+    );
     let code = Script::from_bytes(&script);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), code, SigVersion::Base);
     let ours = sighash_for_script(&ctx, 1, &script, PreTapscript::Base).expect("sighash");
@@ -1025,58 +811,42 @@ fn find_and_delete_clean_script_matches_the_input() {
     assert_eq!(ours, theirs);
 }
 
-/// Short `OP_PUSHDATA4` inside a legacy scriptCode. The payload must not be
-/// read as an opcode: needle `11 11 11` is encoded `03 11 11 11` and sits
-/// inside the four-byte push, so FindAndDelete leaves the script unchanged.
+/// The element cap belongs to the leaf version: 6000 bytes in 0xc2 and 520 in
+/// 0xc0, for witness items and for pushes, in a script with no signature opcode.
+/// An OP_SUCCESSx still wins over the cap in both.
 #[test]
-fn find_and_delete_short_pushdata4_payload_is_not_an_opcode() {
-    let script = vec![0x4e, 0x04, 0x00, 0x00, 0x00, 0x03, 0x11, 0x11, 0x11, 0x51];
-    let needle = [0x11u8, 0x11, 0x11];
-    let out = fad(&script, &needle);
-    assert_eq!(out, script);
-    assert_eq!(out.last(), Some(&0x51));
-    assert!(out.windows(3).any(|w| w == needle));
-    let short = vec![0x4e, 0x01, 0x00];
-    let truncated = fad(&short, &[0xff]);
-    assert_eq!(truncated.first(), Some(&0x4e));
-}
-
-/// The byte after a PUSHDATA1 length starts the payload. A payload whose last
-/// byte is 0xab is data, not OP_CODESEPARATOR, so only the real separator
-/// after it is dropped from the scriptCode.
-#[test]
-fn strip_codeseparator_keeps_0xab_inside_a_pushdata1_payload() {
-    let s = [0x4c, 0x02, 0x00, 0xab, 0xab];
-    assert_eq!(
-        strip_op_codeseparator(&s).as_ref(),
-        &[0x4c, 0x02, 0x00, 0xab][..]
+fn tapscript_element_cap_follows_the_leaf_version() {
+    let tx = dummy_tx(
+        bitcoin::transaction::Version::TWO,
+        LockTime::ZERO,
+        Sequence::MAX,
     );
-}
-
-/// bip-checkshrincs: with the deployment, OP_CHECKSHRINCS* (0xd2..=0xd4) are
-/// opcodes whose presence raises the push and witness item cap to 6000 bytes;
-/// before it they are OP_SUCCESSx. An OP_SUCCESSx after one still succeeds.
-#[test]
-fn tapscript_scan_checkshrincs_opcodes() {
-    for op in 0xd2..=0xd4u8 {
-        let leaf = [op];
-        let script = Script::from_bytes(&leaf);
-        assert_eq!(tapscript_scan(script, false), TapscriptScan::OpSuccess);
-        assert_eq!(
-            tapscript_scan(script, true),
-            TapscriptScan::Run {
-                max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE
-            }
+    let run = |version, script: &[u8], item: &[u8]| {
+        let script = Script::from_bytes(script);
+        let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, version);
+        eval_script(script, &mut vec![StackItem::borrowed(item)], &ctx)
+    };
+    let push = |len: usize| {
+        let mut script = vec![0x4d];
+        script.extend((len as u16).to_le_bytes());
+        script.resize(3 + len, 1);
+        script
+    };
+    for (version, cap) in [
+        (SigVersion::TapScript, 520usize),
+        (SigVersion::TapScriptC2, 6000),
+    ] {
+        let (fits, over) = (vec![1u8; cap], vec![1u8; cap + 1]);
+        assert!(run(version, &[0x51], &fits).is_ok(), "{version:?} item");
+        let err = run(version, &[0x51], &over).unwrap_err();
+        assert!(err.to_string().contains("PUSH_SIZE"), "{version:?}: {err}");
+        assert!(run(version, &push(cap), &[]).is_ok(), "{version:?} push");
+        let err = run(version, &push(cap + 1), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("push too large"),
+            "{version:?}: {err}"
         );
+        // OP_SUCCESS210 is where an earlier draft had OP_CHECKSHRINCS.
+        assert!(!run(version, &[0xd2], &over).unwrap(), "{version:?}");
     }
-    assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0x51]), true),
-        TapscriptScan::Run {
-            max_element: MAX_SCRIPT_ELEMENT_SIZE
-        }
-    );
-    assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0xd2, 0xd5]), true),
-        TapscriptScan::OpSuccess
-    );
 }

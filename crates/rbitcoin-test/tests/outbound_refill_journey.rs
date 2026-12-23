@@ -10,8 +10,7 @@
 use bitcoin::Block;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::{AddrMan, NetAddr, P2PNode};
-use rbitcoin_node::{run_p2p, NodeConfig, NodeError, P2pListen};
-use rbitcoin_primitives::Network;
+use rbitcoin_node::{NodeConfig, P2pListen};
 use rbitcoin_query::Query;
 use rbitcoin_test::llvm_cov_wall;
 use rbitcoin_test::mine::{mine_regtest_block, regtest_genesis};
@@ -19,10 +18,9 @@ use rbitcoin_test::TestDatadir;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::task::JoinHandle;
 
 const MAX_OUT: u32 = 5;
 /// Each redial pass opens one outbound, so every phase fills its
@@ -158,76 +156,24 @@ fn write_book(dir: &Path, addrs: &[SocketAddr]) {
     book.save(&dir.join("peers")).expect("peers file");
 }
 
-fn token(dir: &Path) {
-    std::fs::create_dir_all(dir).expect("datadir");
-    let path = dir.join("rpc.token");
-    std::fs::write(&path, "pass").expect("rpc token");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .expect("token mode");
-    }
-}
+use rbitcoin_test::jsonrpc::write_rpc_token;
+use rbitcoin_test::listeners::published_listener_or_exit as published_listener;
+use rbitcoin_test::node::{
+    regtest_node_cfg, spawn_run_p2p_logs as spawn_run, stop_run_p2p_logs as stop_node,
+};
 
 fn base_cfg(dir: &Path) -> NodeConfig {
-    token(dir);
-    let mut cfg = NodeConfig::default()
-        .with_datadir(dir)
-        .with_network(Network::Regtest)
-        .with_tiny_heads();
+    write_rpc_token(dir);
+    let mut cfg = regtest_node_cfg(dir);
     cfg.listen.p2p = P2pListen::Off;
     cfg.listen.p2p_explicit = true;
-    cfg.listen.use_seeds = false;
     cfg.listen.discover = false;
     cfg.listen.max_inbound = 0;
     cfg.listen.max_outbound = MAX_OUT;
-    cfg.rpc.listen = Some("127.0.0.1:0".parse().expect("rpc"));
+    cfg.rpc.listen = Some(rbitcoin_test::listeners::any_port());
     cfg.max_tip_age_secs = Some(u64::MAX);
     cfg.connect_redial = REDIAL;
     cfg
-}
-
-fn published(dir: &Path, name: &str) -> PathBuf {
-    dir.join("run").join(format!("{name}.addr"))
-}
-
-async fn published_listener(
-    dir: &Path,
-    name: &str,
-    wait: Duration,
-    join: &mut RunJoin,
-) -> SocketAddr {
-    let path = published(dir, name);
-    tokio::select! {
-        biased;
-        addr = rbitcoin_node::run::wait_published_listener(dir, name, wait) => addr,
-        result = &mut *join => match result {
-            Ok((Ok(()), _)) => panic!("{name} exited before publishing {}", path.display()),
-            Ok((Err(e), _)) => panic!("{name} exited before publishing {}: {e}", path.display()),
-            Err(e) => panic!("{name} task ended before publishing {}: {e}", path.display()),
-        },
-    }
-}
-
-type RunLogs = Vec<(rbitcoin_log::Level, String)>;
-type RunJoin = JoinHandle<(Result<(), NodeError>, RunLogs)>;
-
-/// `run_p2p` on its own thread, with that thread's log lines captured.
-fn spawn_run(cfg: NodeConfig) -> RunJoin {
-    match std::fs::remove_dir_all(cfg.datadir.path().join("run")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("clear published listeners: {e}"),
-    }
-    tokio::task::spawn_blocking(move || {
-        let _block = rbitcoin_net::BlockingRegion::enter();
-        rbitcoin_log::capture_logs(true);
-        let result = tokio::runtime::Handle::current().block_on(run_p2p(cfg));
-        let logs = rbitcoin_log::take_logs();
-        rbitcoin_log::capture_logs(false);
-        (result, logs)
-    })
 }
 
 async fn peer_rows(rpc: SocketAddr) -> Vec<Value> {
@@ -271,39 +217,30 @@ fn ids_of(rows: &[&Value]) -> BTreeSet<u64> {
 /// only the deadline fails a count that never reaches `want`.
 async fn wait_full_relay(rpc: SocketAddr, want: usize, max_out: usize) -> Vec<Value> {
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(25);
-    loop {
-        let rows = peer_rows(rpc).await;
-        let n = full_relay(&rows).len();
-        assert!(
-            n <= max_out,
-            "outbound-full-relay {n} exceeded --max-outbound {max_out}: {}",
-            type_list(&rows)
-        );
-        if n >= want {
-            assert_eq!(n, want, "live outbound-full-relay must equal the quota");
-            return rows;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "outbound-full-relay still {n} after {}s, want {want}; types=[{}]",
-                start.elapsed().as_secs(),
+    rbitcoin_test::poll_until(
+        Duration::from_secs(25),
+        Duration::from_millis(50),
+        || async {
+            let rows = peer_rows(rpc).await;
+            let n = full_relay(&rows).len();
+            assert!(
+                n <= max_out,
+                "outbound-full-relay {n} exceeded --max-outbound {max_out}: {}",
                 type_list(&rows)
             );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn stop_node(rpc: SocketAddr, join: RunJoin) -> RunLogs {
-    let _ = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "stop", json!([])).await;
-    let joined = tokio::time::timeout(Duration::from_secs(30), join).await;
-    match joined {
-        Ok(Ok((Ok(()), logs))) => logs,
-        Ok(Ok((Err(e), _))) => panic!("run_p2p: {e}"),
-        Ok(Err(e)) => panic!("run_p2p join: {e}"),
-        Err(_) => panic!("run_p2p did not stop"),
-    }
+            if n >= want {
+                assert_eq!(n, want, "live outbound-full-relay must equal the quota");
+                Ok(rows)
+            } else {
+                Err(format!(
+                    "outbound-full-relay still {n} after {}s, want {want}; types=[{}]",
+                    start.elapsed().as_secs(),
+                    type_list(&rows)
+                ))
+            }
+        },
+    )
+    .await
 }
 
 async fn book_refill(root: &Path, addrs: &[SocketAddr]) {
@@ -323,8 +260,7 @@ async fn book_refill(root: &Path, addrs: &[SocketAddr]) {
     for id in &before {
         let _ = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "disconnectnode", json!(["", id])).await;
     }
-    let deadline = Instant::now() + llvm_cov_wall(20, 90);
-    loop {
+    rbitcoin_test::poll_until(llvm_cov_wall(20, 90), Duration::from_millis(50), || async {
         let rows = peer_rows(rpc).await;
         let live = full_relay(&rows);
         let ids = ids_of(&live);
@@ -336,16 +272,15 @@ async fn book_refill(root: &Path, addrs: &[SocketAddr]) {
         );
         let old_gone = before.iter().all(|id| !ids.contains(id));
         if n == MAX_OUT as usize && old_gone {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
+            Ok(())
+        } else {
+            Err(format!(
                 "after disconnect outbound-full-relay={n} (want {MAX_OUT} with the old ids gone) without a stale-tip wait; types=[{}]",
                 type_list(&rows)
-            );
+            ))
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     stop_node(rpc, join).await;
 }
 
@@ -418,8 +353,7 @@ async fn wait_learned_relay(
     let want: std::collections::BTreeSet<String> =
         others.iter().map(|addr| addr.to_string()).collect();
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(40);
-    loop {
+    rbitcoin_test::poll_until(Duration::from_secs(40), Duration::from_millis(50), || async {
         let rows = peer_rows(rpc).await;
         let live = full_relay(&rows);
         assert!(
@@ -439,17 +373,16 @@ async fn wait_learned_relay(
         let n = live.len();
         if n >= expect {
             assert_eq!(n, expect, "learned dials must match the getaddr reply");
-            return rows;
-        }
-        if Instant::now() >= deadline {
-            panic!(
+            Ok(rows)
+        } else {
+            Err(format!(
                 "outbound-full-relay still {n} after {}s, want {expect} from the learned book; types=[{}]",
                 start.elapsed().as_secs(),
                 type_list(&rows)
-            );
+            ))
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await
 }
 
 /// At `--max-outbound`, a short stale-tip wait rotates one outbound

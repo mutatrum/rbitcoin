@@ -27,24 +27,24 @@ pub fn index_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJ
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_INCLUDE_HWM_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One-shot failure of the next inclusion-watermark advance that would sync.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_include_hwm_fail_for_test(fail: bool) {
     SH_INCLUDE_HWM_FAIL.with(|slot| slot.set(fail));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_sh_include_hwm_fail() -> bool {
     SH_INCLUDE_HWM_FAIL.with(|slot| slot.replace(false))
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn take_sh_include_hwm_fail() -> bool {
     false
 }
@@ -207,16 +207,16 @@ pub struct TipFlushWorker {
     /// When the last IBD barrier finished, on this thread or inline.
     sealed: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// Live threads of this worker. A second spawn would leave this above one.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Linux tid of this worker. Zero until the thread publishes it.
-    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
     os_tid: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Set after `os_tid` is stored. The name is already the builder name.
-    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
     published: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     /// Set when `join_tip_flush` is blocked on the in-flight barrier.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     blocked: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -226,26 +226,26 @@ impl Default for TipFlushWorker {
             tx: std::sync::Mutex::new(None),
             thread: std::sync::Mutex::new(None),
             sealed: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             alive: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(all(debug_assertions, target_os = "linux"))]
+            #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
             os_tid: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            #[cfg(all(debug_assertions, target_os = "linux"))]
+            #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
             published: std::sync::Arc::new((
                 std::sync::Mutex::new(false),
                 std::sync::Condvar::new(),
             )),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             blocked: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
         }
     }
 }
 
 /// Decrements the worker's live count when the barrier thread exits.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 struct TipFlushAlive(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 impl TipFlushAlive {
     fn arm(alive: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         alive.fetch_add(1, Ordering::Release);
@@ -253,7 +253,7 @@ impl TipFlushAlive {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 impl Drop for TipFlushAlive {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -266,7 +266,81 @@ fn linux_task_id() -> Option<u64> {
     path.file_name()?.to_str()?.parse().ok()
 }
 
+thread_local! {
+    static TIP_MOVE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with `hook` armed on this thread. A confirm commit on this
+/// thread that is about to move the tip calls `hook` first, before any write
+/// a reader can see at the new tip (strong marks, `confirmed[]`, the
+/// published tip, scripthash records). A commit that finds its blocks
+/// already confirmed does not call it. The hook that was armed before is
+/// back when `body` returns or unwinds.
+///
+/// The tip-follow connect uses it to start the API settle window at the tip
+/// move rather than at the start of block validation.
+pub fn with_tip_move_hook<R>(hook: Box<dyn FnMut()>, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<dyn FnMut()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TIP_MOVE_HOOK.with(|h| *h.borrow_mut() = prev);
+        }
+    }
+    let prev = TIP_MOVE_HOOK.with(|h| h.borrow_mut().replace(hook));
+    let _restore = Restore(prev);
+    body()
+}
+
+/// See [`Query::set_tip_move_reads_held`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub type TipMoveReadsHeld = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn note_tip_move() {
+    TIP_MOVE_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 impl Query {
+    /// Debug builds: register the check `assert_tip_move_reads_held`
+    /// runs. The mempool registers one that is true when no block connect
+    /// hold is out or the API settle generation is odd.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_tip_move_reads_held(&self, check: Option<TipMoveReadsHeld>) {
+        *self
+            .tip_move_reads_held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = check;
+    }
+
+    /// Debug builds: a write a reader sees at the new tip (strong marks,
+    /// `confirmed[]`, the published tip) made while a block connect's hold
+    /// is out must find API reads held. Checked on whatever thread makes the
+    /// write, so a tip move outside the connect's settle window fails here
+    /// even if the tip-move hook never ran for it.
+    #[inline]
+    fn assert_tip_move_reads_held(&self, at: &str) {
+        #[cfg(debug_assertions)]
+        {
+            let check = self
+                .tip_move_reads_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(check) = check {
+                assert!(check(), "{at} under a connect hold with API reads not held");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = at;
+    }
+
     /// Tip hash from the last confirm or disconnect, if it still matches `height`.
     pub fn published_tip(&self) -> Option<PublishedTip> {
         self.published_tip.load_full().as_deref().copied()
@@ -285,6 +359,7 @@ impl Query {
         let Some(&(hash, height)) = rows.last() else {
             return;
         };
+        self.assert_tip_move_reads_held("tip publish");
         self.published_tip
             .store(Some(std::sync::Arc::new(PublishedTip { height, hash })));
         let expected = self.read_height_index(|index| index.tip);
@@ -409,7 +484,7 @@ impl Query {
             )),
             TipFlush::Owed => seal_tip(&self.store, &self.tip_flush_worker.sealed),
             TipFlush::Running(flush) => {
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 self.note_tip_commit_blocked();
                 let t = std::time::Instant::now();
                 let r = flush
@@ -536,20 +611,20 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let store = Arc::clone(&self.store);
         let sealed = Arc::clone(&self.tip_flush_worker.sealed);
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let hold = Arc::clone(&self.tip_flush_hold);
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let alive = Arc::clone(&self.tip_flush_worker.alive);
-        #[cfg(all(debug_assertions, target_os = "linux"))]
+        #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
         let os_tid = Arc::clone(&self.tip_flush_worker.os_tid);
-        #[cfg(all(debug_assertions, target_os = "linux"))]
+        #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
         let published = Arc::clone(&self.tip_flush_worker.published);
         let handle = std::thread::Builder::new()
             .name("rbtc-tip-flush".into())
             .spawn(move || {
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 let _alive = TipFlushAlive::arm(alive);
-                #[cfg(all(debug_assertions, target_os = "linux"))]
+                #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
                 if let Some(tid) = linux_task_id() {
                     os_tid.store(tid, Ordering::Release);
                     let (lock, cv) = &*published;
@@ -558,10 +633,10 @@ impl Query {
                 }
                 while let Ok(job) = rx.recv() {
                     // Pause after the flush excludes stores, not before it starts.
-                    #[cfg(debug_assertions)]
+                    #[cfg(all(debug_assertions, feature = "testutil"))]
                     rbitcoin_store::bind_tip_flush_hold(Some(Arc::clone(&hold)));
                     let result = seal_tip(&store, &sealed);
-                    #[cfg(debug_assertions)]
+                    #[cfg(all(debug_assertions, feature = "testutil"))]
                     rbitcoin_store::bind_tip_flush_hold(None);
                     let _ = job.reply.send(result);
                     job.done.store(true, Ordering::Release);
@@ -589,20 +664,20 @@ impl Query {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn tip_flush_spawn_fails(&self) -> bool {
         self.tip_flush_spawn_fail.swap(false, Ordering::SeqCst)
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(all(debug_assertions, feature = "testutil")))]
     #[doc(hidden)]
     pub fn tip_flush_spawn_fails(&self) -> bool {
         false
     }
 
     /// Live `rbtc-tip-flush` threads of this query. Other queries do not count.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn tip_flush_alive(&self) -> usize {
         self.tip_flush_worker
@@ -611,7 +686,7 @@ impl Query {
     }
 
     /// Linux tid once the barrier thread has published it and its name.
-    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
     #[doc(hidden)]
     pub fn wait_tip_flush_published(&self, timeout: std::time::Duration) -> Option<u64> {
         let (lock, cv) = &*self.tip_flush_worker.published;
@@ -637,7 +712,7 @@ impl Query {
     }
 
     /// Linux tid of this query's barrier thread, or zero before it publishes.
-    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[cfg(all(debug_assertions, feature = "testutil", target_os = "linux"))]
     #[doc(hidden)]
     pub fn tip_flush_os_tid(&self) -> u64 {
         self.tip_flush_worker
@@ -645,7 +720,7 @@ impl Query {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     fn note_tip_commit_blocked(&self) {
         let (lock, cv) = &*self.tip_flush_worker.blocked;
         let mut blocked = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -654,7 +729,7 @@ impl Query {
     }
 
     /// `true` once a commit is inside [`Self::join_tip_flush`] for a running barrier.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn wait_tip_commit_blocked(&self, timeout: std::time::Duration) -> bool {
         let (lock, cv) = &*self.tip_flush_worker.blocked;
@@ -679,7 +754,7 @@ impl Query {
     }
 
     /// IBD tip flush threads pause after they exclude stores, until this flag clears.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn hold_tip_flushes(&self) -> Arc<rbitcoin_store::TipFlushHold> {
         self.tip_flush_hold.store(true, Ordering::SeqCst);
@@ -687,7 +762,7 @@ impl Query {
     }
 
     /// The next IBD tip flush thread fails to start.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn fail_next_tip_flush_spawn(&self) {
         self.tip_flush_spawn_fail.store(true, Ordering::SeqCst);
@@ -916,13 +991,20 @@ impl Query {
 
         // The spill is the witness. Write it before any tip publish, so a
         // failed write leaves the old tip in place and the append cache intact.
+        // No read reaches it before the tip moves, so it runs before the hook
+        // and its sync does not hold API reads.
         self.seal_confirmed_seqsigwit_spills(items)?;
+
+        // Strong marks, `confirmed[]` and the tip publish below all run in this
+        // body on this thread, after the hook.
+        note_tip_move();
 
         let write = rbitcoin_store::ClassCWrite::new();
         if !header_ranges.is_empty() {
             self.store.put_header_ranges(&write, header_ranges)?;
         }
 
+        self.assert_tip_move_reads_held("strong marks");
         let t_strong = std::time::Instant::now();
         let mut confirmed_pairs = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
@@ -959,6 +1041,7 @@ impl Query {
             self.store
                 .height_fence_extend(item.height, item.header_fk)?;
         }
+        self.assert_tip_move_reads_held("confirmed[] write");
         self.store.confirmed.set_many(&write, &confirmed_pairs)?;
         // Same commit as `confirmed[]`, before the flush. `tip_height` is
         // already the new tip; the orchestration loop reads this snapshot.
@@ -1759,7 +1842,7 @@ impl Query {
             groups.push((sh, fks));
         }
         let freeze = self.freeze_sh_readers();
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         crate::sh_degraded::sh_stage_hook("unlink_frozen", self);
         if let Err(e) = self.store.scripthash.unlink_creates_batch(&groups) {
             self.mark_sh_degraded(&format!("disconnect h={} unlink: {e}", height.0));
@@ -1829,7 +1912,7 @@ impl Query {
         self.store.clamp_spend_durable()?;
         log_disconnect_tip(height.0, &hash, tx_fks.len());
 
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         crate::sh_degraded::sh_stage_hook("before_unstrong", self);
         for &tx_fk in &tx_fks {
             self.store.strong_tx.set_unstrong(&write, tx_fk)?;

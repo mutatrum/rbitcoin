@@ -24,14 +24,6 @@ fn one(n: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     )
 }
 
-struct Disarm(rbitcoin_store::io_handle::IoHandle);
-
-impl Drop for Disarm {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_pwrite(self.0);
-    }
-}
-
 fn set_disk_hwm(file: &rbitcoin_store::file::TableFile, len: u64) {
     file.pwrite_all(8, &len.to_le_bytes()).unwrap();
 }
@@ -150,7 +142,7 @@ fn locator_header_miss_fails_the_append() {
     let t = TxTable::create_tiny(&dir).unwrap();
     let loc_fd = t.create_loc.loc.io_handle();
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(loc_fd, 1);
-    let disarm = Disarm(loc_fd);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(loc_fd);
     let before = FILE_HEADER_LEN as u64;
     assert!(t.put_full_batch_indexed(&[one(1)], false).is_err());
     drop(disarm);
@@ -201,7 +193,7 @@ fn ovf_header_miss_does_not_seal_the_create() {
     t.put_full_batch_indexed(&[wide(1)], false).unwrap();
     let ovf_fd = t.create_loc.ovf.io_handle();
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(ovf_fd, 8);
-    let disarm = Disarm(ovf_fd);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(ovf_fd);
     assert!(t.put_full_batch_indexed(&[wide(2)], false).is_err());
     assert!(t.put_full_batch_indexed(&[one(3)], false).is_err());
     drop(disarm);

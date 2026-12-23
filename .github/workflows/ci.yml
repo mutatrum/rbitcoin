@@ -31,7 +31,7 @@ env:
 # rustup auto-installs that toolchain and its components on first cargo.
 #
 # `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
-# test, windows, macos, and macos-test each have their own runner.
+# test, windows, and macos each have their own runner.
 # coverage waits for qc and test. pread-release, toolchains, and
 # nixos-module-eval wait for qc only. They read no suite artifact.
 # Balance: qc stays shorter than test, so it never holds that wait. The
@@ -68,10 +68,13 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: Cargo.lock matches the manifests
-        run: cargo metadata --locked --format-version 1 > /dev/null
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+          cargo metadata --manifest-path script-oracle/Cargo.toml --locked --format-version 1 > /dev/null
       # Not in taiki-e TOOLS.md; install-action falls back to cargo-binstall
       # (GitHub Release prebuilt). Do not cargo install.
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: ast-grep@0.45.1
       - name: ast-grep fixture self-test
@@ -92,6 +95,15 @@ jobs:
         run: ./scripts/page-write-ratchet.test.sh
       - name: page-write ratchet
         run: ./scripts/page-write-ratchet.sh
+      - name: for-test ratchet self-test
+        run: ./scripts/for-test-ratchet.test.sh
+      - name: for-test ratchet
+        run: ./scripts/for-test-ratchet.sh
+      - name: pr-test-budget self-test
+        run: ./scripts/pr-test-budget.test.sh
+      - name: pr-test-budget
+        if: github.event_name == 'pull_request'
+        run: ./scripts/pr-test-budget.sh --base HEAD^1 --summary "$GITHUB_STEP_SUMMARY"
       - name: src test modules self-test
         run: ./scripts/src-test-modules.test.sh
       - name: src test modules
@@ -109,11 +121,15 @@ jobs:
         run: ./scripts/unused-pub.sh
       # Prebuilt cargo-deny — do not cargo install. Pin the action commit.
       # 0.18.x cannot parse rustsec CVSS 4.0 advisories (2026).
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
         run: cargo deny check
+      - name: nested lockfile advisories
+        run: |
+          cargo deny --manifest-path fuzz/Cargo.toml check advisories
+          cargo deny --manifest-path script-oracle/Cargo.toml check advisories
       - name: contract-assert self-test
         run: ./scripts/contract-assert.test.sh
       - name: lightning script contracts
@@ -236,7 +252,7 @@ jobs:
       # 0.7.0 and later instrument only workspace crates. 0.6.x also
       # instrumented every dependency, and tests that hash (regtest mining)
       # ran several times slower. The nix dev shell also carries 0.9.2.
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: ${{ env.LLVM_COV_TOOL }}
       # One workspace run. coverage.sh writes lcov and stops before the
@@ -261,7 +277,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           python3 scripts/test-times.py summarize "${{ runner.temp }}/test-times"
-          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY"
+          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY" --warn-over 2.0
       # Kept 90 days so `scripts/test-times.py diff` can compare master runs.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -302,7 +318,14 @@ jobs:
       - name: store + node smoke
         run: ./scripts/ci-os-smoke.sh
 
-  # Darwin pool IO + mmap fuse + query confirm + --smoke. Required. Not a notarized / operator zip.
+  # Darwin pool IO + mmap fuse + query confirm + --smoke, then the workspace
+  # suite. Required, and one runner acquisition for both checks (not a
+  # notarized / operator zip). A flush on macOS waits for the whole drive
+  # (F_FULLFSYNC), and with flushes on the suites time out. --features
+  # skip-flushes turns flushes off in the suites that support it (TESTING.md);
+  # the smoke step keeps real flushes. The ram disk returns from store's real
+  # flush the way Linux CI uses tmpfs. Starts with the other jobs, not after
+  # qc and test.
   macos:
     name: macos
     runs-on: macos-26
@@ -310,31 +333,6 @@ jobs:
     env:
       CARGO_TARGET_DIR: target/dev
       RBITCOIN_HEAD_SCALE: tiny
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Only master saves; other refs restore master's cache.
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-          shared-key: ci-macos-26
-          workspaces: ". -> target/dev"
-      - name: store + node smoke
-        run: ./scripts/ci-os-smoke.sh
-
-  # Runs the workspace suite on macOS. A flush on macOS waits for the whole
-  # drive (F_FULLFSYNC), and with flushes on the suites time out.
-  # --features skip-flushes turns flushes off in the suites that support it
-  # (TESTING.md). The macos job above still uses real flushes. It starts with
-  # the other jobs rather than after qc and test, so it ends near coverage.
-  # This check is not required until the ruleset names macos-test.
-  macos-test:
-    name: macos-test
-    runs-on: macos-26
-    timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: target/dev
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -355,10 +353,12 @@ jobs:
         with:
           # Only master saves; other refs restore master's cache.
           save-if: ${{ github.ref == 'refs/heads/master' }}
-          shared-key: ci-macos-26-test
+          shared-key: ci-macos-26
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
+      - name: store + node smoke
+        run: ./scripts/ci-os-smoke.sh
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
@@ -385,7 +385,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           github_access_token: ${{ github.token }}
           enable_kvm: false
@@ -423,17 +423,14 @@ jobs:
           workspaces: ". -> target/dev"
       - name: cargo test store and query
         run: cargo test -p rbitcoin-store -p rbitcoin-query
-      # The suites behind --features skip-flushes (TESTING.md): the switch
-      # builds and its before-main hook turns flushes off. The `test` job's
-      # suite still flushes. This job finishes well before coverage, so the
-      # extra build stays off the path coverage waits on. RBITCOIN_IO is
-      # unset so the flush the switch test counts goes through io_uring.
+      # Representative --features skip-flushes switch check on already-built
+      # rbitcoin-query (the macos job runs the full 9-crate workspace under
+      # --features skip-flushes). RBITCOIN_IO is unset so the flush the switch
+      # test counts goes through io_uring.
       - name: skip-flushes switch
         run: >-
           env -u RBITCOIN_IO
-          cargo test -p rbitcoin-query -p rbitcoin-net -p rbitcoin-rpc
-          -p rbitcoin-ibd -p rbitcoin-test -p rbitcoin-electrum
-          -p rbitcoin-esplora -p rbitcoin-sv2 -p rbitcoin-node
+          cargo test -p rbitcoin-query
           --features skip-flushes --test suite
           -- --quiet flushes_skipped_matches_the_skip_flushes_feature
       # Moved from qc, which must stay shorter than test. This job has the same
@@ -522,7 +519,7 @@ jobs:
       # Prebuilt binary — do not `cargo install` (compiles llvm-cov from crates.io).
       # The gate script still checks that cargo-llvm-cov exists. It does not
       # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
       - name: coverage (line gate)

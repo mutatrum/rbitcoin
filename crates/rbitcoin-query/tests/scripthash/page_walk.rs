@@ -360,3 +360,81 @@ fn newest_summary_empty_at_zero_and_served_when_the_list_matches_the_limit() {
     assert_eq!(rows.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `ShWaveScan` owns the admit permit for its entire lifetime (not dropped
+/// before decode finishes), and mid-scan escalation past `--heavy-sh-creates`
+/// acquires the heavy turn and holds it until the scan drops.
+#[test]
+fn sh_wave_scan_holds_admit_and_escalates_heavy_turn() {
+    use rbitcoin_query::scripthash::ShWaveScan;
+
+    let (dir, q, fks, _) = chain(3);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+
+    // 1. Upfront heavy admit holds the semaphore permit until scan drops.
+    q.set_max_sh_creates(0);
+    q.set_heavy_sh_creates(1);
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+    let mut scan = ShWaveScan::admit(&q, &sh(), &view).unwrap();
+    assert!(scan.has_admit());
+    assert!(scan.heavy_held());
+    assert_eq!(q.heavy_sh_join.available_permits(), 0);
+    let _ = scan.decode_outputs(&fks[..1], ShJoinNeed::HISTORY).unwrap();
+    assert_eq!(
+        q.heavy_sh_join.available_permits(),
+        0,
+        "permit stays held across decode"
+    );
+    let _ = scan.join_creates(&fks[..1], ShJoinNeed::HISTORY).unwrap();
+    assert_eq!(
+        q.heavy_sh_join.available_permits(),
+        0,
+        "permit stays held across spend join"
+    );
+    drop(scan);
+    assert_eq!(
+        q.heavy_sh_join.available_permits(),
+        1,
+        "permit releases when scan drops"
+    );
+
+    // 2. Light admit escalates to heavy when expanded outputs exceed the gate.
+    let (dir2, q2) = rbitcoin_query::testutil::tiny_query_labeled("sh-wave-escalate");
+    q2.set_max_sh_creates(0);
+    q2.set_heavy_sh_creates(3);
+    let (h0, mut cb0) = coinbase(0, Fk::NULL, None);
+    cb0.tx.output_count = 2;
+    cb0.outputs.push(OutputRecord::unspent(1, vec![0x51]));
+    let h0fk = q2.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let (h1, mut cb1) = coinbase(1, h0fk, Some(h0.hash));
+    cb1.tx.output_count = 2;
+    cb1.outputs.push(OutputRecord::unspent(1, vec![0x51]));
+    q2.connect_block(Height(1), &h1, &[cb1]).unwrap();
+    let mut all_fks = q2.block_tx_fks(Height(0)).unwrap();
+    all_fks.extend(q2.block_tx_fks(Height(1)).unwrap());
+    let view2 = q2.pin_sh_chain_view().unwrap().expect("view2");
+
+    let mut light = ShWaveScan::admit(&q2, &sh(), &view2).unwrap();
+    assert!(
+        !light.heavy_held(),
+        "2 creates <= heavy_sh_creates(3) starts light"
+    );
+    assert_eq!(q2.heavy_sh_join.available_permits(), 1);
+    let outs = light.decode_outputs(&all_fks, ShJoinNeed::HISTORY).unwrap();
+    assert_eq!(outs.len(), 4);
+    assert!(
+        light.heavy_held(),
+        "4 outputs > heavy_sh_creates(3) escalates to heavy"
+    );
+    assert_eq!(
+        q2.heavy_sh_join.available_permits(),
+        0,
+        "escalated heavy permit stays held until scan drops"
+    );
+    drop(light);
+    assert_eq!(q2.heavy_sh_join.available_permits(), 1);
+    drop(q2);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

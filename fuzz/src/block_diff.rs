@@ -161,12 +161,13 @@ pub enum CompareOne {
     Harness(&'static str),
 }
 
-/// Turn the P2MR and OP_CHECKSHRINCS drafts off on regtest. The oracle is a
-/// released bitcoind, where a witness v2 program and 0xd2..=0xd4 in a
-/// tapscript are still unencumbered; our regtest enforces both from height 1.
-pub(crate) fn p2mr_off(params: &mut ChainParams) {
+/// Turn the P2MR and leaf version 0xc2 drafts (hashstone) off on regtest. The
+/// oracle is a released bitcoind, where a witness v2 program and a 0xc2 leaf
+/// are still unencumbered; our regtest enforces both from height 1.
+/// `i32::MAX - 1` is the highest height the overlay takes.
+pub(crate) fn drafts_off(params: &mut ChainParams) {
     params
-        .apply_test_activation_height("p2mr", u32::MAX)
+        .apply_test_activation_height("hashstone", i32::MAX as u32 - 1)
         .expect("regtest overlay");
 }
 
@@ -175,7 +176,7 @@ pub fn diff_regtest_params() -> ChainParams {
     params
         .apply_test_activation_height("bip34", 1)
         .expect("regtest overlay");
-    p2mr_off(&mut params);
+    drafts_off(&mut params);
     params
 }
 
@@ -967,6 +968,28 @@ pub fn parse_testmempoolaccept_json(body: &str) -> Result<OracleReply, &'static 
     Err("malformed")
 }
 
+fn fuzz_test_accept(
+    mp: &std::sync::Arc<rbitcoin_net::MempoolHub>,
+    tx: &Transaction,
+) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
+    let mp = std::sync::Arc::clone(mp);
+    let tx = tx.clone();
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fuzz mempool runtime")
+            .block_on(mp.test_accept_async(tx, None))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    } else {
+        run()
+    }
+}
+
 /// One raw transaction: consensus-class only. Core standardness, fee, RBF,
 /// and dust are skips.
 pub fn compare_tx_bytes(hub: &ChainHub, oracle: &dyn BlockOracle, raw: &[u8]) -> CompareOne {
@@ -976,7 +999,7 @@ pub fn compare_tx_bytes(hub: &ChainHub, oracle: &dyn BlockOracle, raw: &[u8]) ->
     let Some(mp) = hub.mempool() else {
         return CompareOne::Skipped;
     };
-    let ours = match mempool_ours_consensus(mp.test_accept(&tx)) {
+    let ours = match mempool_ours_consensus(fuzz_test_accept(&mp, &tx)) {
         Ok(v) => v,
         Err(msg) => return CompareOne::Harness(msg),
     };
@@ -1022,7 +1045,7 @@ pub fn compare_mempool_one(
     let Some(tx) = block.txdata.get(1).cloned() else {
         return CompareOne::NotABlock;
     };
-    let ours = match mempool_ours_consensus(mp.test_accept(&tx)) {
+    let ours = match mempool_ours_consensus(fuzz_test_accept(&mp, &tx)) {
         Ok(v) => v,
         Err(msg) => return CompareOne::Harness(msg),
     };
@@ -2202,6 +2225,17 @@ mod tests {
             vec![],
         );
         serialize(&b)
+    }
+
+    /// The oracle is a released bitcoind: the drafts our regtest enforces are
+    /// off at every height a differential chain reaches.
+    #[test]
+    fn diff_regtest_params_turn_the_drafts_off() {
+        let params = diff_regtest_params();
+        for height in [0, 1, 1_000, i32::MAX as u32 - 2] {
+            assert!(!params.hashstone_active_at(height), "hashstone at {height}");
+        }
+        assert!(ChainParams::regtest().hashstone_active_at(1));
     }
 
     #[test]

@@ -169,50 +169,183 @@ impl IoHandle {
     }
 }
 
-/// Process-wide: tip connect runs on the tip-accept thread, not the test thread.
+/// Which operation an injected handle fault rule intercepts.
+///
+/// `Flush` and `Sync` stay distinct: `page_guard::commit_appends` runs a
+/// two-barrier protocol (`Sync` for the payload barrier, `Flush` for the
+/// length wave), and `TableFile::persist_and_sync` checks `Flush`.
 #[cfg(debug_assertions)]
-static SHORT_PWRITE: std::sync::Mutex<Vec<IoHandle>> = std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FaultOp {
+    Pread,
+    ShortPwrite,
+    HwmPwrite,
+    Sync,
+    SyncDelay,
+    Flush,
+    #[cfg(target_os = "linux")]
+    FallocateLimit,
+    #[cfg(target_os = "linux")]
+    FallocateEintr,
+}
 
-/// Next N eight-byte pwrites on these fds fail before any byte is stored.
 #[cfg(debug_assertions)]
-static FAIL_HWM: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug)]
+enum FaultAction {
+    Fail {
+        skip: u32,
+        remaining: u32,
+    },
+    Sticky,
+    Delay(std::time::Duration),
+    #[cfg(target_os = "linux")]
+    FallocateLimit {
+        limit: u64,
+        keep_partial: bool,
+    },
+}
 
-/// Next N `sync_data` calls on these read fds fail before the syscall.
 #[cfg(debug_assertions)]
-static FAIL_SYNC: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+struct FaultRule {
+    handle: IoHandle,
+    op: FaultOp,
+    action: FaultAction,
+}
 
-/// Next N whole-table flushes (`TableFile::flush`) on these fds fail before
-/// their sync. Separate from [`FAIL_SYNC`], which a table flush leaves armed.
+/// Process-wide handle fault-injection table (debug builds only).
+///
+/// Thread-scoped rules (`pread_len`, `dir_sync`) stay in `thread_local!` cells
+/// so they auto-reap on thread exit/panic and never defeat the `FAULT_COUNT`
+/// fast path for other threads.
+///
+/// `FAULT_COUNT` mirrors `FAULTS.len()` and is updated only while holding
+/// `FAULTS`, giving unarmed IO paths a lock-free fast exit.
 #[cfg(debug_assertions)]
-static FAIL_FLUSH: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+static FAULTS: std::sync::Mutex<Vec<FaultRule>> = std::sync::Mutex::new(Vec::new());
+#[cfg(debug_assertions)]
+static FAULT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Ignore this many `sync_data` calls on these fds before [`FAIL_SYNC`] counts.
 #[cfg(debug_assertions)]
-static SYNC_SKIP: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static THREAD_PREAD_LEN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// `(skip, remaining)` for the calling thread's directory-sync arm.
+    static THREAD_DIR_SYNC: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
 
-/// The next `sync_data` on these fds sleeps this long first.
 #[cfg(debug_assertions)]
-static SYNC_DELAY: std::sync::Mutex<Vec<(IoHandle, std::time::Duration)>> =
-    std::sync::Mutex::new(Vec::new());
+fn lock_faults() -> std::sync::MutexGuard<'static, Vec<FaultRule>> {
+    FAULTS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-/// `(fd, limit, keep_partial)`: a `fallocate` past `limit` bytes fails with
-/// ENOSPC. With `keep_partial` it first really allocates up to `limit`, the
-/// way a filesystem can keep blocks from a call that then runs out of room.
 #[cfg(debug_assertions)]
-static FAIL_FALLOCATE: std::sync::Mutex<Vec<(IoHandle, u64, bool)>> =
-    std::sync::Mutex::new(Vec::new());
+fn has_faults() -> bool {
+    FAULT_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+}
 
-/// Next N `fallocate` calls on these fds fail with EINTR before the syscall.
 #[cfg(debug_assertions)]
-static EINTR_FALLOCATE: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+fn set_rule(handle: IoHandle, op: FaultOp, action: Option<FaultAction>) {
+    let mut rules = lock_faults();
+    let before = rules.len();
+    rules.retain(|r| !(r.handle == handle && r.op == op));
+    if let Some(action) = action {
+        rules.push(FaultRule { handle, op, action });
+    }
+    if rules.len() != before {
+        FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
+    }
+}
 
-/// Next N preads on these fds fail before any byte is returned.
 #[cfg(debug_assertions)]
-static FAIL_PREAD: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+fn arm_fail(handle: IoHandle, op: FaultOp, skip: u32, remaining: u32) {
+    let action = (remaining > 0).then_some(FaultAction::Fail { skip, remaining });
+    set_rule(handle, op, action);
+}
 
-/// Ignore this many preads on these fds before [`FAIL_PREAD`] counts.
 #[cfg(debug_assertions)]
-static PREAD_SKIP: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+fn take_fail(handle: IoHandle, op: FaultOp) -> bool {
+    if !has_faults() {
+        return false;
+    }
+    let mut rules = lock_faults();
+    take_fail_locked(&mut rules, handle, op)
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_locked(rules: &mut Vec<FaultRule>, handle: IoHandle, op: FaultOp) -> bool {
+    let Some(i) = rules.iter().position(|r| r.handle == handle && r.op == op) else {
+        return false;
+    };
+    let (fire, remove) = match &mut rules[i].action {
+        FaultAction::Fail { skip, remaining } => {
+            if *skip > 0 {
+                *skip -= 1;
+                (false, false)
+            } else if *remaining == 0 {
+                (false, true)
+            } else {
+                *remaining -= 1;
+                (true, *remaining == 0)
+            }
+        }
+        _ => (false, false),
+    };
+    if remove {
+        rules.swap_remove(i);
+        FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
+    }
+    fire
+}
+
+/// Drop every fault rule armed on `handle` (all ops, including `fallocate`).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn disarm_handle(handle: IoHandle) {
+    if !has_faults() {
+        return;
+    }
+    let mut rules = lock_faults();
+    let before = rules.len();
+    rules.retain(|r| r.handle != handle);
+    if rules.len() != before {
+        FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Drop every fault rule armed on the calling thread (`pread_len` and `dir_sync`).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn disarm_thread() {
+    THREAD_PREAD_LEN.with(|slot| slot.set((0, 0)));
+    THREAD_DIR_SYNC.with(|slot| slot.set((0, 0)));
+}
+
+/// RAII guard that disarms all fault rules on a handle or the calling thread
+/// when dropped. Drop a `FaultGuard::thread()` on the thread that armed it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use = "dropping FaultGuard immediately disarms the fault rule"]
+pub struct FaultGuard(Option<IoHandle>);
+
+#[cfg(debug_assertions)]
+impl FaultGuard {
+    pub fn handle(handle: IoHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    pub fn thread() -> Self {
+        Self(None)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        match self.0 {
+            Some(handle) => disarm_handle(handle),
+            None => disarm_thread(),
+        }
+    }
+}
 
 #[cfg(debug_assertions)]
 fn disk_full_errno() -> i32 {
@@ -228,24 +361,26 @@ fn disk_full_errno() -> i32 {
 
 /// Arm `handle` so a `fallocate` to more than `limit` bytes returns ENOSPC.
 /// With `keep_partial` the file is first really allocated to `limit`, so the
-/// failed call leaves a longer file behind. Stays armed until the handle or
-/// everything is disarmed.
-#[cfg(debug_assertions)]
+/// failed call leaves a longer file behind. Re-arming replaces the prior rule.
+#[cfg(all(debug_assertions, target_os = "linux"))]
 #[doc(hidden)]
 pub fn arm_fallocate_limit(handle: IoHandle, limit: u64, keep_partial: bool) {
-    let mut slots = FAIL_FALLOCATE.lock().unwrap_or_else(|e| e.into_inner());
-    slots.retain(|(h, _, _)| *h != handle);
-    slots.push((handle, limit, keep_partial));
+    set_rule(
+        handle,
+        FaultOp::FallocateLimit,
+        Some(FaultAction::FallocateLimit {
+            limit,
+            keep_partial,
+        }),
+    );
 }
 
 /// Make the next `n` `fallocate` calls on `handle` return EINTR.
-#[cfg(debug_assertions)]
+/// Re-arming replaces the prior count rather than stacking; `0` disarms.
+#[cfg(all(debug_assertions, target_os = "linux"))]
 #[doc(hidden)]
 pub fn arm_fallocate_eintr(handle: IoHandle, n: u32) {
-    EINTR_FALLOCATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((handle, n));
+    arm_fail(handle, FaultOp::FallocateEintr, 0, n);
 }
 
 /// An armed fault for one `fallocate(handle, len)` call, if any. `real`
@@ -256,20 +391,25 @@ pub(crate) fn injected_fallocate_fault(
     len: u64,
     real: impl FnOnce(u64) -> std::io::Result<()>,
 ) -> Option<std::io::Error> {
-    {
-        let mut slots = EINTR_FALLOCATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.iter_mut().find(|(h, n)| *h == handle && *n > 0) {
-            slot.1 -= 1;
+    if !has_faults() {
+        return None;
+    }
+    let armed = {
+        let mut rules = lock_faults();
+        if take_fail_locked(&mut rules, handle, FaultOp::FallocateEintr) {
             return Some(std::io::Error::from_raw_os_error(libc::EINTR));
         }
-    }
-    let armed = FAIL_FALLOCATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(h, limit, _)| *h == handle && len > *limit)
-        .copied();
-    let (_, limit, keep_partial) = armed?;
+        rules.iter().find_map(|r| match r.action {
+            FaultAction::FallocateLimit {
+                limit,
+                keep_partial,
+            } if r.handle == handle && r.op == FaultOp::FallocateLimit && len > limit => {
+                Some((limit, keep_partial))
+            }
+            _ => None,
+        })
+    };
+    let (limit, keep_partial) = armed?;
     if keep_partial {
         if let Err(e) = real(limit) {
             return Some(e);
@@ -279,111 +419,30 @@ pub(crate) fn injected_fallocate_fault(
 }
 
 /// Arm `handle` so later pwrites longer than the HWM unit write 8 bytes and
-/// return disk-full. Stays armed until [`disarm_short_pwrite`].
+/// return disk-full. Stays armed until [`disarm_handle`].
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_short_pwrite(handle: IoHandle) {
-    let mut slots = SHORT_PWRITE.lock().unwrap_or_else(|e| e.into_inner());
-    if !slots.contains(&handle) {
-        slots.push(handle);
-    }
-}
-
-/// Clears the pwrite, HWM, sync and pread arms. It leaves the `fallocate`
-/// arms alone: they belong to tests that disarm their own fd with
-/// [`disarm_pwrite`].
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn disarm_short_pwrite() {
-    SHORT_PWRITE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    FAIL_HWM.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    FAIL_SYNC.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    FAIL_FLUSH.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    SYNC_SKIP.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    SYNC_DELAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    FAIL_PREAD.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    disarm_fail_pread_len();
-}
-
-/// Drop one fd's arms. A process-wide clear races another test in this binary.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn disarm_pwrite(handle: IoHandle) {
-    FAIL_FALLOCATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _, _)| *h != handle);
-    EINTR_FALLOCATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    SHORT_PWRITE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|h| *h != handle);
-    FAIL_HWM
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    FAIL_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    FAIL_FLUSH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    SYNC_SKIP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    SYNC_DELAY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    FAIL_PREAD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    PREAD_SKIP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
+    set_rule(handle, FaultOp::ShortPwrite, Some(FaultAction::Sticky));
 }
 
 /// Fail the next `n` `sync_data` calls on `handle` before the syscall.
+/// Re-arming replaces any prior count or skip; `0` disarms.
 ///
 /// The spend-marker pin uses this so a skipped barrier still publishes the
 /// marker, and a barrier that runs does not.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_sync(handle: IoHandle, n: u32) {
-    let mut slots = FAIL_SYNC.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = n;
-    } else {
-        slots.push((handle, n));
-    }
+    arm_fail(handle, FaultOp::Sync, 0, n);
 }
 
 /// Let `skip` `sync_data` calls on `handle` succeed, then fail the next `n`.
+/// Re-arming replaces any prior count or skip; `n == 0` disarms.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_sync_after(handle: IoHandle, skip: u32, n: u32) {
-    let mut slots = SYNC_SKIP.lock().unwrap_or_else(|e| e.into_inner());
-    if skip == 0 {
-        slots.retain(|(h, _)| *h != handle);
-    } else if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = skip;
-    } else {
-        slots.push((handle, skip));
-    }
-    drop(slots);
-    arm_fail_sync(handle, n);
+    arm_fail(handle, FaultOp::Sync, skip, n);
 }
 
 /// Fail the next `n` preads of `len` bytes on this thread.
@@ -393,24 +452,12 @@ pub fn arm_fail_sync_after(handle: IoHandle, skip: u32, n: u32) {
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_pread_len(len: usize, n: u32) {
-    FAIL_PREAD_LEN.with(|slot| slot.set((len, n)));
-}
-
-/// Clear [`arm_fail_pread_len`] on this thread.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn disarm_fail_pread_len() {
-    FAIL_PREAD_LEN.with(|slot| slot.set((0, 0)));
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static FAIL_PREAD_LEN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    THREAD_PREAD_LEN.with(|slot| slot.set(if n == 0 { (0, 0) } else { (len, n) }));
 }
 
 #[cfg(debug_assertions)]
 fn take_fail_pread_len(len: usize) -> bool {
-    FAIL_PREAD_LEN.with(|slot| {
+    THREAD_PREAD_LEN.with(|slot| {
         let (want, n) = slot.get();
         if n == 0 || want != len {
             return false;
@@ -425,32 +472,19 @@ fn take_fail_pread_len(len: usize) -> bool {
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_dir_sync_on_thread(n: u32) {
-    FAIL_DIR_SYNC_ON_THREAD.with(|slot| slot.set((0, n)));
+    THREAD_DIR_SYNC.with(|slot| slot.set((0, n)));
 }
 
 /// Let `skip` directory syncs on this thread succeed, then fail the next `n`.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_dir_sync_after(skip: u32, n: u32) {
-    FAIL_DIR_SYNC_ON_THREAD.with(|slot| slot.set((skip, n)));
-}
-
-/// Clear the directory-sync arm on this thread.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn disarm_thread_writes() {
-    FAIL_DIR_SYNC_ON_THREAD.with(|slot| slot.set((0, 0)));
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    /// `(skip, fail)` for the directory-sync arm.
-    static FAIL_DIR_SYNC_ON_THREAD: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    THREAD_DIR_SYNC.with(|slot| slot.set(if n == 0 { (0, 0) } else { (skip, n) }));
 }
 
 #[cfg(debug_assertions)]
 pub(crate) fn take_fail_dir_sync_on_thread() -> bool {
-    FAIL_DIR_SYNC_ON_THREAD.with(|slot| {
+    THREAD_DIR_SYNC.with(|slot| {
         let (skip, n) = slot.get();
         if skip > 0 {
             slot.set((skip - 1, n));
@@ -465,49 +499,19 @@ pub(crate) fn take_fail_dir_sync_on_thread() -> bool {
 }
 
 /// Let `skip` preads on `handle` succeed, then fail the next `n`.
+/// Re-arming replaces any prior count or skip; `n == 0` disarms.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_pread_after(handle: IoHandle, skip: u32, n: u32) {
-    let mut slots = PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner());
-    if skip == 0 {
-        slots.retain(|(h, _)| *h != handle);
-    } else if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = skip;
-    } else {
-        slots.push((handle, skip));
-    }
-    drop(slots);
-    arm_fail_preads(handle, n);
+    arm_fail(handle, FaultOp::Pread, skip, n);
 }
 
-/// Fail the next `n` preads on `handle` before any byte is returned.
+/// Fail the next `n` preads on `handle` before any byte is returned. Passing
+/// `0` disarms the handle's pread rule (including any prior skip).
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_preads(handle: IoHandle, n: u32) {
-    let mut slots = FAIL_PREAD.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = n;
-    } else {
-        slots.push((handle, n));
-    }
-}
-
-/// Drop one fd's sync arms.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn disarm_sync(handle: IoHandle) {
-    FAIL_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    FAIL_FLUSH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
-    SYNC_DELAY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle);
+    arm_fail(handle, FaultOp::Pread, 0, n);
 }
 
 /// The next `sync_data` on `handle` sleeps `delay` first, so a test can hold
@@ -515,17 +519,25 @@ pub fn disarm_sync(handle: IoHandle) {
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_sync_delay(handle: IoHandle, delay: std::time::Duration) {
-    let mut slots = SYNC_DELAY.lock().unwrap_or_else(|e| e.into_inner());
-    slots.retain(|(h, _)| *h != handle);
-    slots.push((handle, delay));
+    set_rule(handle, FaultOp::SyncDelay, Some(FaultAction::Delay(delay)));
 }
 
 /// Consume one armed delay on `handle`, if any.
 #[cfg(debug_assertions)]
 pub(crate) fn take_sync_delay(handle: IoHandle) -> Option<std::time::Duration> {
-    let mut slots = SYNC_DELAY.lock().unwrap_or_else(|e| e.into_inner());
-    let i = slots.iter().position(|(h, _)| *h == handle)?;
-    Some(slots.swap_remove(i).1)
+    if !has_faults() {
+        return None;
+    }
+    let mut rules = lock_faults();
+    let i = rules
+        .iter()
+        .position(|r| r.handle == handle && r.op == FaultOp::SyncDelay)?;
+    let rule = rules.swap_remove(i);
+    FAULT_COUNT.store(rules.len(), std::sync::atomic::Ordering::Release);
+    match rule.action {
+        FaultAction::Delay(d) => Some(d),
+        _ => None,
+    }
 }
 
 /// Armed delay and failure for one `sync_data` on a session worker.
@@ -540,71 +552,26 @@ fn injected_sync(handle: IoHandle) -> Option<i32> {
 /// One armed `sync_data` on `handle` is consumed. Unarmed fds are untouched.
 #[cfg(debug_assertions)]
 pub(crate) fn take_fail_sync(handle: IoHandle) -> bool {
-    {
-        let mut skips = SYNC_SKIP.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = skips.iter().position(|(h, _)| *h == handle) {
-            if skips[i].1 > 0 {
-                skips[i].1 -= 1;
-                if skips[i].1 == 0 {
-                    skips.swap_remove(i);
-                }
-                return false;
-            }
-        }
-    }
-    take_armed(&FAIL_SYNC, handle)
+    take_fail(handle, FaultOp::Sync)
 }
 
 /// Fail the next `n` whole-table flushes of the file behind `handle`.
+/// Re-arming replaces any prior count; `0` disarms.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_flush(handle: IoHandle, n: u32) {
-    let mut slots = FAIL_FLUSH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = n;
-    } else {
-        slots.push((handle, n));
-    }
+    arm_fail(handle, FaultOp::Flush, 0, n);
 }
 
 /// One armed table flush on `handle` is consumed. Unarmed fds are untouched.
 #[cfg(debug_assertions)]
 pub(crate) fn take_fail_flush(handle: IoHandle) -> bool {
-    take_armed(&FAIL_FLUSH, handle)
-}
-
-#[cfg(debug_assertions)]
-fn take_armed(arms: &std::sync::Mutex<Vec<(IoHandle, u32)>>, handle: IoHandle) -> bool {
-    let mut slots = arms.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = slots.iter().position(|(h, _)| *h == handle) else {
-        return false;
-    };
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-        return false;
-    }
-    slots[i].1 -= 1;
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-    }
-    true
+    take_fail(handle, FaultOp::Flush)
 }
 
 #[cfg(debug_assertions)]
 fn take_fail_pread(handle: IoHandle) -> bool {
-    {
-        let mut skips = PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = skips.iter().position(|(h, _)| *h == handle) {
-            if skips[i].1 > 0 {
-                skips[i].1 -= 1;
-                if skips[i].1 == 0 {
-                    skips.swap_remove(i);
-                }
-                return false;
-            }
-        }
-    }
-    take_armed(&FAIL_PREAD, handle)
+    take_fail(handle, FaultOp::Pread)
 }
 
 /// Fail the next `n` eight-byte pwrites on `handle` without storing a byte.
@@ -614,43 +581,27 @@ fn take_fail_pread(handle: IoHandle) -> bool {
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_hwm_pwrites(handle: IoHandle, n: u32) {
-    let mut slots = FAIL_HWM.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
-        slot.1 = n;
-    } else {
-        slots.push((handle, n));
-    }
+    arm_fail(handle, FaultOp::HwmPwrite, 0, n);
 }
 
 #[cfg(debug_assertions)]
 fn take_fail_hwm(handle: IoHandle) -> bool {
-    let mut slots = FAIL_HWM.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = slots.iter().position(|(h, _)| *h == handle) else {
-        return false;
-    };
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-        return false;
-    }
-    slots[i].1 -= 1;
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-    }
-    true
+    take_fail(handle, FaultOp::HwmPwrite)
 }
 
 #[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn would_short_pwrite(handle: IoHandle, len: usize) -> bool {
+pub(crate) fn would_short_pwrite(handle: IoHandle, len: usize) -> bool {
     len > 8 && short_pwrite_armed(handle)
 }
 
 #[cfg(debug_assertions)]
 fn short_pwrite_armed(handle: IoHandle) -> bool {
-    SHORT_PWRITE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&handle)
+    if !has_faults() {
+        return false;
+    }
+    lock_faults()
+        .iter()
+        .any(|r| r.handle == handle && r.op == FaultOp::ShortPwrite)
 }
 
 #[cfg(unix)]

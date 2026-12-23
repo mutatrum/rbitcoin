@@ -29,7 +29,8 @@ socket2 = { workspace = true }
 stratum-local = { workspace = true, features = ["server", "tokio"] }
 
 [dev-dependencies]
-rbitcoin-query = { workspace = true }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

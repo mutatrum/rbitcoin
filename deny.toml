@@ -57,10 +57,9 @@ skip = [
     { name = "crypto-common", version = "=0.1.7" },
     # shuttle's corosensei still uses windows-sys 0.59. The rest of the tree is 0.61.
     { name = "windows-sys", version = "=0.59.0" },
-    # generator 0.8.13 pulls windows-core 0.100 (Windows), which uses syn 2.
-    # serde_derive and tokio-macros are on syn 3.
+    # zerocopy-derive still uses syn 2. serde_derive and tokio-macros are on syn 3.
     { name = "syn", version = "=2.0.119" },
-    # windows-sys 0.61 uses windows-link 0.2; windows-core 0.100 uses 0.100.
+    # windows-sys 0.61 uses windows-link 0.2; generator 0.8.17 and tokio 1.55 use 0.101.
     { name = "windows-link", version = "=0.2.1" },
 ]
 

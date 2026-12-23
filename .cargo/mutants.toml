@@ -16,5 +16,6 @@ exclude_re = [
   'replace && with \|\|',
   'replace \|\| with &&',
 ]
-# The skip attributes compile only with this feature. Default node builds leave it off.
+# Every workspace member defines this no-op feature so the nightly
+# `--features mutants` workspace invocation resolves.
 features = ["mutants"]

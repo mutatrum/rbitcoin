@@ -168,47 +168,6 @@ pub fn blockhash_by_height(
     }
 }
 
-#[cfg(debug_assertions)]
-type RestHook = Box<dyn FnOnce(&RpcContext)>;
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static BEFORE_REST_HEADER_CONTINUE: std::cell::RefCell<Option<RestHook>> =
-        const { std::cell::RefCell::new(None) };
-    static BEFORE_REST_HEADERS_ENCODE: std::cell::RefCell<Option<RestHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` once in the next `rest::headers` on this thread before reading the
-/// second header in the batch.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn before_next_rest_header_continue(f: impl FnOnce(&RpcContext) + 'static) {
-    BEFORE_REST_HEADER_CONTINUE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-
-/// Run `f` once in the next `rest::headers` on this thread after collecting
-/// the linked header batch and before encoding the reply.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn before_next_rest_headers_encode(f: impl FnOnce(&RpcContext) + 'static) {
-    BEFORE_REST_HEADERS_ENCODE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-
-#[cfg(debug_assertions)]
-fn fire_before_rest_header_continue(ctx: &RpcContext) {
-    if let Some(f) = BEFORE_REST_HEADER_CONTINUE.with(|slot| slot.borrow_mut().take()) {
-        f(ctx);
-    }
-}
-
-#[cfg(debug_assertions)]
-fn fire_before_rest_headers_encode(ctx: &RpcContext) {
-    if let Some(f) = BEFORE_REST_HEADERS_ENCODE.with(|slot| slot.borrow_mut().take()) {
-        f(ctx);
-    }
-}
-
 fn rest_internal_err(e: impl std::fmt::Display) -> RestReply {
     err(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -236,16 +195,14 @@ fn parse_headers_request(rest: &str) -> Result<(u32, [u8; 32], &str), RestReply>
 }
 
 struct CollectedHeader {
-    height: Height,
-    fk: rbitcoin_primitives::Fk,
+    view: rbitcoin_query::ChainView,
     rec: rbitcoin_store::HeaderRecord,
     hdr: bitcoin::block::Header,
 }
 
 fn collect_chained_headers(
     ctx: &RpcContext,
-    start_height: Height,
-    first_fk: rbitcoin_primitives::Fk,
+    start_view: rbitcoin_query::ChainView,
     first_rec: rbitcoin_store::HeaderRecord,
     count: u32,
 ) -> Result<Vec<CollectedHeader>, RestReply> {
@@ -253,18 +210,18 @@ fn collect_chained_headers(
         .query
         .wire_header_from_record(&first_rec)
         .map_err(rest_internal_err)?;
-    let mut prev_fk = first_fk;
-    let mut prev_hash = first_rec.hash;
+    let mut prev_fk = start_view.header_fk;
+    let mut prev_hash = start_view.hash;
+    let start_height = start_view.height;
     let mut out = vec![CollectedHeader {
-        height: start_height,
-        fk: first_fk,
+        view: start_view,
         rec: first_rec,
         hdr: first_hdr,
     }];
     for offset in 1..count {
         #[cfg(debug_assertions)]
         if offset == 1 {
-            fire_before_rest_header_continue(ctx);
+            super::chain::fire_chain_view_hook(ctx, super::chain::ChainViewHookPoint::BeforeRead);
         }
         let Some(h) = start_height.0.checked_add(offset) else {
             break;
@@ -286,8 +243,11 @@ fn collect_chained_headers(
         prev_fk = fk;
         prev_hash = rec.hash;
         out.push(CollectedHeader {
-            height: Height(h),
-            fk,
+            view: rbitcoin_query::ChainView {
+                height: Height(h),
+                hash: rec.hash,
+                header_fk: fk,
+            },
             rec,
             hdr,
         });
@@ -295,51 +255,23 @@ fn collect_chained_headers(
     Ok(out)
 }
 
-#[derive(Clone, Copy)]
-struct ActiveBatchTail {
-    tip: u32,
-    next_after_last: Option<[u8; 32]>,
-}
-
-fn batch_active_tail(
-    ctx: &RpcContext,
-    last: &CollectedHeader,
-) -> Result<Option<ActiveBatchTail>, RestReply> {
-    let slots = ctx
-        .query
-        .slots_around(last.height)
-        .map_err(rest_internal_err)?;
-    let child_matches = slots
-        .next
-        .as_ref()
-        .is_none_or(|next| next.prev_fk == last.fk);
-    if slots.at != Some(last.fk) || !child_matches {
-        return Ok(None);
-    }
-    let tip = slots.tip.map_or(0, |h| h.0);
-    Ok(Some(ActiveBatchTail {
-        tip,
-        next_after_last: slots.next.map(|next| next.hash),
-    }))
-}
-
 fn rest_header_link_state(
     headers: &[CollectedHeader],
     idx: usize,
-    active: Option<ActiveBatchTail>,
+    active: Option<super::chain::ActiveViewTail>,
 ) -> (i64, Option<String>) {
     let Some(tail) = active else {
         return (-1, None);
     };
     let confirmations = i64::from(
         tail.tip
-            .saturating_sub(headers[idx].height.0)
+            .saturating_sub(headers[idx].view.height.0)
             .saturating_add(1),
     );
     let next = headers
         .get(idx + 1)
-        .map(|h| h.rec.hash)
-        .or(tail.next_after_last)
+        .map(|h| h.view.hash)
+        .or(tail.next_hash)
         .map(|h| hash_hex_display(&h));
     (confirmations, next)
 }
@@ -351,10 +283,12 @@ fn encode_rest_headers_json(
     let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
         return Ok(json_body(json!([])));
     };
-    let mut work = work_through_height(ctx, first.height);
-    let active = batch_active_tail(ctx, last)?;
+    let mut work = work_through_height(ctx, first.view.height);
+    let active = ctx
+        .confirm_active_view(&last.view)
+        .map_err(rest_internal_err)?;
     if active.is_none() {
-        work = header_base_work(ctx, first.height, first.fk, &first.rec)?;
+        work = header_base_work(ctx, &first.view, &first.rec)?;
     }
     let mut items = Vec::with_capacity(headers.len());
     for (idx, item) in headers.iter().enumerate() {
@@ -369,8 +303,8 @@ fn encode_rest_headers_json(
             ctx,
             &item.rec,
             HeaderJsonFields {
-                header_fk: item.fk,
-                height: item.height,
+                header_fk: item.view.header_fk,
+                height: item.view.height,
                 prev_hash: prev.as_deref(),
                 chainwork: &chainwork,
                 confirmations,
@@ -386,8 +320,6 @@ fn encode_rest_headers(
     fmt: RestFmt,
     headers: &[CollectedHeader],
 ) -> Result<RestReply, RestReply> {
-    #[cfg(debug_assertions)]
-    fire_before_rest_headers_encode(ctx);
     let Some(wire) = rest_wire(fmt) else {
         return encode_rest_headers_json(ctx, headers);
     };
@@ -414,7 +346,7 @@ pub fn headers(ctx: &RpcContext, fmt: RestFmt, rest: &str) -> Result<RestReply, 
                 &format!("Invalid hash: {hash}"),
             )
         })?;
-    let chain = collect_chained_headers(ctx, view.height, view.header_fk, first_rec, count)?;
+    let chain = collect_chained_headers(ctx, view, first_rec, count)?;
     encode_rest_headers(ctx, fmt, &chain)
 }
 

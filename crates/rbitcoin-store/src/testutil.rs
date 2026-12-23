@@ -245,6 +245,16 @@ pub fn create_tiny_with_head_bits(dir: &Path, bits: u32) -> Store {
         .expect("create tiny store")
 }
 
+/// Tiny store at `dir` with a custom spend-delta [`crate::spend_delta::Policy`],
+/// letting tests exercise segment rotation and folding without writing tens of
+/// MiB of full pages.
+pub fn create_tiny_with_spend_policy(dir: &Path, policy: crate::spend_delta::Policy) -> Store {
+    let layout = crate::StoreLayout::tiny(dir.to_path_buf());
+    let head = crate::address_head::default_layout(layout.head_scale);
+    Store::create_layout_with_head_and_spend_policy(layout, head, policy)
+        .expect("create tiny store")
+}
+
 /// Zero the slot pages of every unsealed `tx.head` segment under `root`,
 /// keeping each file's length, its trailing layout footer, and the synced
 /// `meta`. A power loss leaves this when `meta` was synced after an insert

@@ -7,14 +7,10 @@ use bitcoin::consensus::deserialize;
 use bitcoin::{block::Header as BlockHeader, Amount, Block, ScriptBuf, TxOut};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
-use rbitcoin_rpc::blockstats::before_next_blockstats_compute;
 use rbitcoin_rpc::methods::chain::{
-    after_next_gettxout_fk_lookup, before_next_getblock_finish, before_next_utxo_batch_continue,
+    during_next_chain_view, on_next_chain_view, ChainViewHookPoint,
 };
-use rbitcoin_rpc::methods::rest::{
-    before_next_rest_header_continue, before_next_rest_headers_encode, dispatch_rest,
-    serialize_rest_filter, MEMPOOL_HEIGHT,
-};
+use rbitcoin_rpc::methods::rest::{dispatch_rest, serialize_rest_filter, MEMPOOL_HEIGHT};
 use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL, ERR_MISC};
 use rbitcoin_store::TxStatRow;
 use serde_json::json;
@@ -36,6 +32,14 @@ fn mine_one(ctx: &RpcContext, descriptor: &str) -> String {
 fn replace_tip(ctx: &RpcContext, old_tip: &str, descriptor: &str) -> String {
     dispatch(ctx, "invalidateblock", vec![json!(old_tip)]).unwrap();
     mine_one(ctx, descriptor)
+}
+
+fn replace_tip_after_hash_lookup(ctx: &RpcContext, target: &str, descriptor: String) {
+    let target = target.to_string();
+    let ctx_reorg = ctx_shared(ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, &descriptor);
+    });
 }
 
 #[test]
@@ -80,12 +84,7 @@ fn rest_blockfilter_does_not_stamp_replacement_filter_on_reorg_and_stays_waterma
     // must never serve B's filter or stamp A's hash onto B's filter.
     let mut last_stale = String::new();
     for (idx, ext) in ["json", "bin", "hex"].into_iter().enumerate() {
-        let replace_desc = format!("raw({})", 52 + idx);
-        let target = active_a.clone();
-        let ctx_reorg = ctx_shared(&ctx);
-        after_next_height_of_hash_hit(move |_| {
-            let _ = replace_tip(&ctx_reorg, &target, &replace_desc);
-        });
+        replace_tip_after_hash_lookup(&ctx, &active_a, format!("raw({})", 52 + idx));
         let reply = dispatch_rest(
             &ctx,
             &format!("/rest/blockfilter/basic/{active_a}.{ext}"),
@@ -172,11 +171,7 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     // Verbose getblockheader across a reorg right after height_of_hash.
     let hash_a = mine_one(&ctx, "raw(51)");
     let before_a = dispatch(&ctx, "getblockheader", vec![json!(hash_a), json!(true)]).unwrap();
-    let target = hash_a.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a, "raw(52)".into());
     let after_a = dispatch(&ctx, "getblockheader", vec![json!(hash_a), json!(true)]).unwrap();
     assert_eq!(after_a["hash"], json!(hash_a), "{after_a}");
     assert_eq!(after_a["confirmations"], json!(-1), "{after_a}");
@@ -191,11 +186,7 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     // Non-verbose getblockheader across a reorg right after height_of_hash.
     let hash_a2 = mine_one(&ctx, "raw(53)");
     let before_hex = dispatch(&ctx, "getblockheader", vec![json!(hash_a2), json!(false)]).unwrap();
-    let target = hash_a2.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a2, "raw(54)".into());
     let after_hex = dispatch(&ctx, "getblockheader", vec![json!(hash_a2), json!(false)]).unwrap();
     assert_eq!(
         after_hex, before_hex,
@@ -204,7 +195,7 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
 
     // Late tip advance before ActiveAt::finish updates confirmations and nextblockhash.
     let hash_c = mine_one(&ctx, "raw(55)");
-    before_next_getblock_finish(|ctx: &RpcContext| {
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
         let _ = mine_one(ctx, "raw(56)");
     });
     let hdr_c = dispatch(&ctx, "getblockheader", vec![json!(hash_c), json!(true)]).unwrap();
@@ -216,9 +207,12 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     // Late reorg before ActiveAt::finish falls back cleanly to the off-chain header.
     let hash_d = mine_one(&ctx, "raw(57)");
     let target = hash_d.clone();
-    before_next_getblock_finish(move |ctx: &RpcContext| {
-        let _ = replace_tip(ctx, &target, "raw(58)");
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, "raw(58)");
+        },
+    );
     let hdr_d = dispatch(&ctx, "getblockheader", vec![json!(hash_d), json!(true)]).unwrap();
     assert_eq!(hdr_d["hash"], json!(hash_d), "{hdr_d}");
     assert_eq!(hdr_d["confirmations"], json!(-1), "{hdr_d}");
@@ -226,7 +220,9 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
 
     // Unreadable slots_around at ActiveAt::finish is -32603, not a disconnected header.
     let tip = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
-    before_next_getblock_finish(|ctx: &RpcContext| ctx.query.fail_next_header_read_cancelled());
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
+        ctx.query.fail_next_header_read_cancelled()
+    });
     let err = dispatch(&ctx, "getblockheader", vec![tip, json!(true)])
         .expect_err("unreadable tip sample must fail getblockheader");
     assert_eq!(err["code"], ERR_INTERNAL, "{err}");
@@ -240,11 +236,7 @@ fn rest_block_serves_requested_hash_across_reorg_and_stale_lookup() {
 
     // `.bin` across a mid-call reorg right after height_of_hash.
     let hash_a = mine_one(&ctx, "raw(51)");
-    let target = hash_a.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a, "raw(52)".into());
     let bin = dispatch_rest(&ctx, &format!("/rest/block/{hash_a}.bin"), "", &[]);
     assert_eq!(bin.status, StatusCode::OK);
     let blk_a: Block = deserialize(&bin.body).expect("decode .bin block");
@@ -256,11 +248,7 @@ fn rest_block_serves_requested_hash_across_reorg_and_stale_lookup() {
 
     // `.hex` across a mid-call reorg right after height_of_hash.
     let hash_a2 = mine_one(&ctx, "raw(53)");
-    let target = hash_a2.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a2, "raw(54)".into());
     let (st, hex_body) = rest_text(&ctx, &format!("/rest/block/{hash_a2}.hex"), "");
     assert_eq!(st, StatusCode::OK, "{hex_body}");
     let blk_a2: Block =
@@ -273,11 +261,7 @@ fn rest_block_serves_requested_hash_across_reorg_and_stale_lookup() {
 
     // `.json` and `/rest/block/notxdetails/` are already pinned via getblock.
     let hash_a3 = mine_one(&ctx, "raw(55)");
-    let target = hash_a3.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(56)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a3, "raw(56)".into());
     let (st, json_body) = rest_text(&ctx, &format!("/rest/block/{hash_a3}.json"), "");
     assert_eq!(st, StatusCode::OK, "{json_body}");
     let v: serde_json::Value = serde_json::from_str(&json_body).unwrap();
@@ -317,12 +301,7 @@ fn rest_headers_pins_start_hash_and_chains_prev_blockhash_across_reorgs() {
     // Case 1: reorg replaces start block right after height_of_hash -> 400 Invalid hash.
     for (idx, ext) in ["bin", "hex", "json"].into_iter().enumerate() {
         let start_a = mine_one(&ctx, &format!("raw({})", 51 + idx * 2));
-        let replace_desc = format!("raw({})", 52 + idx * 2);
-        let target = start_a.clone();
-        let ctx_reorg = ctx_shared(&ctx);
-        after_next_height_of_hash_hit(move |_| {
-            let _ = replace_tip(&ctx_reorg, &target, &replace_desc);
-        });
+        replace_tip_after_hash_lookup(&ctx, &start_a, format!("raw({})", 52 + idx * 2));
         let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{start_a}.{ext}"), "");
         assert_eq!(
             st,
@@ -340,7 +319,7 @@ fn rest_headers_pins_start_hash_and_chains_prev_blockhash_across_reorgs() {
         let b1_desc = format!("raw({})", 63 + idx * 4);
         let b2_desc = format!("raw({})", 64 + idx * 4);
         let target = a1.clone();
-        before_next_rest_header_continue(move |ctx: &RpcContext| {
+        on_next_chain_view(ChainViewHookPoint::BeforeRead, move |ctx: &RpcContext| {
             dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
             let _ = mine_one(ctx, &b1_desc);
             let _ = mine_one(ctx, &b2_desc);
@@ -410,9 +389,12 @@ fn rest_headers_json_does_not_mix_branches_on_reorg_after_collect() {
     let a1 = mine_one(&ctx, "raw(51)");
     let a2 = mine_one(&ctx, "raw(52)");
     let target = a2.clone();
-    before_next_rest_headers_encode(move |ctx: &RpcContext| {
-        let _ = replace_tip(ctx, &target, "raw(53)");
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, "raw(53)");
+        },
+    );
     let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{a1}.json"), "");
     assert_eq!(st, StatusCode::OK, "{body}");
     let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
@@ -442,11 +424,14 @@ fn rest_headers_json_does_not_mix_branches_on_reorg_after_collect() {
         ["chainwork"]
         .clone();
     let target = c1.clone();
-    before_next_rest_headers_encode(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        let _ = mine_one(ctx, "raw(56)");
-        let _ = mine_one(ctx, "raw(57)");
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            let _ = mine_one(ctx, "raw(56)");
+            let _ = mine_one(ctx, "raw(57)");
+        },
+    );
     let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{c1}.json"), "");
     assert_eq!(st, StatusCode::OK, "{body}");
     let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
@@ -519,8 +504,11 @@ fn assert_blockstats_changed_err(err: serde_json::Value, label: &str) {
 fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
     let parent_sat = generated_coinbase_value(&ctx, 1);
-    let (spend_hex, _) =
-        mature_coinbase_spend(&ctx, parent_sat - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend_hex, _) = mature_coinbase_spend(
+        &ctx,
+        parent_sat - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     dispatch(&ctx, "sendrawtransaction", vec![json!(spend_hex)]).unwrap();
     let hash_a = mine_one(&ctx, "raw(51)");
     let height = dispatch(&ctx, "getblockcount", vec![])
@@ -537,11 +525,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
     assert_eq!(stable_by_hash["totalfee"], json!(1_500));
 
     // Case 1: by-hash, stamped path, reorg right after parse_hash_or_height.
-    let target = hash_a.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a, "raw(52)".into());
     let err = dispatch(&ctx, "getblockstats", vec![json!(hash_a)])
         .expect_err("by-hash stamped getblockstats must fail on reorg, not return B");
     assert_blockstats_changed_err(err, "by-hash stamped post-lookup");
@@ -553,11 +537,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
         .as_u64()
         .unwrap() as u32;
     unstamp_height(&ctx, height2);
-    let target = hash_a2.clone();
-    let ctx_reorg = ctx_shared(&ctx);
-    after_next_height_of_hash_hit(move |_| {
-        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
-    });
+    replace_tip_after_hash_lookup(&ctx, &hash_a2, "raw(54)".into());
     let err = dispatch(&ctx, "getblockstats", vec![json!(hash_a2)])
         .expect_err("by-hash unstamped getblockstats must fail on reorg, not return B");
     assert_blockstats_changed_err(err, "by-hash unstamped post-lookup");
@@ -576,7 +556,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
             .is_some());
         let target = blk_hash.clone();
         let replace_desc = format!("raw({})", 56 + idx * 2);
-        before_next_blockstats_compute(move |ctx: &RpcContext| {
+        on_next_chain_view(ChainViewHookPoint::BeforeRead, move |ctx: &RpcContext| {
             let _ = replace_tip(ctx, &target, &replace_desc);
         });
         let arg = if by_hash {
@@ -598,7 +578,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
             &ctx,
             cb_h,
             cb_val - 2_000,
-            ScriptBuf::from_bytes(vec![0x51]),
+            rbitcoin_consensus::testutil::op_true_script(),
         );
         dispatch(&ctx, "sendrawtransaction", vec![json!(tx_hex)]).unwrap();
         let blk_hash = mine_one(&ctx, &format!("raw({})", 61 + idx * 2));
@@ -609,7 +589,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
         unstamp_height(&ctx, blk_h);
         let target = blk_hash.clone();
         let replace_desc = format!("raw({})", 62 + idx * 2);
-        before_next_blockstats_compute(move |ctx: &RpcContext| {
+        on_next_chain_view(ChainViewHookPoint::BeforeRead, move |ctx: &RpcContext| {
             // Reorg to a coinbase-only replacement block (1 tx vs 2 txs).
             dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
             let _ = dispatch(ctx, "generateblock", vec![json!(replace_desc), json!([])]).unwrap();
@@ -679,7 +659,7 @@ fn coinbase_spend_with_op_return(ctx: &RpcContext, height: u32) -> (String, Stri
         ctx,
         height,
         parent_sat - 2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     tx.output.push(TxOut {
         value: Amount::ZERO,
@@ -696,9 +676,12 @@ fn assert_gettxout_orphaned_coinbase_reorg(ctx: &RpcContext) {
         let cb_a = block_coinbase_txid(ctx, &hash_a);
         let replace_desc = format!("raw({})", 52 + idx * 2);
         let target = hash_a.clone();
-        after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
-            let _ = replace_tip(ctx, &target, &replace_desc);
-        });
+        on_next_chain_view(
+            ChainViewHookPoint::BeforeRecheck,
+            move |ctx: &RpcContext| {
+                let _ = replace_tip(ctx, &target, &replace_desc);
+            },
+        );
         let got = dispatch(
             ctx,
             "gettxout",
@@ -724,10 +707,13 @@ fn assert_gettxout_non_coinbase_reorg(ctx: &RpcContext) -> String {
         .unwrap()
         .to_string();
     let target = hash_a.clone();
-    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        dispatch(ctx, "generateblock", vec![json!("raw(56)"), json!([])]).unwrap();
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            dispatch(ctx, "generateblock", vec![json!("raw(56)"), json!([])]).unwrap();
+        },
+    );
     let off_chain = dispatch(ctx, "gettxout", vec![json!(txid), json!(0), json!(false)]).unwrap();
     assert!(
         off_chain.is_null(),
@@ -744,10 +730,13 @@ fn assert_gettxout_non_coinbase_reorg(ctx: &RpcContext) -> String {
 
     let hash_a2 = mine_one(ctx, "raw(57)");
     let target = hash_a2.clone();
-    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        dispatch(ctx, "generateblock", vec![json!("raw(58)"), json!([])]).unwrap();
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            dispatch(ctx, "generateblock", vec![json!("raw(58)"), json!([])]).unwrap();
+        },
+    );
     let reorged_mem = dispatch(ctx, "gettxout", vec![json!(txid), json!(0), json!(true)]).unwrap();
     assert_eq!(
         reorged_mem["confirmations"],
@@ -766,10 +755,14 @@ fn assert_gettxout_non_coinbase_reorg(ctx: &RpcContext) -> String {
 fn assert_gettxout_mempool_spend_and_restore(ctx: &RpcContext) -> (String, String, String) {
     let cb2_txid = height_coinbase_txid(ctx, 2);
     let cb2_val = generated_coinbase_value(ctx, 2);
-    let (spend2_hex, _) =
-        spend_generated_coinbase(ctx, 2, cb2_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend2_hex, _) = spend_generated_coinbase(
+        ctx,
+        2,
+        cb2_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     dispatch(ctx, "sendrawtransaction", vec![json!(spend2_hex)]).unwrap();
-    after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
         let _ = mine_one(ctx, "raw(59)");
     });
     let spent_mid = dispatch(
@@ -786,10 +779,13 @@ fn assert_gettxout_mempool_spend_and_restore(ctx: &RpcContext) -> (String, Strin
     let hash_c = mine_one(ctx, "raw(60)");
     let cb_c = block_coinbase_txid(ctx, &hash_c);
     let target = hash_c.clone();
-    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        dispatch(ctx, "reconsiderblock", vec![json!(target)]).unwrap();
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            dispatch(ctx, "reconsiderblock", vec![json!(target)]).unwrap();
+        },
+    );
     let restored = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0), json!(false)]).unwrap();
     assert_eq!(restored["bestblock"], json!(hash_c), "{restored}");
     assert_eq!(restored["confirmations"], json!(1), "{restored}");
@@ -825,8 +821,12 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     let mp = &ctx.mempool;
     let cb3_txid = height_coinbase_txid(ctx, 3);
     let cb3_val = generated_coinbase_value(ctx, 3);
-    let (spend3_hex, _) =
-        spend_generated_coinbase(ctx, 3, cb3_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend3_hex, _) = spend_generated_coinbase(
+        ctx,
+        3,
+        cb3_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let waited = std::thread::scope(|scope| {
         let hold = mp.template_hold();
         let reader = scope.spawn(|| {
@@ -851,7 +851,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         "gettxout must wait for template_hold settle before reading coin: {waited}"
     );
 
-    after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
         let _hold = ctx.mempool.template_hold();
     });
     let after_settle_bump = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
@@ -919,6 +919,18 @@ fn assert_gettxout_stable_and_view_guards(
 
     assert_utxo_settle_and_head_lag_guards(ctx, hash_c, cb_c);
 
+    let mut samples = 0u32;
+    during_next_chain_view(move |ctx: &RpcContext, point| {
+        if point == ChainViewHookPoint::BeforeRecheck {
+            samples += 1;
+            let tip = tip_hash_str(ctx);
+            let _ = replace_tip(ctx, &tip, &format!("raw({})", 70 + samples));
+        }
+    });
+    let err = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap_err();
+    assert_eq!(err["code"], json!(ERR_MISC), "{err}");
+    assert_eq!(err["message"], json!("chain view moved"), "{err}");
+
     let (empty_ctx, empty_dir) = ctx_empty();
     assert!(
         dispatch(&empty_ctx, "gettxout", vec![json!(cb_c), json!(0)])
@@ -951,21 +963,28 @@ fn rest_getutxos_json(ctx: &RpcContext, path: &str) -> serde_json::Value {
 fn assert_rest_getutxos_reorg_cases(ctx: &RpcContext) {
     let cb1_txid = height_coinbase_txid(ctx, 1);
     let cb1_val = generated_coinbase_value(ctx, 1);
-    let (spend1_hex, _) =
-        spend_generated_coinbase(ctx, 1, cb1_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend1_hex, _) = spend_generated_coinbase(
+        ctx,
+        1,
+        cb1_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let hash_a = mine_one(ctx, "raw(51)");
     let height_a = tip_height_u32(ctx);
     let cb_a = block_coinbase_txid(ctx, &hash_a);
     let target = hash_a.clone();
-    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        dispatch(
-            ctx,
-            "generateblock",
-            vec![json!("raw(52)"), json!([spend1_hex])],
-        )
-        .unwrap();
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            dispatch(
+                ctx,
+                "generateblock",
+                vec![json!("raw(52)"), json!([spend1_hex])],
+            )
+            .unwrap();
+        },
+    );
     let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb_a}-0/{cb1_txid}-0.json"));
     assert_eq!(got["chainHeight"], json!(height_a), "{got}");
     assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
@@ -977,9 +996,12 @@ fn assert_rest_getutxos_reorg_cases(ctx: &RpcContext) {
     let height_a2 = tip_height_u32(ctx);
     let cb_a2 = block_coinbase_txid(ctx, &hash_a2);
     let target = hash_a2.clone();
-    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
-        let _ = replace_tip(ctx, &target, "raw(54)");
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, "raw(54)");
+        },
+    );
     let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb2_txid}-0/{cb_a2}-0.json"));
     assert_eq!(got["chainHeight"], json!(height_a2), "{got}");
     assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
@@ -1001,7 +1023,7 @@ fn assert_rest_getutxos_tip_advance_cases(ctx: &RpcContext) -> (u32, String, Str
         .to_string();
     let height_d = tip_height_u32(ctx);
     let cb_d = block_coinbase_txid(ctx, &hash_d);
-    before_next_utxo_batch_continue(|ctx: &RpcContext| {
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
         let _ = mine_one(ctx, "raw(56)");
         let _ = mine_one(ctx, "raw(57)");
     });
@@ -1018,16 +1040,23 @@ fn assert_rest_getutxos_tip_advance_cases(ctx: &RpcContext) -> (u32, String, Str
 
     let cb4_txid = height_coinbase_txid(ctx, 4);
     let cb4_val = generated_coinbase_value(ctx, 4);
-    let (spend4_hex, _) =
-        spend_generated_coinbase(ctx, 4, cb4_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
-    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
-        dispatch(
-            ctx,
-            "generateblock",
-            vec![json!("raw(58)"), json!([spend4_hex])],
-        )
-        .unwrap();
-    });
+    let (spend4_hex, _) = spend_generated_coinbase(
+        ctx,
+        4,
+        cb4_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(
+                ctx,
+                "generateblock",
+                vec![json!("raw(58)"), json!([spend4_hex])],
+            )
+            .unwrap();
+        },
+    );
     let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb_d}-0/{cb4_txid}-0.json"));
     assert_eq!(got["chainHeight"], json!(tip_height_u32(ctx)), "{got}");
     assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
@@ -1044,11 +1073,15 @@ fn assert_rest_getutxos_checkmempool_and_stable(
 ) {
     let cb5_txid = height_coinbase_txid(ctx, 5);
     let cb5_val = generated_coinbase_value(ctx, 5);
-    let (spend5_hex, spend5_tx) =
-        spend_generated_coinbase(ctx, 5, cb5_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend5_hex, spend5_tx) = spend_generated_coinbase(
+        ctx,
+        5,
+        cb5_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let m_txid = spend5_tx.compute_txid().to_string();
     dispatch(ctx, "sendrawtransaction", vec![json!(spend5_hex)]).unwrap();
-    before_next_utxo_batch_continue(|ctx: &RpcContext| {
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
         let _ = mine_one(ctx, "raw(59)");
     });
     let got = rest_getutxos_json(
@@ -1063,8 +1096,12 @@ fn assert_rest_getutxos_checkmempool_and_stable(
     assert_eq!(got["utxos"][1]["height"], json!(mined_h), "{got}");
 
     let cb6_val = generated_coinbase_value(ctx, 6);
-    let (tx6_hex, tx6) =
-        spend_generated_coinbase(ctx, 6, cb6_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (tx6_hex, tx6) = spend_generated_coinbase(
+        ctx,
+        6,
+        cb6_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let tx6_id = tx6.compute_txid().to_string();
     let hash_a6 = dispatch(
         ctx,
@@ -1077,10 +1114,13 @@ fn assert_rest_getutxos_checkmempool_and_stable(
         .to_string();
     let cb_a6 = block_coinbase_txid(ctx, &hash_a6);
     let target = hash_a6.clone();
-    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
-        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
-        dispatch(ctx, "generateblock", vec![json!("raw(61)"), json!([])]).unwrap();
-    });
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            dispatch(ctx, "generateblock", vec![json!("raw(61)"), json!([])]).unwrap();
+        },
+    );
     let got = rest_getutxos_json(
         ctx,
         &format!("/rest/getutxos/checkmempool/{tx6_id}-0/{cb_a6}-0.json"),

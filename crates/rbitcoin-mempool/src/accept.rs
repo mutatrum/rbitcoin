@@ -2,9 +2,10 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    MAX_BLOCK_SIGOPS_COST,
 };
-use crate::orphanage::{OrphanSnapshot, Orphanage};
+use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
 use crate::packed::VinAux;
 use crate::sequence::{PoolSequence, Removal, RemovalReason, RemovedRows};
 use crate::store::Mempool;
@@ -298,11 +299,22 @@ impl AcceptError {
 
 impl std::error::Error for AcceptError {}
 
-/// Side effects of a recordable accept failure (recent-invalid / extra-compact).
+/// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptFailureRecord {
     Invalid(Txid),
     Extra,
+}
+
+/// Outcome of [`ActiveMempool::package_clears_floor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageFloorCheck {
+    Clears,
+    BelowFloor,
+    /// Outputs exceed inputs on the parent or child.
+    NegativeFee,
+    /// At least one prevout of the parent or child did not resolve.
+    MissingPrevout(OutPoint),
 }
 
 impl From<MempoolError> for AcceptError {
@@ -561,6 +573,24 @@ pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), A
 /// replacement may conflict with.
 pub const MAX_REPLACEMENT_CANDIDATES: usize = 100;
 
+/// Source for an incoming transaction's `prioritisetransaction` delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingDelta {
+    /// Read from the caller's priority-map snapshot at prepare and again at final check.
+    FromSnapshot,
+    /// Caller-supplied fixed delta (e.g. `0` on reorg re-admit).
+    Fixed(i64),
+}
+
+impl IncomingDelta {
+    fn resolve(self, txid: Txid, deltas: &std::collections::HashMap<Txid, i64>) -> i64 {
+        match self {
+            Self::FromSnapshot => deltas.get(&txid).copied().unwrap_or(0),
+            Self::Fixed(d) => d,
+        }
+    }
+}
+
 /// Knobs for [`ActiveMempool::prepare_admit`]. One argument so the admit
 /// helper stays within the argument cap.
 #[doc(hidden)]
@@ -588,6 +618,7 @@ pub struct PreparedAdmit {
     pub fee_sat: u64,
     /// `prioritisetransaction` delta applied at prepare (min-relay / RBF).
     pub fee_delta: i64,
+    incoming_delta: IncomingDelta,
     pub weight: u64,
     /// Full BIP16 + BIP141 sigop cost (Core ATMP `GetTransactionSigOpCost`).
     pub sigop_cost: u64,
@@ -608,6 +639,8 @@ pub struct PreparedAdmit {
     pub keep_mark: bool,
     /// Trusted-session flag captured at prepare for [`Self::recheck_structural`].
     waive: bool,
+    /// Caller's relay-floor override from [`PrepareOpts::min_relay`].
+    min_relay: Option<u64>,
     /// Whether a second child of a version-3 parent may evict the first
     /// (BIP 431 sibling eviction). Off unless the admit turns it on.
     pub sibling_eviction: SiblingEviction,
@@ -789,6 +822,40 @@ pub struct IngestedLive {
     pub trust_kept: HashSet<Txid>,
 }
 
+/// An accept that compacts the pool first holds the pool write lock for the
+/// whole compaction, and reads wait on it. One this slow logs at info
+/// ([`slow_accept_compact_line`]).
+#[doc(hidden)]
+pub const SLOW_ACCEPT_COMPACT_LOG: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The info line for a compaction an accept ran, `None` under
+/// [`SLOW_ACCEPT_COMPACT_LOG`]. `live` is the pool size after it, `rebuilt`
+/// whether it fell back to reloading the graph from disk.
+#[doc(hidden)]
+pub fn slow_accept_compact_line(wall_ns: u64, live: usize, rebuilt: bool) -> Option<String> {
+    if wall_ns < SLOW_ACCEPT_COMPACT_LOG.as_nanos() as u64 {
+        return None;
+    }
+    Some(format!(
+        "mempool: slow compact on accept ms={} live={live} rebuilt={rebuilt}",
+        wall_ns / 1_000_000
+    ))
+}
+
+/// Compactions a pool ran since open, and their summed wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CompactStats {
+    /// Calls to [`ActiveMempool::compact`], including failed ones.
+    pub runs: u64,
+    /// Runs that reloaded the graph from disk instead of renumbering its
+    /// slots: the store compaction failed, or its live rows were not the
+    /// graph's entries.
+    pub rebuilds: u64,
+    /// Wall time of those calls, in nanoseconds.
+    pub wall_ns: u64,
+}
+
 /// Mempool with RAM TxGraph layered on durable store.
 pub struct ActiveMempool {
     pub store: Mempool,
@@ -805,9 +872,6 @@ pub struct ActiveMempool {
     /// Stage µs for the most recent top-level [`Self::accept_tx`] / package member
     /// (includes nested orphan promote for that accept). Sampled by MempoolHub.
     pub last_accept_stages: AcceptStageUs,
-    /// Overlay from `-limitclustercount` / `-limitclustersize` (re-applied after compact).
-    pub cluster_count_overlay: Option<u32>,
-    pub cluster_size_kvb_overlay: Option<u32>,
     /// Core `-minrelaytxfee` in sat/kvB (default Libre 100).
     pub min_relay_sat_kvb: u64,
     /// Highest evicted chunk feerate (sat/kvB). Decays toward min relay when not full.
@@ -816,7 +880,7 @@ pub struct ActiveMempool {
     pub rolling_updated_ms: u64,
     /// Txids recently rejected as invalid (not policy-reconsiderable).
     pub recent_invalid: HashSet<Txid>,
-    /// Recent rejects / RBF replacements for compact fill and 1p1c.
+    /// Recent rejected or removed txs for BIP152 compact block fill.
     pub extra_compact: VecDeque<(Txid, Transaction)>,
     /// Sum of each body's BIP144 length (`Transaction::total_size`).
     pub extra_compact_bytes: usize,
@@ -846,6 +910,7 @@ pub struct ActiveMempool {
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
     sequence: PoolSequence,
+    compact_stats: CompactStats,
 }
 
 impl ActiveMempool {
@@ -958,12 +1023,6 @@ impl ActiveMempool {
 
     /// Overlay Core `-limitclustercount` / `-limitclustersize`.
     pub fn set_cluster_limits(&mut self, count: Option<u32>, size_kvb: Option<u32>) {
-        if count.is_some() {
-            self.cluster_count_overlay = count;
-        }
-        if size_kvb.is_some() {
-            self.cluster_size_kvb_overlay = size_kvb;
-        }
         self.graph.set_cluster_limits(count, size_kvb);
     }
 
@@ -1043,7 +1102,7 @@ impl ActiveMempool {
             store.abandon_live()?;
         }
         let loaded = store.load_live_txs()?;
-        let ingested = Self::ingest_loaded(loaded, |_| (0, 0));
+        let ingested = Self::ingest_loaded(loaded, |_| (0, 0), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
         Ok(Self {
             store,
@@ -1053,8 +1112,6 @@ impl ActiveMempool {
             max_weight,
             orphanage: Orphanage::new(),
             last_accept_stages: AcceptStageUs::default(),
-            cluster_count_overlay: None,
-            cluster_size_kvb_overlay: None,
             min_relay_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_min_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_updated_ms: unix_ms(),
@@ -1071,6 +1128,7 @@ impl ActiveMempool {
             enforce_bip54: false,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
+            compact_stats: CompactStats::default(),
         })
     }
 
@@ -1207,29 +1265,102 @@ impl ActiveMempool {
         self.store.persist_due()
     }
 
-    /// Compact durable storage (drop DEAD holes) and rebuild RAM graph.
+    /// Compactions since open. A strip or an accept that compacts holds the
+    /// pool write lock for that time.
+    #[doc(hidden)]
+    pub fn compact_stats(&self) -> CompactStats {
+        self.compact_stats
+    }
+
+    /// Compact durable storage (drop DEAD holes) and point the graph at the
+    /// packed slots.
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
+        let started = Instant::now();
+        let compacted = self.compact_and_remap();
+        self.compact_stats.runs += 1;
+        let wall = started.elapsed();
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        let wall = wall + self.store.testing_compact_stretch();
+        self.compact_stats.wall_ns = self
+            .compact_stats
+            .wall_ns
+            .saturating_add(wall.as_nanos() as u64);
+        compacted
+    }
+
+    fn compact_and_remap(&mut self) -> Result<(u32, usize), MempoolError> {
         let compacted = self.store.compact();
-        // The store adopts its packed images before the last fallible steps
-        // (reopen and meta). Rebuild from the slots it now reports on either
-        // outcome; an earlier failure reloads the unchanged image. Returning
-        // with the old graph and packed store would let a later removal mark
-        // the wrong slot.
-        let loaded = self.store.load_live_txs()?;
+        // Packing moves rows, it does not change them: the graph keeps every
+        // entry, edge and body, and only the slot numbers change.
+        let remapped = match &compacted {
+            Ok((packed, _)) => self.remap_slots(*packed),
+            Err(e) => Err(format!("store compaction failed: {e}")),
+        };
+        if let Err(reason) = remapped {
+            rbitcoin_log::warn!("mempool: compact rebuilds the pool graph from disk: {reason}");
+            self.compact_stats.rebuilds += 1;
+            let retired = self.rebuild_from_store()?;
+            // The installed slot table still holds a retired row LIVE: a
+            // compact that reports success has published its death.
+            if retired && compacted.is_ok() {
+                self.store.sync_deaths()?;
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_graph_names_its_slots();
+        // A retired duplicate leaves fewer live rows than the store packed.
+        compacted.map(|(_, body_len)| (self.store.live_count(), body_len))
+    }
+
+    /// Give each graph entry the slot its row packed into. The store packed
+    /// its `packed` live rows into slots `0..packed`. `Err` names how those
+    /// rows differ from the graph; nothing changed then.
+    fn remap_slots(&mut self, packed: u32) -> Result<(), String> {
+        let rows = self.store.live_rows(packed);
+        if rows.len() != self.graph.len() {
+            return Err(format!(
+                "{} live rows, {} graph entries",
+                rows.len(),
+                self.graph.len()
+            ));
+        }
+        let mut seen = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            if !self.graph.contains(&row.txid) {
+                return Err(format!("live row {} is not in the graph", row.txid));
+            }
+            if !seen.insert(row.txid) {
+                return Err(format!("two live rows hold {}", row.txid));
+            }
+        }
+        for row in &rows {
+            #[cfg(all(debug_assertions, feature = "testutil"))]
+            self.store.testing_remap_interrupt(row.slot, rows.len());
+            self.graph.set_slot(&row.txid, row.slot);
+            if row.trust_kept {
+                self.trust_kept.insert(row.txid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reload the graph from the store's live rows. A store compaction that
+    /// failed after it adopted its packed images leaves those slots, an
+    /// earlier failure the unchanged ones; either way the old graph names
+    /// rows the store no longer has where it thinks. `true` when it retired
+    /// a row; the death is queued, not yet on disk.
+    fn rebuild_from_store(&mut self) -> Result<bool, MempoolError> {
+        let mut loaded = self.store.load_live_txs()?;
+        // Of two LIVE rows for one txid the later one loads. Put marked rows
+        // last (a stable sort) so a marked row survives the retirement below
+        // and the trust mark stays on disk.
+        loaded.sort_by_key(|l| l.trust_kept);
         let live = loaded.len() as u32;
+        let rows: Vec<(u32, Txid)> = loaded.iter().map(|l| (l.slot, l.packed.txid)).collect();
         // The same entries in new slots: each keeps the sequence its insert
         // took and its height.
         let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
-        let mut ingested = Self::ingest_loaded(loaded, kept);
-        ingested
-            .graph
-            .set_cluster_limits(self.cluster_count_overlay, self.cluster_size_kvb_overlay);
-        ingested
-            .graph
-            .set_bytes_per_sigop(self.graph.bytes_per_sigop());
-        ingested
-            .graph
-            .set_block_reserved_sigops(self.graph.block_reserved_sigops());
+        let mut ingested = Self::ingest_loaded(loaded, kept, self.graph.empty_like());
         // A rollback puts a dead victim's mark back, then restores victims one
         // at a time. A compact between two restores cannot see that DEAD slot,
         // so keep the pending marks beside the ones rebuilt from LIVE rows.
@@ -1239,17 +1370,44 @@ impl ActiveMempool {
         self.vin_aux = ingested.vin_aux;
         self.trust_kept = ingested.trust_kept;
         self.store.set_live_count(live);
-        compacted
+        // Two LIVE rows for one txid load as one entry. A removal marks only
+        // the entry's slot DEAD, so the other row would reload the tx at the
+        // next open: retire it now.
+        let mut retired = false;
+        for (slot, txid) in rows {
+            if self.graph.get(&txid).is_some_and(|e| e.slot != slot) {
+                self.store.mark_slot_dead(slot)?;
+                retired = true;
+            }
+        }
+        Ok(retired)
+    }
+
+    /// Every graph entry's slot is a LIVE row naming that entry, and the
+    /// store counts as many live rows as the graph holds. A removal marks
+    /// `entry.slot` DEAD, so a wrong slot kills another transaction on disk.
+    #[cfg(debug_assertions)]
+    fn assert_graph_names_its_slots(&self) {
+        for (txid, e) in self.graph.iter() {
+            assert_eq!(
+                self.store.live_txid_at(e.slot),
+                Some(*txid),
+                "graph entry names slot {}",
+                e.slot
+            );
+        }
+        assert_eq!(self.store.live_count() as usize, self.graph.len());
     }
 
     #[doc(hidden)]
     /// `kept` gives each entry the sequence its insert took and its height:
-    /// 0 at open, the live entry's own across a compact.
+    /// 0 at open, the live entry's own across a compact. `graph` is empty and
+    /// already carries the cluster limits and sigop knobs the index ranks on.
     pub fn ingest_loaded(
         loaded: Vec<crate::store::LiveTx>,
         kept: impl Fn(&Txid) -> (u64, u32),
+        mut graph: TxGraph,
     ) -> IngestedLive {
-        let mut graph = TxGraph::new();
         let mut bodies = std::collections::HashMap::new();
         let mut vin_aux = std::collections::HashMap::new();
         let mut items = Vec::with_capacity(loaded.len());
@@ -1466,8 +1624,30 @@ impl ActiveMempool {
         tip: ChainTipCtx,
         opts: PrepareOpts,
     ) -> Result<PreparedAdmit, AcceptError> {
+        let incoming_delta = IncomingDelta::Fixed(opts.fee_delta);
+        self.prepare_admit_with_deltas(
+            tx,
+            utxos,
+            tip,
+            opts,
+            incoming_delta,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// [`Self::prepare_admit`] evaluated against a caller-captured priority
+    /// snapshot `deltas` so incoming and conflict fees use the same map.
+    pub fn prepare_admit_with_deltas(
+        &self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        opts: PrepareOpts,
+        incoming_delta: IncomingDelta,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<PreparedAdmit, AcceptError> {
         let PrepareOpts {
-            fee_delta,
+            fee_delta: _,
             report_orphans,
             min_relay,
             waive,
@@ -1547,10 +1727,11 @@ impl ActiveMempool {
         let sigop_cost = block_fit_sigop_cost(tx, &prevouts, self.graph.block_reserved_sigops())?;
 
         let fee_sat = checked_fee_sat(tx, input_value)?;
+        let fee_delta = incoming_delta.resolve(txid, deltas);
         let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
 
         let floor = self.mempool_min_fee_sat_kvb();
-        let min_relay = min_relay.unwrap_or(floor);
+        let min_relay_floor = min_relay.unwrap_or(floor);
         // The fee rules on raw weight; the fee floor on sigop-adjusted vsize.
         if let PolicyResult::NonStandard(s) =
             policy::check_libre_fees_at(tx, fee_sat, fee_delta, weight, 0)
@@ -1558,7 +1739,7 @@ impl ActiveMempool {
             return Err(AcceptError::Policy(s));
         }
         let adj = sigops_adjusted_weight(weight, sigop_cost, self.graph.bytes_per_sigop());
-        if !policy::meets_min_relay_fee_at(admit_fee, adj, min_relay) {
+        if !policy::meets_min_relay_fee_at(admit_fee, adj, min_relay_floor) {
             return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
                 "mempool min fee"
             } else {
@@ -1574,6 +1755,7 @@ impl ActiveMempool {
             wtxid,
             fee_sat,
             fee_delta,
+            incoming_delta,
             weight,
             sigop_cost,
             prevouts,
@@ -1584,6 +1766,7 @@ impl ActiveMempool {
             trust_structural,
             keep_mark: false,
             waive,
+            min_relay,
             sibling_eviction,
             tested,
             entry_height: tip.height,
@@ -1593,7 +1776,7 @@ impl ActiveMempool {
         // replacement that underpays, or a tx that would overfill its
         // cluster, costs no script verification. The commit runs the same
         // plan again under the write lock.
-        self.plan_after_script(tx, &prep)?;
+        self.plan_after_script(tx, &prep, deltas)?;
         Ok(prep)
     }
 
@@ -1729,10 +1912,23 @@ impl ActiveMempool {
         }
     }
 
-    /// Take orphans waiting on `parent` (hub promote outside the write lock).
-    pub fn take_orphan_children(&mut self, parent: Txid) -> Vec<OrphanSnapshot> {
+    /// Claim orphans waiting on `parent` for in-place promotion (hub promote
+    /// outside the write lock).
+    pub fn claim_orphan_children(&mut self, parent: Txid) -> Vec<OrphanSnapshot> {
         self.orphanage
-            .take_children_of(&parent, |t| self.graph.contains(t))
+            .claim_children_of(&parent, |t| self.graph.contains(t))
+    }
+
+    /// Settle an in-place promotion claim against the live graph.
+    pub fn finish_promote_orphan(
+        &mut self,
+        wtxid: &Wtxid,
+        claim: u64,
+        outcome: PromoteOutcome,
+    ) -> Option<OrphanSnapshot> {
+        let graph = &self.graph;
+        self.orphanage
+            .finish_promote(wtxid, claim, outcome, |t| graph.contains(t))
     }
 
     /// Core `Find1P1CPackage`: erase `peer`'s orphans of `parent` whose txid
@@ -1759,7 +1955,18 @@ impl ActiveMempool {
         tx: Arc<Transaction>,
         prep: PreparedAdmit,
     ) -> Result<AcceptResult, AcceptError> {
-        self.finish_commit(tx, prep, true)
+        self.commit_after_script_with_deltas(tx, prep, &std::collections::HashMap::new())
+    }
+
+    /// [`Self::commit_after_script`] evaluated against a caller-captured
+    /// priority snapshot `deltas`.
+    pub fn commit_after_script_with_deltas(
+        &mut self,
+        tx: Arc<Transaction>,
+        prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<AcceptResult, AcceptError> {
+        self.finish_commit(tx, prep, true, deltas)
     }
 
     /// Insert without trimming. `submitpackage` trims once after every member
@@ -1768,8 +1975,9 @@ impl ActiveMempool {
         &mut self,
         tx: Arc<Transaction>,
         prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
-        self.finish_commit(tx, prep, false)
+        self.finish_commit(tx, prep, false, deltas)
     }
 
     #[doc(hidden)]
@@ -1778,15 +1986,28 @@ impl ActiveMempool {
         body: Arc<Transaction>,
         prep: PreparedAdmit,
         trim: bool,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
         let tx: &Transaction = &body;
         // A full pool reuses the slot its eviction freed but still appends the
         // new payload. Reclaim the dead bytes before this admit appends, while
         // no slot from this commit is live yet.
         if self.store.body_compaction_due()? {
-            let _ = self.maybe_compact()?;
+            let before = self.compact_stats;
+            // A failed compaction may have run the fallback rebuild: log
+            // its time before the error returns.
+            let compacted = self.maybe_compact();
+            let line = slow_accept_compact_line(
+                self.compact_stats.wall_ns - before.wall_ns,
+                self.graph.len(),
+                self.compact_stats.rebuilds > before.rebuilds,
+            );
+            if let Some(line) = line {
+                rbitcoin_log::info!("{line}");
+            }
+            compacted?;
         }
-        let committed = self.insert_after_script(&body, prep, trim);
+        let committed = self.insert_after_script(&body, prep, trim, deltas);
         if let Ok(r) = &committed {
             self.inherit_tentative(r.txid, tx);
         }
@@ -1798,6 +2019,7 @@ impl ActiveMempool {
         body: &Arc<Transaction>,
         prep: PreparedAdmit,
         trim: bool,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
         let tx: &Transaction = body;
         let began = self.sequence.next();
@@ -1805,7 +2027,8 @@ impl ActiveMempool {
         let mut admitted = None;
         self.undone_replacements.clear();
         self.undone_accept_secs.clear();
-        let (conflict_set, fee_sat, adj_weight) = self.plan_after_script(tx, &prep)?;
+        let (conflict_set, fee_sat, modified_fee_sat, adj_weight) =
+            self.plan_after_script(tx, &prep, deltas)?;
         let txid = prep.txid;
         let weight = prep.weight;
 
@@ -1853,7 +2076,8 @@ impl ActiveMempool {
         let _ = self.store.sync_deaths();
 
         self.last_evicted.clear();
-        let mut evicted = match self.ensure_free_slot(Some(txid)) {
+        let mut evicted = match self.ensure_free_slot(trim.then_some((fee_sat, adj_weight, weight)))
+        {
             Ok(evicted) => evicted,
             Err(e) => {
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
@@ -1907,7 +2131,7 @@ impl ActiveMempool {
         self.vin_aux.insert(txid, aux);
 
         if trim {
-            match self.evict_to_budget(Some(txid)) {
+            match self.evict_to_budget() {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -1916,9 +2140,9 @@ impl ActiveMempool {
                 }
             }
         }
-        // A descendant of an evicted parent leaves with that tree.
-        // A lone protected tx stays.
         if trim && !self.graph.contains(&txid) {
+            // Only residents are reported: nobody indexed this tx.
+            evicted.retain(|id| *id != txid);
             self.last_evicted = evicted;
             self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
             return Err(AcceptError::Policy("mempool full"));
@@ -1949,7 +2173,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid,
             fee_sat,
-            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
+            modified_fee_sat,
             weight: adj_weight,
             slot,
             began,
@@ -1968,8 +2192,8 @@ impl ActiveMempool {
     /// `by` unlinked its conflicts from `began` on and then did not commit.
     /// The trust marks go back, so the restore admits them again. Their
     /// `replaced` rows are marked and go as each one is put back. The row
-    /// `by` took if it was `admitted` and then left with an evicted parent
-    /// goes now: it was never accepted.
+    /// `by` took if it was `admitted` and then left in the trim goes now: it
+    /// was never accepted.
     fn abandon_commit(
         &mut self,
         by: Txid,
@@ -2004,11 +2228,23 @@ impl ActiveMempool {
         tx: &Transaction,
         prep: PreparedAdmit,
     ) -> Result<AcceptResult, AcceptError> {
-        let (conflict_set, fee_sat, weight) = self.plan_after_script(tx, &prep)?;
+        self.evaluate_after_script_with_deltas(tx, prep, &std::collections::HashMap::new())
+    }
+
+    /// [`Self::evaluate_after_script`] evaluated against a caller-captured
+    /// priority snapshot `deltas`.
+    pub fn evaluate_after_script_with_deltas(
+        &self,
+        tx: &Transaction,
+        prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<AcceptResult, AcceptError> {
+        let (conflict_set, fee_sat, modified_fee_sat, weight) =
+            self.plan_after_script(tx, &prep, deltas)?;
         Ok(AcceptResult {
             txid: prep.txid,
             fee_sat,
-            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
+            modified_fee_sat,
             weight,
             slot: 0,
             // Nothing was admitted, so no row belongs to this result.
@@ -2170,13 +2406,45 @@ impl ActiveMempool {
         Ok(())
     }
 
-    /// Returns (conflict set, fee, sigop-adjusted weight).
+    /// Re-run the prepare-time fee and dust floors when the final priority
+    /// snapshot gives the incoming transaction a different delta.
+    fn recheck_modified_fee_delta(
+        &self,
+        tx: &Transaction,
+        prep: &PreparedAdmit,
+        fee_sat: u64,
+        fee_delta: i64,
+        admit_fee: u64,
+        weight: u64,
+    ) -> Result<(), AcceptError> {
+        if fee_delta == prep.fee_delta {
+            return Ok(());
+        }
+        if let PolicyResult::NonStandard(s) =
+            policy::check_libre_fees_at(tx, fee_sat, fee_delta, prep.weight, 0)
+        {
+            return Err(AcceptError::Policy(s));
+        }
+        let floor = self.mempool_min_fee_sat_kvb();
+        let min_relay = prep.min_relay.unwrap_or(floor);
+        if !policy::meets_min_relay_fee_at(admit_fee, weight, min_relay) {
+            return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
+                "mempool min fee"
+            } else {
+                "min relay fee"
+            }));
+        }
+        Ok(())
+    }
+
+    /// Returns (conflict set, fee, modified fee, sigop-adjusted weight).
     #[doc(hidden)]
     pub fn plan_after_script(
         &self,
         tx: &Transaction,
         prep: &PreparedAdmit,
-    ) -> Result<(BTreeSet<Txid>, u64, u64), AcceptError> {
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(BTreeSet<Txid>, u64, u64, u64), AcceptError> {
         let txid = prep.txid;
         if let Some(live) = self.graph.get(&txid) {
             if live.wtxid == prep.wtxid {
@@ -2196,7 +2464,9 @@ impl ActiveMempool {
         let fee_sat = prep.fee_sat;
         let weight =
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
-        let admit_fee = policy::modified_fee_sat(fee_sat, prep.fee_delta);
+        let fee_delta = prep.incoming_delta.resolve(txid, deltas);
+        let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
+        self.recheck_modified_fee_delta(tx, prep, fee_sat, fee_delta, admit_fee, weight)?;
         let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {
@@ -2235,10 +2505,12 @@ impl ActiveMempool {
                 }));
             }
             let set = self.graph.conflict_set(&direct);
-            let (old_fee, old_weight) = self.graph.set_fee_weight(&set);
-            let (direct_fee, direct_weight) = self
-                .graph
-                .set_fee_weight(&direct.iter().copied().collect::<BTreeSet<_>>());
+            let (_, old_weight) = self.graph.set_fee_weight(&set);
+            let direct_set: BTreeSet<_> = direct.iter().copied().collect();
+            let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
+            let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+            let old_fee = self.graph.set_modified_fee_sat(&set, &delta);
+            let direct_fee = self.graph.set_modified_fee_sat(&direct_set, &delta);
             // Sibling eviction is Core's rule, so it pays Core's absolute fee
             // (`PaysForRBF`); Libre's replace-by-feerate could lower it.
             let pays = if sibling.is_some() {
@@ -2295,7 +2567,7 @@ impl ActiveMempool {
             return Err(AcceptError::Policy("bad-txns-spends-conflicting-tx"));
         }
 
-        Ok((conflict_set, fee_sat, weight))
+        Ok((conflict_set, fee_sat, admit_fee, weight))
     }
 
     /// Re-try orphans that listed `parent` as missing.
@@ -2306,8 +2578,8 @@ impl ActiveMempool {
     /// A worklist, so a parked chain does not keep one frame per descendant.
     /// The first child is admitted, then its descendants, then the next sibling.
     ///
-    /// A child that still misses another parent goes back to the orphanage.
-    /// Conflicts put back by that failure join this same list.
+    /// A child that still misses another parent stays parked in place with its
+    /// updated `missing` set. Conflicts put back by that failure join this same list.
     pub fn promote_orphans_of(
         &mut self,
         parent: Txid,
@@ -2317,16 +2589,20 @@ impl ActiveMempool {
         let mut queue = VecDeque::new();
         self.push_orphan_children(parent, &mut queue);
         while let Some(child) = queue.pop_front() {
+            let wtxid = child.tx.compute_wtxid();
             match self.accept_tx_with(&child.tx, utxos, tip, 0, true, None, SiblingEviction::On) {
                 Ok(r) => {
-                    self.orphanage.forget_taken_gen(child.taken_gen);
+                    self.finish_promote_orphan(&wtxid, child.claim, PromoteOutcome::Admitted);
                     self.push_orphan_children(r.txid, &mut queue);
                 }
                 Err(e) => {
-                    if let AcceptError::Orphaned { missing, .. } = e {
-                        let _ = self.park_announced(&child.tx, missing, child.taken_gen);
+                    let outcome = if let AcceptError::Orphaned { missing, .. } = e {
+                        PromoteOutcome::StillMissing(missing)
                     } else {
-                        self.orphanage.forget_taken_gen(child.taken_gen);
+                        PromoteOutcome::Rejected
+                    };
+                    if let Some(again) = self.finish_promote_orphan(&wtxid, child.claim, outcome) {
+                        queue.push_front(again);
                     }
                     for id in self.restore_conflicts(utxos, tip, RestoreOrphans::Defer) {
                         self.push_orphan_children(id, &mut queue);
@@ -2339,7 +2615,7 @@ impl ActiveMempool {
     /// Orphans of `parent`, earlier children still ahead of later ones.
     #[doc(hidden)]
     pub fn push_orphan_children(&mut self, parent: Txid, queue: &mut VecDeque<OrphanSnapshot>) {
-        for child in self.take_orphan_children(parent).into_iter().rev() {
+        for child in self.claim_orphan_children(parent).into_iter().rev() {
             queue.push_front(child);
         }
     }
@@ -2349,8 +2625,15 @@ impl ActiveMempool {
     /// Order: if full of LIVE, **grow** the slot table first (weight may still have
     /// headroom — mainnet 4k-slot stall); if at max cap, **evict** worst chunks.
     /// Never surface as store corruption.
+    ///
+    /// `trimmed` is the fee, adjusted weight and weight of the tx the slot is
+    /// for, when its admit trims at once. A tx that trim would drop takes no
+    /// resident's slot.
     #[doc(hidden)]
-    pub fn ensure_free_slot(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
+    pub fn ensure_free_slot(
+        &mut self,
+        trimmed: Option<(u64, u64, u64)>,
+    ) -> Result<Vec<Txid>, AcceptError> {
         if self.store.has_free_slot() {
             return Ok(Vec::new());
         }
@@ -2363,7 +2646,10 @@ impl ActiveMempool {
             Err(MempoolError::Full) => {}
             Err(e) => return Err(e.into()),
         }
-        let gone = self.evict_worst_chunks(protect, EvictUntil::FreeSlot)?;
+        if trimmed.is_some_and(|new| self.trim_would_drop(new)) {
+            return Err(AcceptError::Policy("mempool full"));
+        }
+        let gone = self.evict_worst_chunks(EvictUntil::FreeSlot)?;
         if self.store.has_free_slot() {
             return Ok(gone);
         }
@@ -2371,19 +2657,31 @@ impl ActiveMempool {
         Err(AcceptError::Policy("mempool full"))
     }
 
-    /// Remove lowest-feerate chunks until `total_weight <= max_weight`.
-    ///
-    /// Prefer not to evict `protect` (the just-accepted tx). Returns every txid dropped.
-    pub fn evict_to_budget(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
-        self.evict_worst_chunks(protect, EvictUntil::WeightBudget)
+    /// True when a tx seated in the worst chunk's slot pays a lower feerate
+    /// than that chunk and still leaves the pool over its weight limit. The
+    /// weight trim would drop it as the worst chunk.
+    fn trim_would_drop(&self, (fee_sat, adj_weight, weight): (u64, u64, u64)) -> bool {
+        let Some((_, worst)) = self.graph.worst_chunk() else {
+            return false;
+        };
+        let freed: u64 = worst
+            .txids
+            .iter()
+            .filter_map(|t| self.graph.get(t))
+            .map(|e| e.weight)
+            .sum();
+        policy::fee_rate_sat_per_kvb(fee_sat, adj_weight) < worst.fee_rate_sat_per_kvb()
+            && self.graph.total_weight() + weight > self.max_weight + freed
+    }
+
+    /// Remove lowest-feerate chunks until `total_weight <= max_weight`, as
+    /// Core `LimitMempoolSize` does. Returns every txid dropped.
+    pub fn evict_to_budget(&mut self) -> Result<Vec<Txid>, AcceptError> {
+        self.evict_worst_chunks(EvictUntil::WeightBudget)
     }
 
     #[doc(hidden)]
-    pub fn evict_worst_chunks(
-        &mut self,
-        protect: Option<Txid>,
-        until: EvictUntil,
-    ) -> Result<Vec<Txid>, AcceptError> {
+    pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
         let mut gone = Vec::new();
         loop {
             match until {
@@ -2398,7 +2696,7 @@ impl ActiveMempool {
                     }
                 }
             }
-            let n = self.evict_worst_chunk_once(protect);
+            let n = self.evict_worst_chunk_once();
             if n.is_empty() {
                 break;
             }
@@ -2411,20 +2709,14 @@ impl ActiveMempool {
 
     /// Drop the worst chunk. Empty means stop. `pwrite`s DEAD without a sync.
     #[doc(hidden)]
-    pub fn evict_worst_chunk_once(&mut self, protect: Option<Txid>) -> Vec<Txid> {
+    pub fn evict_worst_chunk_once(&mut self) -> Vec<Txid> {
         let Some((_rep, chunk)) = self.graph.worst_chunk() else {
             return Vec::new();
         };
-        if chunk.txids.len() == 1 && protect == chunk.txids.first().copied() {
-            return Vec::new();
-        }
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();
         for t in &chunk.txids {
-            if protect == Some(*t) {
-                continue;
-            }
             if self.graph.contains(t) {
                 gone.extend(self.unlink_tree(t, Removal::Committed(RemovalReason::SizeLimit)));
             }
@@ -2611,74 +2903,62 @@ impl ActiveMempool {
         Ok(accepted)
     }
 
-    /// One parked orphan that waits only on `parent`, to be admitted with
-    /// `parent` as 1p1c (Core `Find1P1CPackage` finds the orphan child of a
-    /// reconsiderable parent the same way). It stays parked: the relay admit
-    /// erases it, and a failed pair leaves it waiting. A child that `peer`,
-    /// the parent's sender, announced goes first, as in Core. `tried` skips a
-    /// child whose pair with `parent` already failed. When `parent` carries
-    /// dust, only a child that spends it qualifies: any other child fails the
-    /// pair as `missing-ephemeral-spends`.
+    /// Whether `peer` has any non-in-flight parked orphan of `parent` whose
+    /// txid is already in the mempool (so the caller can erase it without
+    /// taking a write lock when none exist).
+    #[doc(hidden)]
+    pub fn has_pooled_orphan_of(&self, parent: &Txid, peer: u64) -> bool {
+        self.orphanage.by_parent.get(parent).is_some_and(|kids| {
+            kids.iter().any(|w| {
+                self.orphanage.by_wtxid.get(w).is_some_and(|e| {
+                    e.claim.is_none()
+                        && e.announcers.contains_key(&peer)
+                        && self.graph.contains(&e.txid)
+                })
+            })
+        })
+    }
+
+    /// Newest parked orphan from `peer` (in `peer`'s own announcement order,
+    /// without Core's separate `reconsiderable` sub-key in `ByPeer`) that
+    /// waits only on `parent`, to be admitted with `parent` as 1p1c (Core
+    /// `Find1P1CPackage`). Restricted to `peer` so another peer's orphan or
+    /// bad witness cannot interfere. Walks newest-first and calls `skip` on
+    /// `(child_wtxid, child_txid)` only until the first eligible untried child
+    /// is found. When `parent` carries dust, only a child that spends it
+    /// qualifies: any other child is filtered out of candidates and left
+    /// parked.
     pub fn pair_child(
         &self,
         parent: &Transaction,
         peer: u64,
-        tried: impl Fn(&Transaction) -> bool,
+        mut skip: impl FnMut(&Wtxid, &Txid) -> bool,
     ) -> Option<Transaction> {
         let pid = parent.compute_txid();
         let has_dust = policy::dust_vouts(parent).next().is_some();
-        let mut untried = self
+        let mut candidates: Vec<(u64, &Wtxid, &crate::orphanage::OrphanEntry)> = self
             .orphanage
             .by_parent
             .get(&pid)?
             .iter()
-            .filter(|id| !self.orphanage.is_held(id))
-            .filter_map(|id| self.orphanage.by_wtxid.get(id))
-            .filter(|e| {
-                e.missing.len() == 1
-                    && (!has_dust || policy::spends_dust_of(parent, &e.tx))
-                    && !tried(&e.tx)
-            });
-        let mut other = None;
-        let child = loop {
-            let Some(e) = untried.next() else {
-                break other?;
-            };
-            if e.announcers.contains(&peer) {
-                break e;
-            }
-            other.get_or_insert(e);
-        };
-        Some(child.tx.clone())
-    }
-
-    /// Park the orphan of take `gen` again under the announcers that take's
-    /// in-flight record still holds, and end the take.
-    ///
-    /// A disconnect while the orphan was out edited that record. The first
-    /// peer is recorded by the insert. The rest are added before this write
-    /// lock returns, so a disconnect sees the full set. A take whose last
-    /// announcer disconnected parks nothing.
-    pub fn park_announced(
-        &mut self,
-        tx: &Transaction,
-        missing: BTreeSet<Txid>,
-        gen: u64,
-    ) -> AcceptError {
-        let wtxid = tx.compute_wtxid();
-        let Some(live) = self.orphanage.claim_taken(gen) else {
-            return AcceptError::Orphaned {
-                txid: tx.compute_txid(),
-                missing,
-                fresh: false,
-            };
-        };
-        let first = live.first().copied();
-        let err = self.park_orphan_from(tx, missing, first);
-        for peer in live.iter().skip(1) {
-            self.orphanage.add_announcer(&wtxid, *peer);
-        }
-        err
+            .filter_map(|id| {
+                let e = self.orphanage.by_wtxid.get(id)?;
+                let &seq = e.announcers.get(&peer)?;
+                if e.claim.is_some()
+                    || e.missing.len() != 1
+                    || self.graph.contains(&e.txid)
+                    || (has_dust && !policy::spends_dust_of(parent, &e.tx))
+                {
+                    return None;
+                }
+                Some((seq, id, e))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        candidates
+            .into_iter()
+            .find(|(_, wtxid, e)| !skip(wtxid, &e.txid))
+            .map(|(_, _, e)| e.tx.clone())
     }
 
     #[doc(hidden)]
@@ -2839,6 +3119,19 @@ impl ActiveMempool {
     /// Drop one live tx from the graph and `pwrite` its slot DEAD. No `fdatasync`.
     #[doc(hidden)]
     pub fn unlink_txid(&mut self, txid: &Txid, removal: Removal) -> Result<(), AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_deferred(txid, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_txid`] that leaves the cluster re-index to `batch`.
+    fn unlink_deferred(
+        &mut self,
+        txid: &Txid,
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<(), AcceptError> {
         let entry = self
             .graph
             .get(txid)
@@ -2851,7 +3144,7 @@ impl ActiveMempool {
             .ok_or(AcceptError::Durable("body missing".into()))?;
         self.remember_extra_compact(&tx);
         self.store.mark_slot_dead(entry.slot)?;
-        self.graph.remove(txid, &tx);
+        self.graph.remove_deferred(txid, &tx, batch);
         self.sequence.note_removed(*txid, entry.seq, removal);
         self.bodies.remove(txid);
         self.vin_aux.remove(txid);
@@ -2939,10 +3232,24 @@ impl ActiveMempool {
         txids: &[Txid],
         removal: Removal,
     ) -> Result<usize, AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_listed_in(txids, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_listed`] that leaves the cluster re-index to `batch`.
+    /// Stops at the first failed unlink.
+    fn unlink_listed_in(
+        &mut self,
+        txids: &[Txid],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<usize, AcceptError> {
         let mut n = 0usize;
         for txid in txids {
             if self.graph.contains(txid) {
-                self.unlink_txid(txid, removal)?;
+                self.unlink_deferred(txid, removal, batch)?;
                 n += 1;
             }
         }
@@ -2955,8 +3262,18 @@ impl ActiveMempool {
         txids: &[Txid],
         spent: &[OutPoint],
     ) -> Result<(usize, Vec<Txid>), AcceptError> {
-        let stripped = self.unlink_listed(txids, Removal::Committed(RemovalReason::Block));
-        let gone = self.unlink_conflicts(spent, Removal::Committed(RemovalReason::Conflict));
+        // One batch for both phases: a cluster that lost a confirmed tx and
+        // a conflict is indexed once. A failed confirmed phase still evicts
+        // the conflicts before the error returns.
+        let mut batch = RemovalBatch::default();
+        let stripped =
+            self.unlink_listed_in(txids, Removal::Committed(RemovalReason::Block), &mut batch);
+        let gone = self.unlink_conflicts_in(
+            spent,
+            Removal::Committed(RemovalReason::Conflict),
+            &mut batch,
+        );
+        self.graph.finish_removals(batch);
         let _ = self.store.sync_deaths();
         let n = stripped?;
         if n > 0 || !gone.is_empty() {
@@ -2999,6 +3316,19 @@ impl ActiveMempool {
     /// Drop live txs (and their descendants) that spend `spent`. No sync.
     #[doc(hidden)]
     pub fn unlink_conflicts(&mut self, spent: &[OutPoint], removal: Removal) -> Vec<Txid> {
+        let mut batch = RemovalBatch::default();
+        let out = self.unlink_conflicts_in(spent, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        out
+    }
+
+    /// [`Self::unlink_conflicts`] that leaves the cluster re-index to `batch`.
+    fn unlink_conflicts_in(
+        &mut self,
+        spent: &[OutPoint],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Vec<Txid> {
         let mut direct = Vec::new();
         for op in spent {
             if let Some(c) = self.graph.conflict_txid(op) {
@@ -3011,7 +3341,7 @@ impl ActiveMempool {
         let set = self.graph.conflict_set(&direct);
         let mut out = Vec::new();
         for id in set {
-            if self.unlink_txid(&id, removal).is_ok() {
+            if self.unlink_deferred(&id, removal, batch).is_ok() {
                 out.push(id);
             }
         }
@@ -3045,10 +3375,7 @@ impl ActiveMempool {
             {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
-            // A fee failure is reconsiderable (Core `TX_RECONSIDERABLE` from
-            // `CheckFeeRate`): a child that pays for both can still bring the
-            // body in as 1p1c, judged on the package's modified fee
-            // ([`Self::package_clears_floor`]).
+            // Kept for BIP152 compact-block fill only (never 1p1c).
             AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee") => {
                 Some(AcceptFailureRecord::Extra)
             }
@@ -3110,6 +3437,7 @@ impl ActiveMempool {
         self.extra_compact_bytes = self.extra_compact_bytes.saturating_add(size);
     }
 
+    /// Test-introspection lookup into `extra_compact` (no longer used for 1p1c).
     #[doc(hidden)]
     pub fn extra_by_txid(&self, txid: Txid) -> Option<&Transaction> {
         self.extra_compact
@@ -3118,69 +3446,42 @@ impl ActiveMempool {
             .map(|(_, tx)| tx)
     }
 
-    /// 1p1c parent body from extra-compact. Parent inputs must be confirmed.
-    /// `fee_deltas` are the parent's and the child's `prioritisetransaction`
-    /// deltas (sat), in that order.
-    pub fn try_one_parent_package(
-        &self,
-        child: &Transaction,
-        missing: &BTreeSet<Txid>,
-        utxos: &impl UtxoProvider,
-        fee_deltas: (i64, i64),
-    ) -> Option<Transaction> {
-        if missing.len() != 1 {
-            return None;
-        }
-        let pid = *missing.iter().next()?;
-        if self.recent_invalid.contains(&pid) {
-            return None;
-        }
-        let parent = self.extra_by_txid(pid)?.clone();
-        if !self.package_clears_floor(&parent, child, utxos, fee_deltas) {
-            return None;
-        }
-        Some(parent)
-    }
-
-    /// The extra-pool parent of a 1p1c child whose modified fee, with
-    /// `fee_delta` (sat), meets the mempool fee floor on its own. Core's
-    /// `AcceptPackage` admits such a parent on its own before any package
-    /// evaluation (`validation.cpp:1686-1691`), and judges the child alone
-    /// after it (`validation.cpp:1597-1607`). The floor is the one at this
-    /// call, so this covers a fee failure that `prioritisetransaction`
-    /// lifted, a parent kept after a fee failure that clears the floor now
-    /// (the rolling floor decayed, the pool left near-full, or a negative
-    /// delta was taken back), and a compact block's extra transaction that
-    /// never failed. The pair path judges the child alone at the floor too,
-    /// so it gains nothing for such a parent and would roll it back with a
-    /// child that fails. Same preconditions as
-    /// [`Self::try_one_parent_package`]: one missing parent, not recently
-    /// invalid, its inputs confirmed.
+    /// Whether `parent`'s own modified fee (with `fee_delta` sat) meets the
+    /// current mempool fee floor. Used when a peer resends a previously
+    /// reconsiderable parent after the rolling floor has decayed, so normal
+    /// lone admission admits it without rolling back on a weak child.
     #[doc(hidden)]
-    pub fn try_lone_parent(
+    pub fn parent_clears_floor(
         &self,
-        missing: &BTreeSet<Txid>,
+        parent: &Transaction,
         utxos: &impl UtxoProvider,
         fee_delta: i64,
-    ) -> Option<Transaction> {
-        if missing.len() != 1 {
-            return None;
+    ) -> bool {
+        if policy::dust_vouts(parent).next().is_some() {
+            return false;
         }
-        let pid = *missing.iter().next()?;
-        if self.recent_invalid.contains(&pid) {
-            return None;
-        }
-        let parent = self.extra_by_txid(pid)?;
         let prev: Option<Vec<TxOut>> = parent
             .input
             .iter()
-            .map(|i| utxos.get_coin(&i.previous_output).map(|c| c.txout))
+            .map(|i| {
+                let op = i.previous_output;
+                self.bodies
+                    .get(&op.txid)
+                    .and_then(|tx| tx.output.get(op.vout as usize))
+                    .cloned()
+                    .or_else(|| utxos.get_coin(&op).map(|c| c.txout))
+            })
             .collect();
-        let (fee, weight) = fee_and_adjusted_weight(parent, &prev?, self.graph.bytes_per_sigop())?;
+        let Some(prev) = prev else {
+            return false;
+        };
+        let Some((fee, weight)) =
+            fee_and_adjusted_weight(parent, &prev, self.graph.bytes_per_sigop())
+        else {
+            return false;
+        };
         let floor = self.mempool_min_fee_sat_kvb();
-        let alone =
-            policy::meets_min_relay_fee_at(policy::modified_fee_sat(fee, fee_delta), weight, floor);
-        alone.then(|| parent.clone())
+        policy::meets_min_relay_fee_at(policy::modified_fee_sat(fee, fee_delta), weight, floor)
     }
 
     /// Combined parent+child modified fee must meet the mempool fee floor,
@@ -3190,8 +3491,8 @@ impl ActiveMempool {
     /// check (`validation.cpp:945`), so a parent below either floor enters
     /// when the package clears it. `fee_deltas` are the parent's and the
     /// child's `prioritisetransaction` deltas (sat); the sum is signed, as
-    /// Core's `CAmount`. Parent inputs must be confirmed (no unconfirmed
-    /// grandparent, same limit as Core 1p1c).
+    /// Core's `CAmount`. Prevouts resolve from live mempool parents or
+    /// confirmed `utxos`, so 1p1c works on top of already-pooled ancestors.
     #[doc(hidden)]
     pub fn package_clears_floor(
         &self,
@@ -3199,49 +3500,62 @@ impl ActiveMempool {
         child: &Transaction,
         utxos: &impl UtxoProvider,
         fee_deltas: (i64, i64),
-    ) -> bool {
+    ) -> PackageFloorCheck {
         let bps = self.graph.bytes_per_sigop();
         let pid = parent.compute_txid();
-        let p_prev: Option<Vec<TxOut>> = parent
-            .input
-            .iter()
-            .map(|i| utxos.get_coin(&i.previous_output).map(|c| c.txout))
-            .collect();
-        let c_prev: Option<Vec<TxOut>> = child
-            .input
-            .iter()
-            .map(|i| {
-                let op = i.previous_output;
-                if op.txid == pid {
-                    parent.output.get(op.vout as usize).cloned()
-                } else {
-                    utxos.get_coin(&op).map(|c| c.txout)
-                }
-            })
-            .collect();
-        let (Some(p_prev), Some(c_prev)) = (p_prev, c_prev) else {
-            return false;
+        let resolve = |op: OutPoint| {
+            self.bodies
+                .get(&op.txid)
+                .and_then(|tx| tx.output.get(op.vout as usize))
+                .cloned()
+                .or_else(|| utxos.get_coin(&op).map(|c| c.txout))
         };
+        let mut p_prev = Vec::with_capacity(parent.input.len());
+        for i in &parent.input {
+            let op = i.previous_output;
+            let Some(out) = resolve(op) else {
+                return PackageFloorCheck::MissingPrevout(op);
+            };
+            p_prev.push(out);
+        }
+        let mut c_prev = Vec::with_capacity(child.input.len());
+        for i in &child.input {
+            let op = i.previous_output;
+            let resolved = if op.txid == pid {
+                parent.output.get(op.vout as usize).cloned()
+            } else {
+                resolve(op)
+            };
+            let Some(out) = resolved else {
+                return PackageFloorCheck::MissingPrevout(op);
+            };
+            c_prev.push(out);
+        }
         let (Some((pf, pw)), Some((cf, cw))) = (
             fee_and_adjusted_weight(parent, &p_prev, bps),
             fee_and_adjusted_weight(child, &c_prev, bps),
         ) else {
-            return false;
+            return PackageFloorCheck::NegativeFee;
         };
         let modified =
             i128::from(pf) + i128::from(cf) + i128::from(fee_deltas.0) + i128::from(fee_deltas.1);
-        let Ok(modified) = u64::try_from(modified) else {
-            return false;
-        };
+        if modified < 0 {
+            return PackageFloorCheck::BelowFloor;
+        }
+        let modified = u64::try_from(modified).unwrap_or(u64::MAX);
         // Core's package size is the sum of each member's vsize
         // (`m_total_vsize`, `validation.cpp:1493-1494`), not the vsize of the
         // summed weight.
         let vsize = policy::vbytes_ceil(pw).saturating_add(policy::vbytes_ceil(cw));
-        policy::meets_min_relay_fee_at(
+        if policy::meets_min_relay_fee_at(
             modified,
             vsize.saturating_mul(4),
             self.mempool_min_fee_sat_kvb(),
-        )
+        ) {
+            PackageFloorCheck::Clears
+        } else {
+            PackageFloorCheck::BelowFloor
+        }
     }
 
     /// Fill sigop cost for entries migrated from schema ≤ 2 (open-time pass).

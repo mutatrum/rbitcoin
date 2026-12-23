@@ -19,24 +19,28 @@ impl fmt::Display for ScriptNumError {
 
 impl std::error::Error for ScriptNumError {}
 
+/// Longest encoding of an `i64`: eight magnitude bytes and a sign byte.
+pub const SCRIPTNUM_ENCODE_MAX: usize = 9;
+
 pub fn scriptnum_encode(n: i64) -> Vec<u8> {
-    if n == 0 {
-        return vec![];
+    let (bytes, len) = scriptnum_encode_array(n);
+    bytes[..len].to_vec()
+}
+
+/// [`scriptnum_encode`] without the allocation: the encoding is the first
+/// `len` bytes of the array.
+#[inline]
+pub fn scriptnum_encode_array(n: i64) -> ([u8; SCRIPTNUM_ENCODE_MAX], usize) {
+    let abs = n.unsigned_abs();
+    // The sign takes the top bit of the last byte, so `abs` needs one bit more.
+    let bits = u64::BITS - abs.leading_zeros();
+    let len = if abs == 0 { 0 } else { bits as usize / 8 + 1 };
+    let mut out = [0; SCRIPTNUM_ENCODE_MAX];
+    out[..8].copy_from_slice(&abs.to_le_bytes());
+    if n < 0 {
+        out[len - 1] |= 0x80;
     }
-    let neg = n < 0;
-    let mut abs = n.unsigned_abs();
-    let mut out = Vec::new();
-    while abs > 0 {
-        out.push((abs & 0xff) as u8);
-        abs >>= 8;
-    }
-    if out.last().map(|b| b & 0x80 != 0).unwrap_or(false) {
-        out.push(if neg { 0x80 } else { 0x00 });
-    } else if neg {
-        let last = out.last_mut().unwrap();
-        *last |= 0x80;
-    }
-    out
+    (out, len)
 }
 
 pub fn scriptnum_is_minimal(vch: &[u8]) -> bool {

@@ -17,7 +17,8 @@ use rbitcoin_query::{stamp_external_parents, InFlight, Query};
 use rbitcoin_store::{HeaderRecord, Store, StoreError, TxRecord};
 use rbitcoin_test::mine::{mine_regtest_block, regtest_genesis, spend_anyone_can_spend};
 use rbitcoin_test::{
-    assert_reconstruct_eq, build_mature_regtest_with_spend, pad_empty_from, TestDatadir,
+    assert_reconstruct_eq, open_empty_regtest_snap, open_mature_regtest_with_spend, pad_empty_from,
+    EmptySnap, TestDatadir,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -1026,11 +1027,7 @@ fn pin_megakey_block_disconnect(q: &Query, tip: Height, tip_hash: [u8; 32]) {
 
 fn copy_flat_dir(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-    }
+    rbitcoin_store::testutil::copy_store_tree(from, to);
 }
 
 /// Tweak-index crash states, each followed by a reopen: a disconnect whose
@@ -1356,36 +1353,19 @@ fn failed_ibd_tip_flush_stops_commits_until_restart() {
 #[test]
 fn confirm_survives_partial_class_c_without_tip_advance() {
     use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::confirm_wire_run;
     use rbitcoin_query::testutil::commit_class_a_block;
-    use rbitcoin_query::{accept_and_connect_block, confirm_wire_run};
-    use rbitcoin_test::mine::{mine_regtest_block, regtest_genesis, spend_anyone_can_spend};
+    use rbitcoin_test::mine::{mine_regtest_block, spend_anyone_can_spend};
 
     let td = TestDatadir::new().unwrap();
-    let q = Query::open_or_create_tiny(td.store_path()).unwrap();
-    q.set_spend_index(true);
-    q.set_tx_index(true);
     let ms = Milestone::NONE;
     let params = ChainParams::regtest();
-    let maturity = params.coinbase_maturity();
-
-    let genesis = regtest_genesis();
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
-    let mut tip = genesis.block_hash();
-    let mut tip_time = genesis.header.time;
-
-    let b1 = mine_regtest_block(tip, tip_time + 600, 1, vec![]);
-    let cb1 = b1.txdata[0].compute_txid();
-    accept_and_connect_block(&q, &params, Height(1), &b1, ms).unwrap();
-    tip = b1.block_hash();
-    tip_time = b1.header.time;
-
-    let last_pad = maturity + 1;
-    for h in 2..=last_pad {
-        let b = mine_regtest_block(tip, tip_time + 600, h, vec![]);
-        accept_and_connect_block(&q, &params, Height(h), &b, ms).unwrap();
-        tip = b.block_hash();
-        tip_time = b.header.time;
-    }
+    let last_pad = params.coinbase_maturity() + 1;
+    let (q, blocks) = open_empty_regtest_snap(td.store_path(), EmptySnap::H101);
+    let cb1 = blocks[1].txdata[0].compute_txid();
+    let tip_blk = blocks.last().unwrap();
+    let tip = tip_blk.block_hash();
+    let tip_time = tip_blk.header.time;
     let tip_before = q.tip_height().unwrap();
     assert_eq!(tip_before, Height(last_pad));
 
@@ -1403,7 +1383,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             first,
             tx_fks.len() as u32,
             header_fk,
@@ -1452,7 +1432,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             fks2[0],
             fks2.len() as u32,
             hfk2,
@@ -1651,7 +1631,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     let n = fks.len() as u32;
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n + 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n + 1)
         .unwrap();
     match confirm_wire_lookup_stamp(q, params, ms, &items, None) {
         Err(rbitcoin_query::ConfirmError::Store(StoreError::Corrupt(m))) => {
@@ -1662,7 +1642,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     }
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n)
         .unwrap();
 }
 
@@ -1774,10 +1754,9 @@ fn consensus_mature_chain_spend_reconstruct_and_scripthash() {
     use rbitcoin_store::script_hash;
 
     let td = TestDatadir::new().unwrap();
-    let q = Query::open_or_create_tiny(td.store_path()).unwrap();
     let params = ChainParams::regtest();
 
-    let chain = build_mature_regtest_with_spend(&q, &params);
+    let (q, chain) = open_mature_regtest_with_spend(td.store_path(), &params);
     let tip_h = chain.tip_height();
     assert_eq!(q.tip_height(), Some(Height(tip_h)));
     assert_eq!(chain.tip_hash(), chain.blocks.last().unwrap().block_hash());
@@ -2157,7 +2136,7 @@ fn pin_archived_sibling_bodies(
     double_spend: &Block,
 ) {
     use bitcoin::consensus::encode::serialize;
-    use bitcoin::{ScriptBuf, TxOut};
+    use bitcoin::ScriptBuf;
     use rbitcoin_query::testutil::commit_class_a_block;
 
     let tip_h = chain.tip_height();
@@ -2180,14 +2159,8 @@ fn pin_archived_sibling_bodies(
         Amount::from_sat(1_0000_0000),
     );
     split.output = vec![
-        TxOut {
-            value: Amount::from_sat(1_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(p2tr),
-        },
-        TxOut {
-            value: Amount::from_sat(240),
-            script_pubkey: ScriptBuf::from_bytes(p2a),
-        },
+        rbitcoin_consensus::testutil::tx_out(1_0000_0000, ScriptBuf::from_bytes(p2tr)),
+        rbitcoin_consensus::testutil::tx_out(240, ScriptBuf::from_bytes(p2a)),
     ];
     let tip = chain.blocks.last().unwrap();
     let sibling = mine_regtest_block(
@@ -2592,9 +2565,6 @@ fn pin_both_vouts_of_one_input_parent(
     cb: bitcoin::Txid,
     split_h: u32,
 ) -> (BlockHash, u32) {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
     use rbitcoin_query::confirm_wire_run;
     use rbitcoin_query::testutil::{commit_class_a_block, commit_class_a_run};
     use rbitcoin_test::mine::{spend_many_anyone_can_spend, split_anyone_can_spend};
@@ -2610,40 +2580,16 @@ fn pin_both_vouts_of_one_input_parent(
     let b_split = mine_regtest_block(tip, tip_time + 600, split_h, vec![split]);
     let parent_txid = b_split.txdata[1].compute_txid();
     let merge_h = split_h + 1;
-    let t1 = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 1,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+    let t1 = rbitcoin_consensus::testutil::tx_v1(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 0),
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 1),
         ],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(28_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+        vec![
+            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
+            rbitcoin_consensus::testutil::op_true_out(28_0000_0000),
         ],
-    };
+    );
     let t1_txid = t1.compute_txid();
     let t2 = spend_many_anyone_can_spend(
         &[(t1_txid, 0), (t1_txid, 1)],
@@ -3129,7 +3075,13 @@ fn block_cache_and_mempool_hub_surface() {
     assert_eq!(hub.remove_for_block(&[r.txid]), 1);
     assert_eq!(hub.live_count(), 0);
     assert!(hub.reorg_reaccept(std::slice::from_ref(&spend)) >= 1);
-    let _ = hub.accept_package(std::slice::from_ref(&spend));
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("scenario rt");
+        let _ = rt.block_on(hub.accept_package_async(vec![spend]));
+    }
     // Confirmed UTXO still readable via query (provider path used by accept).
     let b2 = q_arc.reconstruct_block_at_height(Height(2)).unwrap();
     let cb2 = b2.txdata[0].compute_txid().to_byte_array();

@@ -16,13 +16,13 @@ Two jobs:
    and RB-019
    ([rust-bitcoin#7019](https://github.com/rust-bitcoin/rust-bitcoin/issues/7019)).
    Checked `master` on 2026-10-17: RB-001, RB-002, RB-003, RB-020, and
-   RB-021 are fixed there and still present in 0.32.102. Do not file them.
+   RB-021 are fixed there and still present in 0.32.103. Do not file them.
    RB-016 and RB-017 were reviewed the same day and left unfiled.
-   The comparison for everything else is crate **0.32.102**
+   The comparison for everything else is crate **0.32.103**
    as locked in this workspace, not rust-bitcoin `master` and not the open
    issue list. Re-check both before posting.
 
-**Pinned crate:** `bitcoin` **0.32.102** (lock checksum `bb0ce8bd…`).
+**Pinned crate:** `bitcoin` **0.32.103** (lock checksum `216beab0…`).
 Update the pin note when the workspace bumps.
 
 rust-bitcoin's own README says the crate must not be used as consensus code.
@@ -53,9 +53,9 @@ Core, **fix the engine** before commit.
 
 | ID | Area | Symptom / risk | Our mitigation | Code pointer | Status | Notes |
 |----|------|----------------|----------------|--------------|--------|-------|
-| RB-001 | `transaction::Version` | Core `nVersion` is **unsigned**; rust-bitcoin `Version(i32)`. Signed `< 2` skips BIP68 at wire `0xFFFFFFFF` (`i32` −1). | `(tx.version.0 as u32) >= 2` via `bip68_active_for_tx`; CSV same cast | `crates/rbitcoin-consensus/src/block/mod.rs` (`bip68_active_for_tx`); `script/interpreter.rs` CSV | mitigated | Finding [003](./external_findings/003-bip68-version-signedness-consensus-split.md); unit `bip68_enforced_when_version_high_bit_set`. Fixed on `master` by [#4039](https://github.com/rust-bitcoin/rust-bitcoin/issues/4039) (`Version(u32)` / `to_u32`). Not filed. 0.32.102 is still `i32` |
-| RB-002 | ECDSA sighash type | `EcdsaSighashType::from_consensus(0)` maps **0 → ALL(1)**; mainnet has hashtype **0**. | Parse raw type as `u32`; hash with raw byte; do not round-trip through `from_consensus` | `script/mod.rs` `crypto::parse_der_sig`; `crypto::bip143_signature_hash` writes `raw_ty` | mitigated | Mainnet e.g. block 110300 era. Fixed on `master`: `from_consensus` round-trips, including 0. Not filed. 0.32.102 still collapses |
-| RB-003 | P2WPKH / P2WSH sighash helper | `p2wpkh_signature_hash` / `segwit_v0_encode_signing_data_to` hash `EcdsaSighashType::to_u32()`, so non-standard **0x65** (and raw 0) change the digest | Consensus path uses raw hashtype | `script/tests_verify.rs` `mainnet_508011_nested_p2wpkh_raw_sighash_0x65`; `crypto::bip143_*` | mitigated | Mainnet block 508011 nested P2SH-P2WPKH. Fixed on `master` once RB-002 round-trips: the helpers hash that `to_u32()`. Not filed. 0.32.102 still rewrites the type |
+| RB-001 | `transaction::Version` | Core `nVersion` is **unsigned**; rust-bitcoin `Version(i32)`. Signed `< 2` skips BIP68 at wire `0xFFFFFFFF` (`i32` −1). | `(tx.version.0 as u32) >= 2` via `bip68_active_for_tx`; CSV same cast | `crates/rbitcoin-consensus/src/block/mod.rs` (`bip68_active_for_tx`); `script/interpreter.rs` CSV | mitigated | Finding [003](./external_findings/003-bip68-version-signedness-consensus-split.md); unit `bip68_enforced_when_version_high_bit_set`. Fixed on `master` by [#4039](https://github.com/rust-bitcoin/rust-bitcoin/issues/4039) (`Version(u32)` / `to_u32`). Not filed. 0.32.103 is still `i32` |
+| RB-002 | ECDSA sighash type | `EcdsaSighashType::from_consensus(0)` maps **0 → ALL(1)**; mainnet has hashtype **0**. | Parse raw type as `u32`; hash with raw byte; do not round-trip through `from_consensus` | `script/mod.rs` `crypto::parse_der_sig`; `crypto::bip143_signature_hash` writes `raw_ty` | mitigated | Mainnet e.g. block 110300 era. Fixed on `master`: `from_consensus` round-trips, including 0. Not filed. 0.32.103 still collapses |
+| RB-003 | P2WPKH / P2WSH sighash helper | `p2wpkh_signature_hash` / `segwit_v0_encode_signing_data_to` hash `EcdsaSighashType::to_u32()`, so non-standard **0x65** (and raw 0) change the digest | Consensus path uses raw hashtype | `script/tests_verify.rs` `mainnet_508011_nested_p2wpkh_raw_sighash_0x65`; `crypto::bip143_*` | mitigated | Mainnet block 508011 nested P2SH-P2WPKH. Fixed on `master` once RB-002 round-trips: the helpers hash that `to_u32()`. Not filed. 0.32.103 still rewrites the type |
 | RB-004 | DER parse (libsecp) | `from_der` can return **Ok with wrong (R,S)** on some pre-BIP66 encodings; Core uses **lax** then optional strict check | Always `from_der_lax`; when BIP66, strict encoding check **before** lax parse | `script/mod.rs` `crypto::parse_der_sig`, `is_valid_signature_encoding` | mitigated | e.g. mainnet block 140493-style encodings. Filed [rust-secp256k1#1010](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/issues/1010) |
 | RB-005 | Soft-fork heights | `Params::REGTEST` still has historical Core heights (BIP34 = 100_000_000, BIP65 = 1351, BIP66 = 1251). `Params` has no CSV, segwit, or taproot height | Own `ChainParams`: overwrite the three regtest fields; store the buried heights `Params` lacks | `params.rs` | mitigated | Finding [021](./external_findings/021-regtest-activation-heights.md). Current Core regtest is BIP34/65/66/CSV = 1, segwit = 0 |
 | RB-006 | PoW formula | Compact target / retarget multiply-and-clamp lives in rust-bitcoin and matches Core | `CompactTarget::from_next_work_required` via `next_work_bits`. We do not reimplement that math | `header.rs`; [consensus-tests H7](./consensus-tests.md) | delegated | The *scheduler* around the formula is RB-018, not this row |
@@ -72,10 +72,10 @@ Core, **fix the engine** before commit.
 | RB-017 | BIP68 sequence locks | `relative::LockTime::is_satisfied_by` is one input, `<=`, with no disable bit and no median-time past | `sequence_locks_satisfied` (Core `EvaluateSequenceLocks`) plus the unsigned version gate from RB-001 | `block/mod.rs` | mitigated | Reviewed 2026-10-17. Not filed. `master` has the per-input helper; it has no block-connect function |
 | RB-018 | Difficulty scheduler | `from_next_work_required` is the 2016-block multiply-and-clamp only. It does not apply "retarget only on the boundary" or the testnet walk back across min-difficulty blocks | `next_work_bits` / `min_diff_bits` call the crate formula on a boundary and walk `bits_at` otherwise | `header.rs` | mitigated | Test `testnet_min_difficulty_after_20_minute_gap` |
 | RB-019 | Taproot key-spend helper | `taproot_key_spend_signature_hash` hardcodes `annex = None`. A key-path spend with an annex is consensus-valid; that helper hashes the wrong message. `taproot_script_spend_signature_hash` also drops the annex and pins the codeseparator at `0xFFFFFFFF`. `TapSighashType::from_consensus_u8(0x00)` is `Default`, so a 65-byte signature ending in `0x00` must be rejected before the parser | Key path and script path call in-tree `tap_signature_hash` (annex included; `leaf` absent on key path). They do not call the two wrappers. An explicit `0x00` type byte is rejected. The `0x00 → Default` mapping itself is correct | `script/p2tr.rs` `verify_key_path`, `verify_script_path`; tapscript `checksig_schnorr` | mitigated | Finding [008](./external_findings/008-p2tr-keypath-sighash-zero.md). Mainnet annex key-path example: block 896078. Filed [rust-bitcoin#7019](https://github.com/rust-bitcoin/rust-bitcoin/issues/7019) |
-| RB-020 | Witness decode allocation | `Witness::consensus_decode` allows a stack count up to `MAX_VEC_SIZE` (4_000_000), then allocates `count * 4 + 128` bytes before reading any element length. A short `tx`, `block`, `cmpctblock`, or `blocktxn` whose count is 4_000_000 zeros about 16 MB and then fails | Allocation-free pre-walk in `try_decode`. A count that cannot fit in the remaining bytes (an element is at least one byte) is `MessageTooLarge`, which the peer loop scores. Relay `tx`, `block`, `cmpctblock`, and `blocktxn` then walk inputs, outputs, and witnesses a second time inside `consensus_decode`. IBD block frames skip the pre-walk | `net/src/codec.rs` `walk_witness` | mitigated | `short_tx_witness_count_is_message_too_large` and the `block`, `cmpctblock`, and `blocktxn` siblings. A real witness payload still decodes. Fixed on `master` (`WitnessDecoder` grows from bytes received). Not filed. 0.32.102 still allocates up front |
-| RB-021 | `merkleblock` bit vector | `PartialMerkleTree::consensus_decode` reads a flag-byte compact-size capped at 4_000_000, then allocates `vec![false; n * 8]` before reading those bytes. At the cap that is 32 MB of bools. This node never asks for or handles a merkle block | The command is `Unknown` before `consensus_decode`. An unrecognized command stays `Unknown` | `net/src/codec.rs` `decode_cmd_payload` | mitigated | `short_merkleblock_is_unknown_without_decoding`. Esplora still builds a `MerkleBlock` itself for `/tx/:txid/merkleblock-proof`. Fixed on `master` (`ByteVecDecoder` reserves as bytes arrive; the bit vector is built from bytes read). Not filed. 0.32.102 still allocates first |
-| RB-022 | Taproot tweak scalar | `TapTweakHash::to_scalar` panics when the 32 bytes are at or above the curve order. Core's tweak-add returns 0 | `Scalar::from_be_bytes`; out of range is a commitment failure | `script/p2tr.rs` `output_key_matches_tweak` | mitigated | `tweak_at_or_above_order_is_not_a_commitment`. 0.32.102 still `expect`s |
-| RB-023 | `version` `user_agent` length | `VersionMessage::consensus_decode` decodes `user_agent: String` via `Vec<u8>` up to `MAX_VEC_SIZE` (4_000_000) instead of Core's `LIMITED_STRING(..., MAX_SUBVERSION_LENGTH)` (256 bytes). An inbound peer could finish handshake with a multi-MiB `subver` retained for the session lifetime | Allocation-free compact-size check at wire offset 80 in `try_decode` rejects `user_agent` length past `MAX_SUBVERSION_LENGTH` (256) as `MessageTooLarge` before `consensus_decode` allocates, disconnecting during handshake; redundant `version` frames after the initial `version` are logged and ignored before decode, matching Core. `encode_v2_contents` enforces the same outbound cap | `net/src/codec.rs` `version_user_agent_too_large`; `rbitcoin-primitives/src/lib.rs` `MAX_SUBVERSION_LENGTH` | mitigated | `version_user_agent_cap_journey`, `version_user_agent_rejects_oversize_before_allocating`, and `redundant_oversize_version_is_ignored_without_disconnecting`. Not filed. 0.32.102 still leaves `VersionMessage::user_agent` uncapped |
+| RB-020 | Witness decode allocation | `Witness::consensus_decode` allows a stack count up to `MAX_VEC_SIZE` (4_000_000), then allocates `count * 4 + 128` bytes before reading any element length. A short `tx`, `block`, `cmpctblock`, or `blocktxn` whose count is 4_000_000 zeros about 16 MB and then fails | Allocation-free pre-walk in `try_decode`. A count that cannot fit in the remaining bytes (an element is at least one byte) is `MessageTooLarge`, which the peer loop scores. Relay `tx`, `block`, `cmpctblock`, and `blocktxn` then walk inputs, outputs, and witnesses a second time inside `consensus_decode`. IBD block frames skip the pre-walk | `net/src/codec.rs` `walk_witness` | mitigated | `short_tx_witness_count_is_message_too_large` and the `block`, `cmpctblock`, and `blocktxn` siblings. A real witness payload still decodes. Fixed on `master` (`WitnessDecoder` grows from bytes received). Not filed. 0.32.103 still allocates up front |
+| RB-021 | `merkleblock` bit vector | `PartialMerkleTree::consensus_decode` reads a flag-byte compact-size capped at 4_000_000, then allocates `vec![false; n * 8]` before reading those bytes. At the cap that is 32 MB of bools. This node never asks for or handles a merkle block | The command is `Unknown` before `consensus_decode`. An unrecognized command stays `Unknown` | `net/src/codec.rs` `decode_cmd_payload` | mitigated | `short_merkleblock_is_unknown_without_decoding`. Esplora still builds a `MerkleBlock` itself for `/tx/:txid/merkleblock-proof`. Fixed on `master` (`ByteVecDecoder` reserves as bytes arrive; the bit vector is built from bytes read). Not filed. 0.32.103 still allocates first |
+| RB-022 | Taproot tweak scalar | `TapTweakHash::to_scalar` panics when the 32 bytes are at or above the curve order. Core's tweak-add returns 0 | `Scalar::from_be_bytes`; out of range is a commitment failure | `script/p2tr.rs` `output_key_matches_tweak` | mitigated | `tweak_at_or_above_order_is_not_a_commitment`. 0.32.103 still `expect`s |
+| RB-023 | `version` `user_agent` length | `VersionMessage::consensus_decode` decodes `user_agent: String` via `Vec<u8>` up to `MAX_VEC_SIZE` (4_000_000) instead of Core's `LIMITED_STRING(..., MAX_SUBVERSION_LENGTH)` (256 bytes). An inbound peer could finish handshake with a multi-MiB `subver` retained for the session lifetime | Allocation-free compact-size check at wire offset 80 in `try_decode` rejects `user_agent` length past `MAX_SUBVERSION_LENGTH` (256) as `MessageTooLarge` before `consensus_decode` allocates, disconnecting during handshake; redundant `version` frames after the initial `version` are logged and ignored before decode, matching Core. `encode_v2_contents` enforces the same outbound cap | `net/src/codec.rs` `version_user_agent_too_large`; `rbitcoin-primitives/src/lib.rs` `MAX_SUBVERSION_LENGTH` | mitigated | `version_user_agent_cap_journey`, `version_user_agent_rejects_oversize_before_allocating`, and `redundant_oversize_version_is_ignored_without_disconnecting`. Not filed. 0.32.103 still leaves `VersionMessage::user_agent` uncapped |
 | RB-024 | SHA-256 on AArch64 | `bitcoin_hashes` 0.14 compresses on the CPU's SHA instructions on x86 only. An AArch64 CPU with the SHA2 extension runs the portable code | `rbitcoin_primitives::sha256` compresses on the SHA2 extension when a little-endian AArch64 CPU has it and calls `bitcoin_hashes` on every other CPU. The one-pass ids, merkle nodes, the `tx.head` key, the Signet merkle root, and the v1 checksum hash through it | `rbitcoin-primitives/src/sha256.rs` | mitigated | Performance. `sha256_matches_bitcoin_hashes_at_every_length_and_split` compares the two. Hashes inside rust-bitcoin (`block_hash`, `SighashCache`) still run the portable code on AArch64. Not checked against rust-bitcoin `master` |
 
 ## Upstream queue
@@ -104,7 +104,7 @@ regtest harnesses included.
   for standardness. **Title:** "Segwit sighash helpers cannot verify a
   non-standard hashtype." **Fixed on `master` (2026-10-17). Do not file.**
   `from_consensus(n).to_u32()` is `n`, and the segwit helpers hash that
-  value. 0.32.102 still maps a non-standard type to `All` before hashing.
+  value. 0.32.103 still maps a non-standard type to `All` before hashing.
 
 - **RB-004. `Signature::from_der` is not a consensus parse.**
   On some pre-BIP66 encodings (high-bit S without a `0x00` pad; mainnet
@@ -120,7 +120,7 @@ regtest harnesses included.
   [rust-secp256k1#1010](https://git.rust-bitcoin.org/rust-bitcoin/rust-secp256k1/issues/1010).
 
 - **RB-005 (regtest numbers only). `Params::REGTEST` does not match Core.**
-  0.32.102 still has BIP34 = 100_000_000, BIP65 = 1351, BIP66 = 1251, with
+  0.32.103 still has BIP34 = 100_000_000, BIP65 = 1351, BIP66 = 1251, with
   comments that quote historical Core ("not activated", "rpc activation
   tests"). Current Core `CRegTestParams` sets BIP34, BIP65, BIP66, and CSV
   to 1 (overridable with `-testactivationheight`). Any regtest tool that
@@ -185,7 +185,7 @@ regtest harnesses included.
   "`Witness::consensus_decode` allocates before checking the payload."
   **Fixed on `master` (2026-10-17). Do not file.** `WitnessDecoder`
   grows from the bytes that arrive and reserves the index table only
-  after every element is read. 0.32.102 still allocates `count * 4 + 128`
+  after every element is read. 0.32.103 still allocates `count * 4 + 128`
   up front.
 
 - **RB-021. Partial merkle tree allocates eight bools per flag byte.**
@@ -198,7 +198,7 @@ regtest harnesses included.
   per flag before reading it." **Fixed on `master` (2026-10-17). Do not
   file.** Flag bytes go through `ByteVecDecoder`, which reserves as those
   bytes arrive, and the bit vector is built from the bytes read.
-  0.32.102 still builds `vec![false; n * 8]` first.
+  0.32.103 still builds `vec![false; n * 8]` first.
 
 - **RB-023. `VersionMessage::consensus_decode` leaves `user_agent` uncapped.**
   `VersionMessage` derives consensus decoding for `user_agent: String`, which
@@ -227,7 +227,7 @@ untrusted blocks the way Core does will, if it uses the obvious helper.
   **Title:** "Version is i32; BIP68 needs an unsigned compare."
   **Fixed on `master` (2026-10-17). Do not file.** [#4039](https://github.com/rust-bitcoin/rust-bitcoin/issues/4039)
   stored `Version` as `u32` with `to_u32()`. Wire `0xFFFFFFFF` is a large
-  version, so BIP68 still applies. 0.32.102 is still `Version(pub i32)`.
+  version, so BIP68 still applies. 0.32.103 is still `Version(pub i32)`.
 
 - **RB-011. Flag 0 does not decode.**
   Core `UnserializeTransaction` treats marker `0x00` plus flag `0x00` as a
@@ -271,7 +271,7 @@ untrusted blocks the way Core does will, if it uses the obvious helper.
   (`00 00 00 80 00`). The open issue is the non-minimal operand Core
   accepts with `MINIMALDATA` off: five zero bytes, `tx_valid.json`
   ("5 byte non-minimally-encoded arguments are valid"). Both public
-  readers on 0.32.102 return `NumericOverflow` for that operand and for
+  readers on 0.32.103 return `NumericOverflow` for that operand and for
   the minimal disable-flag operand.
 
 - **RB-015. `total_sigop_cost` is not `GetSigOpCost`.**

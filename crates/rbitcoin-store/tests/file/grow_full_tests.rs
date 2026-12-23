@@ -36,16 +36,8 @@ fn table_at_1mib(dir: &TempDir) -> TableFile {
     f
 }
 
-/// Disarms the injected `fallocate` faults on drop, also when a test panics.
 #[cfg(debug_assertions)]
-struct Armed(rbitcoin_store::io_handle::IoHandle);
-
-#[cfg(debug_assertions)]
-impl Drop for Armed {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_pwrite(self.0);
-    }
-}
+use rbitcoin_store::io_handle::FaultGuard;
 
 /// ENOSPC from `fallocate` fails the grow and moves neither the on-disk
 /// length nor `file_cap`.
@@ -56,7 +48,7 @@ fn injected_enospc_leaves_length_and_cap_unchanged() {
     let f = table_at_1mib(&dir);
     let h = f.write_handle();
     rbitcoin_store::io_handle::arm_fallocate_limit(h, MIB, false);
-    let _armed = Armed(h);
+    let _armed = FaultGuard::handle(h);
     let cap = f.file_cap.load(std::sync::atomic::Ordering::Acquire);
     let len = disk_len(&f);
     expect_enospc(f.ensure_capacity_grow(MIB + 4096));
@@ -73,7 +65,7 @@ fn partial_fallocate_is_rolled_back_when_need_does_not_fit() {
     let h = f.write_handle();
     // Room for 8 KiB more, then ENOSPC; the failed call keeps those blocks.
     rbitcoin_store::io_handle::arm_fallocate_limit(h, MIB + 8192, true);
-    let _armed = Armed(h);
+    let _armed = FaultGuard::handle(h);
     let len = disk_len(&f);
     expect_enospc(f.ensure_capacity_grow(MIB + 16384));
     assert_eq!(disk_len(&f), len, "the partial extend must be truncated");
@@ -93,7 +85,7 @@ fn slab_enospc_retries_at_need() {
     let f = table_at_1mib(&dir);
     let h = f.write_handle();
     rbitcoin_store::io_handle::arm_fallocate_limit(h, MIB + 8192, true);
-    let _armed = Armed(h);
+    let _armed = FaultGuard::handle(h);
     f.ensure_capacity_grow(MIB + 4096).unwrap();
     let cap = f.file_cap.load(std::sync::atomic::Ordering::Acquire);
     assert_eq!(cap, MIB + 4096, "grew to need, not to the 2 MiB slab");
@@ -110,7 +102,7 @@ fn interrupted_fallocate_is_retried_not_sparse() {
     let f = table_at_1mib(&dir);
     let h = f.write_handle();
     rbitcoin_store::io_handle::arm_fallocate_eintr(h, 3);
-    let _armed = Armed(h);
+    let _armed = FaultGuard::handle(h);
     f.ensure_capacity_grow(MIB + 4096).unwrap();
     let cap = f.file_cap.load(std::sync::atomic::Ordering::Acquire);
     assert!(cap >= MIB + 4096);

@@ -5,16 +5,13 @@ use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
-    Work,
-};
+use bitcoin::{Amount, BlockHash, CompactTarget, Transaction, TxOut, Txid, Work};
 use rbitcoin_consensus::{next_work_bits, ChainParams, Milestone};
 use rbitcoin_electrum::electrum_scripthash_hex;
 use rbitcoin_ibd::IbdConfig;
 use rbitcoin_net::{NetAddr, P2PNode};
-use rbitcoin_node::{run_p2p, NodeConfig};
-use rbitcoin_primitives::{Fk, Height, Network};
+use rbitcoin_node::NodeConfig;
+use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::Query;
 use rbitcoin_store::{script_hash, ScriptHashRecord};
 use rbitcoin_test::llvm_cov_wall;
@@ -22,33 +19,21 @@ use rbitcoin_test::mine::{
     coinbase_tx, mine_regtest_block, mine_regtest_block_at, regtest_genesis,
 };
 use rbitcoin_test::TestDatadir;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
-fn any_port() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
+use rbitcoin_test::listeners::any_port;
 
 fn spend_to(prev: Txid, value: Amount, script: Vec<u8>) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
         output: vec![TxOut {
             value,
             script_pubkey: ScriptBuf::from_bytes(script),
@@ -56,41 +41,14 @@ fn spend_to(prev: Txid, value: Amount, script: Vec<u8>) -> Transaction {
     }
 }
 
-/// Coinbases pay script A (`0x51`). One mature spend pays script B (`0x52`).
-fn fixture_chain() -> (Vec<bitcoin::Block>, BTreeSet<String>, BTreeSet<String>) {
-    let maturity = ChainParams::regtest().coinbase_maturity();
-    let genesis = regtest_genesis();
-    let mut blocks = vec![genesis.clone()];
-    let mut tip = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut script_a = BTreeSet::new();
-    let mut script_b = BTreeSet::new();
-
-    let height1 = mine_regtest_block(tip, time + 1, 1, vec![]);
-    let matured = height1.txdata[0].compute_txid();
-    script_a.insert(matured.to_string());
-    tip = height1.block_hash();
-    time = height1.header.time;
-    blocks.push(height1);
-
-    let last_pad = maturity + 1;
-    for height in 2..=last_pad {
-        let block = mine_regtest_block(tip, time + 1, height, vec![]);
-        script_a.insert(block.txdata[0].compute_txid().to_string());
-        tip = block.block_hash();
-        time = block.header.time;
-        blocks.push(block);
-    }
-
-    let spend = spend_to(matured, Amount::from_sat(49_0000_0000), vec![0x52]);
-    let spend_txid = spend.compute_txid().to_string();
-    let spend_block = mine_regtest_block(tip, time + 1, last_pad + 1, vec![spend]);
-    script_a.insert(spend_block.txdata[0].compute_txid().to_string());
-    script_a.insert(spend_txid.clone());
-    script_b.insert(spend_txid);
-    blocks.push(spend_block);
-    (blocks, script_a, script_b)
-}
+use rbitcoin_test::electrum::try_electrum_rpc_once;
+use rbitcoin_test::jsonrpc::{jsonrpc, try_jsonrpc, write_rpc_token};
+use rbitcoin_test::listeners::published_listener_within as published_listener;
+use rbitcoin_test::node::{
+    regtest_node_cfg, spawn_run_p2p, spawn_run_p2p_logs, stop_run_p2p, stop_run_p2p_logs,
+    RunLogs as StartupLogs,
+};
+use rbitcoin_test::{open_empty_regtest_snap, EmptySnap};
 
 async fn start_miner(dir: &Path) -> P2PNode {
     let query = Query::open_or_create_tiny(dir.join("store")).unwrap();
@@ -113,6 +71,41 @@ fn load_chain(miner: &P2PNode, blocks: &[bitcoin::Block]) {
     }
 }
 
+/// Start a miner on a copy of the shared H101 pad plus block 102 spending cb1 to `0x52`.
+async fn start_fixture_miner(dir: &Path) -> (P2PNode, BTreeSet<String>, BTreeSet<String>) {
+    let (query, blocks) = open_empty_regtest_snap(dir.join("store"), EmptySnap::H101);
+    let mut script_a = BTreeSet::new();
+    let mut script_b = BTreeSet::new();
+    for block in &blocks[1..] {
+        script_a.insert(block.txdata[0].compute_txid().to_string());
+    }
+    let matured = blocks[1].txdata[0].compute_txid();
+    let tip = blocks.last().unwrap();
+    let spend = spend_to(matured, Amount::from_sat(49_0000_0000), vec![0x52]);
+    let spend_txid = spend.compute_txid().to_string();
+    let spend_height = blocks.len() as u32;
+    let spend_block = mine_regtest_block(
+        tip.block_hash(),
+        tip.header.time + 600,
+        spend_height,
+        vec![spend],
+    );
+    script_a.insert(spend_block.txdata[0].compute_txid().to_string());
+    script_a.insert(spend_txid.clone());
+    script_b.insert(spend_txid);
+    let miner = P2PNode::start(
+        any_port(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .expect("miner listen");
+    miner.ingest_block(spend_block).expect("ingest 102");
+    (miner, script_a, script_b)
+}
+
 fn syncer_cfg(dir: &Path, miner: SocketAddr) -> NodeConfig {
     syncer_cfg_sh(dir, miner, true)
 }
@@ -120,37 +113,18 @@ fn syncer_cfg(dir: &Path, miner: SocketAddr) -> NodeConfig {
 // Every listener binds port 0. A bind-then-drop reserve raced the node's
 // own P2P bind onto the RPC port, and the test then spoke HTTP to P2P.
 fn syncer_cfg_sh(dir: &Path, miner: SocketAddr, shindex: bool) -> NodeConfig {
-    let mut cfg = NodeConfig::default()
-        .with_datadir(dir)
-        .with_network(Network::Regtest)
-        .with_p2p_listen(any_port())
-        .with_tiny_heads();
+    let mut cfg = regtest_node_cfg(dir);
     cfg.listen.connect = vec![NetAddr::Ip(miner)];
-    cfg.listen.use_seeds = false;
     cfg.listen.electrum = Some(any_port());
     cfg.shindex = shindex;
     cfg.rpc.listen = Some(any_port());
     cfg.max_tip_age_secs = Some(u64::MAX);
-    std::fs::write(dir.join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    write_rpc_token(dir);
     cfg
 }
 
 fn published_path(dir: &Path, name: &str) -> PathBuf {
     dir.join("run").join(format!("{name}.addr"))
-}
-
-/// The address `run_p2p` bound for `name`, from `{datadir}/run/{name}.addr`.
-async fn published_listener(dir: &Path, name: &str, wait: Duration) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(dir, name, wait).await
 }
 
 async fn wait_listeners(dir: &Path) -> (SocketAddr, SocketAddr) {
@@ -159,54 +133,17 @@ async fn wait_listeners(dir: &Path) -> (SocketAddr, SocketAddr) {
     (rpc, electrum)
 }
 
-/// A restart on the same datadir publishes fresh addresses; drop the last run's.
-fn spawn_run_p2p(cfg: NodeConfig) -> tokio::task::JoinHandle<Result<(), rbitcoin_node::NodeError>> {
-    match std::fs::remove_dir_all(cfg.datadir.path().join("run")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("clear published listeners: {e}"),
-    }
-    tokio::task::spawn_blocking(move || {
-        let _block = rbitcoin_net::BlockingRegion::enter();
-        tokio::runtime::Handle::current().block_on(run_p2p(cfg))
-    })
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
-
-/// `Err` only when the TCP connect fails, so a poll can retry it.
-async fn try_jsonrpc(addr: SocketAddr, method: &str, params: Value) -> std::io::Result<Value> {
-    rbitcoin_test::jsonrpc::try_jsonrpc(addr, method, params).await
-}
-
 async fn read_history_txids(
     electrum: SocketAddr,
     script: &[u8],
 ) -> Result<BTreeSet<String>, String> {
-    let mut stream = TcpStream::connect(electrum)
-        .await
-        .map_err(|e| format!("electrum connect: {e}"))?;
-    let req = json!({
-        "id": 1,
-        "jsonrpc": "2.0",
-        "method": "blockchain.scripthash.get_history",
-        "params": [electrum_scripthash_hex(script)]
-    })
-    .to_string()
-        + "\n";
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("electrum write: {e}"))?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("electrum read: {e}"))?;
-    let hist: Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("history json: {e} body={line}"))?;
+    let hist = try_electrum_rpc_once(
+        electrum,
+        "blockchain.scripthash.get_history",
+        json!([electrum_scripthash_hex(script)]),
+    )
+    .await
+    .map_err(|e| format!("electrum connect: {e}"))?;
     let rows = hist["result"].as_array().ok_or_else(|| format!("{hist}"))?;
     let mut out = BTreeSet::new();
     for row in rows {
@@ -222,19 +159,6 @@ async fn history_txids(electrum: SocketAddr, script: &[u8]) -> BTreeSet<String> 
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
-async fn stop_run_p2p(
-    rpc: SocketAddr,
-    node: tokio::task::JoinHandle<Result<(), rbitcoin_node::NodeError>>,
-) {
-    let _ = jsonrpc(rpc, "stop", json!([])).await;
-    match tokio::time::timeout(Duration::from_secs(20), node).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => panic!("run_p2p error after stop: {e}"),
-        Ok(Err(e)) => panic!("run_p2p join: {e}"),
-        Err(_) => panic!("run_p2p did not exit after stop"),
-    }
-}
-
 async fn wait_caught_up(
     rpc: SocketAddr,
     electrum: SocketAddr,
@@ -243,8 +167,7 @@ async fn wait_caught_up(
     script_a: &BTreeSet<String>,
     script_b: &BTreeSet<String>,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    rbitcoin_test::poll_until(Duration::from_secs(20), Duration::from_millis(50), || async {
         let count = jsonrpc(rpc, "getblockcount", json!([])).await;
         let best = jsonrpc(rpc, "getbestblockhash", json!([])).await;
         let height_ok = count["result"].as_u64() == Some(u64::from(height));
@@ -256,13 +179,12 @@ async fn wait_caught_up(
             && hist_a.as_ref() == Some(script_a)
             && hist_b.as_ref() == Some(script_b)
         {
-            return;
+            Ok(())
+        } else {
+            Err(format!("catch-up count={count} best={best} A={hist_a:?} B={hist_b:?} want height={height} {hash}"))
         }
-        if Instant::now() >= deadline {
-            panic!("catch-up count={count} best={best} A={hist_a:?} B={hist_b:?} want height={height} {hash}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
 }
 
 async fn assert_tip_view(rpc: SocketAddr, height: u32, hash: &str) {
@@ -302,19 +224,6 @@ fn mark_mtime(path: &Path) -> SystemTime {
         .unwrap_or_else(|e| panic!("metadata {}: {e}", path.display()))
         .modified()
         .unwrap()
-}
-
-fn copy_dir(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for ent in std::fs::read_dir(src).unwrap() {
-        let ent = ent.unwrap();
-        let to = dst.join(ent.file_name());
-        if ent.file_type().unwrap().is_dir() {
-            copy_dir(&ent.path(), &to);
-        } else {
-            std::fs::copy(ent.path(), &to).unwrap();
-        }
-    }
 }
 
 fn store_tip(store: &Path) -> u32 {
@@ -396,30 +305,35 @@ async fn extend_one(
     let before = history_txids(electrum, &[0x51]).await;
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let height = miner.tip_height().unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let got = history_txids(electrum, &[0x51]).await;
-        let count = jsonrpc(rpc, "getblockcount", json!([])).await;
-        let best = jsonrpc(rpc, "getbestblockhash", json!([])).await;
-        let added: BTreeSet<_> = got.difference(&before).cloned().collect();
-        if count["result"].as_u64() == Some(u64::from(height))
-            && best["result"].as_str() == Some(hash.as_str())
-            && added.len() == 1
-            && got.is_superset(&before)
-        {
-            script_a.extend(added);
-            assert_eq!(&got, script_a);
-            return (height, hash);
-        }
-        if Instant::now() >= deadline {
-            panic!("tip-follow height={height} {hash} history={got:?} count={count} best={best}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let (added, got) = rbitcoin_test::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || async {
+            let got = history_txids(electrum, &[0x51]).await;
+            let count = jsonrpc(rpc, "getblockcount", json!([])).await;
+            let best = jsonrpc(rpc, "getbestblockhash", json!([])).await;
+            let added: BTreeSet<_> = got.difference(&before).cloned().collect();
+            if count["result"].as_u64() == Some(u64::from(height))
+                && best["result"].as_str() == Some(hash.as_str())
+                && added.len() == 1
+                && got.is_superset(&before)
+            {
+                Ok((added, got))
+            } else {
+                Err(format!(
+                    "tip-follow height={height} {hash} history={got:?} count={count} best={best}"
+                ))
+            }
+        },
+    )
+    .await;
+    script_a.extend(added);
+    assert_eq!(&got, script_a);
+    (height, hash)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -520,7 +434,7 @@ async fn partial_with_an_unreachable_peer(miner_dir: &Path, synced: &mut Synced)
     let partial_tip =
         stop_ibd_below_tip(partial_dir.path().as_path(), miner_addr, synced.height).await;
     let held_dir = TestDatadir::new().unwrap();
-    copy_dir(&partial_dir.store_path(), &held_dir.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&partial_dir.store_path(), &held_dir.store_path());
 
     // The held copy restarts with its only peer unreachable: nothing listens
     // on port 1. The miner stays up, so the partial copy finishes during the
@@ -567,7 +481,7 @@ async fn crash_with_class_a_above_tip(miner: &P2PNode, synced: &mut Synced) {
         .expect("crash syncer ibd");
     node.shutdown().await;
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let matured = miner
         .query
         .reconstruct_block_at_height(Height(2))
@@ -647,10 +561,8 @@ fn indexed_cfg(dir: &Path, follow: Option<SocketAddr>) -> NodeConfig {
 async fn silent_headers_peer() -> SocketAddr {
     use bitcoin::p2p::Magic;
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
-    let addr = listener.local_addr().expect("addr");
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         let Ok((stream, from)) = listener.accept().await else {
             return;
@@ -734,18 +646,16 @@ async fn electrum_binds_while_follow_sends_no_headers() {
 }
 
 async fn follow_journey() {
-    let (blocks, script_a, script_b) = fixture_chain();
     let miner_dir = TestDatadir::new().unwrap();
-    let miner = start_miner(miner_dir.path().as_path()).await;
+    let (miner, script_a, script_b) = start_fixture_miner(miner_dir.path().as_path()).await;
     let miner_addr = miner.local_addr;
-    load_chain(&miner, &blocks);
     let mut synced = Synced {
         height: miner.tip_height().unwrap(),
         hash: miner.hub.tip_hash().unwrap().to_string(),
         script_a,
         script_b,
     };
-    assert_eq!(synced.height as usize, blocks.len() - 1);
+    assert_eq!(synced.height, 102);
 
     ibd_then_restart(miner, miner_addr, &mut synced).await;
     partial_with_an_unreachable_peer(miner_dir.path().as_path(), &mut synced).await;
@@ -764,22 +674,25 @@ async fn end_of_ibd_sh_interrupt() {
 }
 
 async fn wait_tip(rpc: SocketAddr, height: u32, hash: &str) {
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        let count = try_jsonrpc(rpc, "getblockcount", json!([])).await;
-        let best = try_jsonrpc(rpc, "getbestblockhash", json!([])).await;
-        if let (Ok(count), Ok(best)) = (count, best) {
-            if count["result"].as_u64() == Some(u64::from(height))
-                && best["result"].as_str() == Some(hash)
-            {
-                return;
+    rbitcoin_test::poll_until(
+        Duration::from_secs(40),
+        Duration::from_millis(50),
+        || async {
+            let count = try_jsonrpc(rpc, "getblockcount", json!([])).await;
+            let best = try_jsonrpc(rpc, "getbestblockhash", json!([])).await;
+            if let (Ok(count), Ok(best)) = (count, best) {
+                if count["result"].as_u64() == Some(u64::from(height))
+                    && best["result"].as_str() == Some(hash)
+                {
+                    return Ok(());
+                }
             }
-        }
-        if Instant::now() >= deadline {
-            panic!("shindex-off syncer did not reach height {height} {hash}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+            Err(format!(
+                "shindex-off syncer did not reach height {height} {hash}"
+            ))
+        },
+    )
+    .await;
 }
 
 async fn catch_without_index(dir: &Path, miner: SocketAddr, height: u32, hash: &str) {
@@ -825,8 +738,7 @@ async fn resume_until_history(
     let rpc = published_listener(dir, "rpc", Duration::from_secs(30)).await;
     // The port opens on the indexed tip. A block mined while the index was
     // built shows up after the follow headers round. Wait for that history.
-    let deadline = Instant::now() + llvm_cov_wall(30, 60);
-    loop {
+    rbitcoin_test::poll_until(llvm_cov_wall(30, 60), Duration::from_millis(50), || async {
         let hist_a = read_history_txids(electrum, &[0x51]).await.ok();
         let hist_b = read_history_txids(electrum, &[0x52]).await.ok();
         let count = try_jsonrpc(rpc, "getblockcount", json!([])).await.ok();
@@ -834,19 +746,18 @@ async fn resume_until_history(
         let tip_ok = count.as_ref().and_then(|v| v["result"].as_u64()) == Some(u64::from(height))
             && best.as_ref().and_then(|v| v["result"].as_str()) == Some(hash);
         if hist_a.as_ref() == Some(script_a) && hist_b.as_ref() == Some(script_b) && tip_ok {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
+            Ok(())
+        } else {
+            Err(format!(
                 "scripthash history did not catch height {height}: A {}/{} B {}/{} tip={tip_ok}",
                 hist_a.as_ref().map(|s| s.len()).unwrap_or(0),
                 script_a.len(),
                 hist_b.as_ref().map(|s| s.len()).unwrap_or(0),
                 script_b.len()
-            );
+            ))
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     assert_tip_view(rpc, height, hash).await;
     Resume {
         node,
@@ -880,7 +791,7 @@ async fn resume_pass1_and_restart(
 fn mine_one_a(miner: &P2PNode) -> (u32, String, String) {
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let height = miner.tip_height().unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
@@ -949,22 +860,20 @@ async fn contaminate_writebehind(dir: &Path, miner: &P2PNode, height: u32) {
 }
 
 async fn sh_interrupt_journey() {
-    let (blocks, script_a, script_b) = fixture_chain();
     let miner_dir = TestDatadir::new().unwrap();
-    let miner = start_miner(miner_dir.path().as_path()).await;
+    let (miner, script_a, script_b) = start_fixture_miner(miner_dir.path().as_path()).await;
     let miner_addr = miner.local_addr;
-    load_chain(&miner, &blocks);
     let height = miner.tip_height().unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
-    assert_eq!(height as usize, blocks.len() - 1);
+    assert_eq!(height, 102);
 
     let frozen = TestDatadir::new().unwrap();
     catch_without_index(frozen.path().as_path(), miner_addr, height, &hash).await;
     freeze_pass1(&frozen.store_path());
     let gap = TestDatadir::new().unwrap();
     let lie = TestDatadir::new().unwrap();
-    copy_dir(&frozen.store_path(), &gap.store_path());
-    copy_dir(&frozen.store_path(), &lie.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&frozen.store_path(), &gap.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&frozen.store_path(), &lie.store_path());
 
     let packed_at = resume_pass1_and_restart(
         frozen.path().as_path(),
@@ -1330,7 +1239,7 @@ fn extend_split(chain: &mut Vec<bitcoin::Block>, top: u32, halved: bool, skew: u
         let mut block = mine_regtest_block(prev.block_hash(), time, height, vec![]);
         if halved && height >= SPLIT_HALVING {
             block.txdata[0] = coinbase_tx(height, Amount::from_sat(25_0000_0000));
-            block.header.merkle_root = block.compute_merkle_root().unwrap();
+            rbitcoin_consensus::testutil::seal_merkle(&mut block);
             rbitcoin_consensus::grind_regtest_pow(&mut block.header);
         }
         chain.push(block);
@@ -1442,26 +1351,12 @@ async fn invalid_heavier_fork_journey() {
 }
 
 fn startup_cfg(dir: &Path, miner: SocketAddr, max_tip_age: u64) -> NodeConfig {
-    let mut cfg = NodeConfig::default()
-        .with_datadir(dir)
-        .with_network(Network::Regtest)
-        .with_p2p_listen(any_port())
-        .with_tiny_heads();
+    let mut cfg = regtest_node_cfg(dir);
     cfg.listen.connect = vec![NetAddr::Ip(miner)];
-    cfg.listen.use_seeds = false;
     cfg.shindex = false;
     cfg.rpc.listen = Some(any_port());
     cfg.max_tip_age_secs = Some(max_tip_age);
-    std::fs::write(dir.join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    write_rpc_token(dir);
     cfg
 }
 
@@ -1504,26 +1399,6 @@ fn plant_deep_heavy_header(q: &Query) -> [u8; 32] {
     hash
 }
 
-pub(crate) type StartupLogs = Vec<(rbitcoin_log::Level, String)>;
-
-pub(crate) fn spawn_run_p2p_logs(
-    cfg: NodeConfig,
-) -> tokio::task::JoinHandle<(Result<(), rbitcoin_node::NodeError>, StartupLogs)> {
-    match std::fs::remove_dir_all(cfg.datadir.path().join("run")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("clear published listeners: {e}"),
-    }
-    tokio::task::spawn_blocking(move || {
-        let _block = rbitcoin_net::BlockingRegion::enter();
-        rbitcoin_log::capture_logs(true);
-        let result = tokio::runtime::Handle::current().block_on(run_p2p(cfg));
-        let logs = rbitcoin_log::take_logs();
-        rbitcoin_log::capture_logs(false);
-        (result, logs)
-    })
-}
-
 async fn stop_logged(
     rpc: SocketAddr,
     node: tokio::task::JoinHandle<(Result<(), rbitcoin_node::NodeError>, StartupLogs)>,
@@ -1531,45 +1406,43 @@ async fn stop_logged(
     // RPC answers before startup chooses skip or catch-up. A chain already at
     // the target height is not that choice. The choice logs, then dials.
     wait_peer(rpc).await;
-    let _ = jsonrpc(rpc, "stop", json!([])).await;
-    match tokio::time::timeout(Duration::from_secs(20), node).await {
-        Ok(Ok((Ok(()), logs))) => logs,
-        Ok(Ok((Err(e), _))) => panic!("run_p2p error after stop: {e}"),
-        Ok(Err(e)) => panic!("run_p2p join: {e}"),
-        Err(_) => panic!("run_p2p did not exit after stop"),
-    }
+    stop_run_p2p_logs(rpc, node).await
 }
 
 async fn wait_height(rpc: SocketAddr, height: u32) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let count = jsonrpc(rpc, "getblockcount", json!([])).await;
-        if count["result"].as_u64() == Some(u64::from(height)) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("height {height} not reached: {count}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        || async {
+            let count = jsonrpc(rpc, "getblockcount", json!([])).await;
+            if count["result"].as_u64() == Some(u64::from(height)) {
+                Ok(())
+            } else {
+                Err(format!("height {height} not reached: {count}"))
+            }
+        },
+    )
+    .await;
 }
 
 /// One live peer: startup has logged its choice and dialed.
 async fn wait_peer(rpc: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
-        if info["result"]
-            .as_array()
-            .is_some_and(|peers| !peers.is_empty())
-        {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("no peer before stop: {info}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        || async {
+            let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+            if info["result"]
+                .as_array()
+                .is_some_and(|peers| !peers.is_empty())
+            {
+                Ok(())
+            } else {
+                Err(format!("no peer before stop: {info}"))
+            }
+        },
+    )
+    .await;
 }
 
 fn assert_startup(logs: &StartupLogs, skip: bool) {
@@ -1705,7 +1578,7 @@ async fn genesis_peer_journey() {
 
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
     wait_tip(rpc, 1, &hash).await;

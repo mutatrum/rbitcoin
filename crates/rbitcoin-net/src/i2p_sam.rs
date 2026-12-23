@@ -175,6 +175,12 @@ impl I2pSam {
         Self::connect_session(sam_addr, None, retry).await
     }
 
+    pub(crate) async fn connect_transient(sam_addr: SocketAddr) -> Result<Self, NetError> {
+        let (sam, _) =
+            Self::create_session(sam_addr, None, SAM_RETRY, SamMode::P2pTransient).await?;
+        Ok(sam)
+    }
+
     pub async fn connect_persistent(
         sam_addr: SocketAddr,
         dest_path: &Path,
@@ -488,12 +494,16 @@ struct NativeSession {
     stop: watch::Sender<bool>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static READY_PAUSE: std::cell::RefCell<Option<(
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
     static SHUTDOWN_LOCK: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const {
         std::cell::RefCell::new(None)
     };
@@ -509,7 +519,7 @@ pub fn observe_native_shutdown_lock() -> std::sync::mpsc::Receiver<()> {
 }
 
 /// Pause this thread immediately before and after the next native readiness publication.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn pause_native_ready() -> (
     std::sync::mpsc::Receiver<()>,
@@ -521,7 +531,7 @@ pub fn pause_native_ready() -> (
     (reached, resume)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn native_ready_checkpoint() {
     READY_PAUSE.with(|pause| {
         let mut pause = pause.borrow_mut();
@@ -832,7 +842,7 @@ impl NativeSession {
             {
                 return Err(AcceptFailure::Session(NetError::Disconnected));
             }
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             native_ready_checkpoint();
             let was_ready = self.peers.announced_p2p_i2p().is_some();
             self.peers.set_p2p_i2p_down(false);
@@ -843,7 +853,7 @@ impl NativeSession {
                 );
             }
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         native_ready_checkpoint();
         Ok(stream)
     }

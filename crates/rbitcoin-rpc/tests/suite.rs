@@ -5,28 +5,42 @@ mod blockstats;
 mod methods;
 mod server;
 
-/// Admit as an unattributed relay through
-/// [`rbitcoin_net::MempoolHub::accept_with_utxo`], the sync core that peer
-/// relay and orphan promotion ship.
+/// Admit through [`rbitcoin_net::MempoolHub::accept_tx_from_async`].
 pub(crate) trait Admit {
-    fn admit(
+    fn admit_from(
         &self,
         tx: &bitcoin::Transaction,
+        origin: rbitcoin_net::TxOrigin,
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError>;
-}
 
-impl Admit for rbitcoin_net::MempoolHub {
     fn admit(
         &self,
         tx: &bitcoin::Transaction,
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
-        self.accept_with_utxo(
-            tx,
-            &self.utxo_provider(),
-            rbitcoin_net::TxOrigin::Relay(None),
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
+        self.admit_from(tx, rbitcoin_net::TxOrigin::Relay(None))
+    }
+}
+
+impl Admit for std::sync::Arc<rbitcoin_net::MempoolHub> {
+    fn admit_from(
+        &self,
+        tx: &bitcoin::Transaction,
+        origin: rbitcoin_net::TxOrigin,
+    ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
+        let hub = std::sync::Arc::clone(self);
+        let tx = tx.clone();
+        let run = move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("admit runtime")
+                .block_on(hub.accept_tx_from_async(tx, origin))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run).join().expect("admit thread")
+        } else {
+            run()
+        }
     }
 }
 

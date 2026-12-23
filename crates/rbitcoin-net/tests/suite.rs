@@ -5,22 +5,6 @@ static ALLOC: alloc_count::Counting = alloc_count::Counting;
 
 mod alloc_count;
 
-/// Arm the tip-accept lane permit before any test thread starts. A node
-/// binary does not link this suite, so production never takes that lock.
-#[used]
-#[cfg_attr(
-    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-    link_section = ".init_array"
-)]
-#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
-#[cfg_attr(target_os = "windows", link_section = ".CRT$XCU")]
-static ENABLE_LANE_TEST_GATE: extern "C" fn() = {
-    extern "C" fn enable() {
-        rbitcoin_net::tip_accept::enable_lane_test_gate();
-    }
-    enable
-};
-
 mod asmap;
 mod ban;
 mod cache;
@@ -33,12 +17,12 @@ mod error;
 mod eviction;
 mod fee_history;
 mod fee_history_file;
+mod finish_join;
 mod i2p_native;
 mod i2p_sam;
 mod i2p_sam_control;
 mod i2p_sam_wire;
 mod inv_bucket;
-mod listen;
 mod log_burst;
 mod mempool_removed;
 mod mempool_sync;
@@ -57,6 +41,7 @@ mod root;
 mod seeds;
 mod service;
 mod socks;
+mod source_cap;
 mod test_accept;
 mod tip_accept;
 mod tx_relay;
@@ -66,10 +51,10 @@ mod v2;
 mod versionbits_warn;
 mod write_deadline;
 
-/// Admit through [`rbitcoin_net::MempoolHub::accept_with_utxo`], the sync core
-/// that peer relay and orphan promotion ship. A `Local` admit here does not
-/// wake the isolated broadcast loop; a test that turns that loop on admits
-/// with `accept_tx_from_async`.
+/// Admit through [`rbitcoin_net::MempoolHub::accept_tx_from_async`], the async
+/// path that peer relay and local submits ship. The task runs on a suite
+/// runtime and the caller blocks until it returns, so plain tests and
+/// `#[tokio::test]` tasks can both call it.
 pub(crate) trait Admit {
     fn admit_from(
         &self,
@@ -85,19 +70,26 @@ pub(crate) trait Admit {
     }
 }
 
-impl Admit for rbitcoin_net::MempoolHub {
+impl Admit for std::sync::Arc<rbitcoin_net::MempoolHub> {
     fn admit_from(
         &self,
         tx: &bitcoin::Transaction,
         origin: rbitcoin_net::TxOrigin,
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
-        self.accept_with_utxo(
-            tx,
-            &self.utxo_provider(),
-            origin,
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
+        let hub = std::sync::Arc::clone(self);
+        let tx = tx.clone();
+        let run = move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("admit runtime")
+                .block_on(hub.accept_tx_from_async(tx, origin))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run).join().expect("admit thread")
+        } else {
+            run()
+        }
     }
 }
 

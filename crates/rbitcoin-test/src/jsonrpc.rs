@@ -43,6 +43,7 @@ pub async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
 
 /// `{datadir}/rpc.token` (mode 0600) holding the password [`jsonrpc`] sends.
 pub fn write_rpc_token(datadir: &Path) {
+    std::fs::create_dir_all(datadir).unwrap();
     let path = datadir.join("rpc.token");
     std::fs::write(&path, "pass").unwrap();
     #[cfg(unix)]

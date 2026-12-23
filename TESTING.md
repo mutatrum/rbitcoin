@@ -169,6 +169,17 @@ Node-level scenarios still use `rbitcoin-test` (`TestDatadir`, `mine`, `chain_fi
 Class A TxApply fixtures call `rbitcoin_query::testutil::FixtureChain` (`connect_block` / `commit_class_a_only`), which converts once then uses shipped `archive_class_a_from_wire`.
 Do not put dummy-Block conversion on production `Query`.
 
+### Canonical shared fixtures (check before writing a new `#[test]`)
+
+| Need | Reuse |
+|------|-------|
+| Regtest genesis, `op_true_script`/`op_true_out`, `tx_v1`/`tx_v2`, `tx_in_rbf`/`tx_in_max`, `tx_out`, `seal_merkle` | `rbitcoin_consensus::testutil` |
+| Isolated scratch directory (auto-removed on drop; do not call `remove_dir_all`) | `rbitcoin_store::testutil::TempDir` / `rbitcoin_query::testutil::TempDir` |
+| Tiny `Query` + `TempDir`, Class A `TxApply` fixture chains | `rbitcoin_query::testutil::{tiny_query_labeled, FixtureChain}` |
+| Tiny regtest `ChainHub` + loopback helpers | `rbitcoin_net::testutil` |
+| Mempool test helpers | `rbitcoin_mempool::testutil` |
+| Live-node/multi-node journeys, RPC tokens, mature regtest pads | `rbitcoin-test` (`chain_fixture`, `jsonrpc::write_rpc_token`, `listeners`, `mine`) |
+
 ### Third-party deps and compile cost (2026-08)
 
 | Change | Why it helps the cycle |
@@ -201,12 +212,12 @@ cargo test --workspace
 ```
 
 On Windows and macOS, every PR runs `./scripts/ci-os-smoke.sh` (store
-IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). macOS also runs the
-optional `macos-test` job:
+IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). The required
+`macos` job then points `TMPDIR` at a ram disk and runs
 `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-(see Skip flushes below). See CONTRIBUTING (What works on each OS). No
-`libbitcoinconsensus` in the graph: `cargo tree -i bitcoinconsensus` must fail
-to resolve.
+on the same runner (see Skip flushes below). See CONTRIBUTING (What works on
+each OS). No `libbitcoinconsensus` in the graph: `cargo tree -i
+bitcoinconsensus` must fail to resolve.
 
 ### Artifact silos (do not mix)
 
@@ -276,7 +287,7 @@ The `test` job runs on a 1 GiB tmpfs with `REQUIRED` set, so a test that needs m
 The same wrapper sets the child's address space to `RBTC_TEST_AS_MB` (6144, 6 GiB) so a mutant that allocates without bound dies in the test process.
 `RBTC_TEST_AS_MB=0` leaves the caller's limit.
 
-`windows` and the required `macos` smoke job stay on real disk.
+`windows` and the required `macos` smoke step stay on real disk.
 Local opt-in: export the same variable with an absolute path.
 Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
 
@@ -295,10 +306,11 @@ To see what moved, compare medians of a few runs per side: `gh run download <run
 The times are wall per test while four run at once, under coverage instrumentation, and move with the runner's CPU model (the job logs it).
 Self-test: `./scripts/test-times.test.sh` (in `qc`).
 
-`macos-test` points `TMPDIR` at a ram disk
+The required `macos` job points `TMPDIR` at a ram disk
 ([`scripts/macos-test-ramdisk.sh`](scripts/macos-test-ramdisk.sh)) before
-the suite. Store tests still flush. `F_FULLFSYNC` on that disk returns
-instead of waiting on the machine's drive, which is the same idea as tmpfs.
+the workspace suite. The smoke step stays on real disk. Store tests still
+flush. `F_FULLFSYNC` on that disk returns instead of waiting on the
+machine's drive, which is the same idea as tmpfs.
 
 **Skip flushes (opt-in):** every `sync_all` / `sync_data` goes through `rbitcoin_store::durability`.
 On macOS a flush is `F_FULLFSYNC`, which waits on the whole drive.
@@ -307,7 +319,7 @@ So suites that run many stores at once queue behind each other and miss their wa
 `cargo test --workspace --features skip-flushes` turns flushes off before any test runs in the query, net, rpc, ibd, `rbitcoin-test`, electrum, esplora, sv2, and node suites (`-p <crate> --features skip-flushes` for one).
 On one Mac the first five took 1962 s with 24 failures, and 272 s with one failure that does not involve flushes.
 
-In the `macos-test` job, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
+In the `macos` job's workspace suite, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
 Node's `restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances` (290 connects) took 19.6 s against 0.6 s.
 
 A suite opts in with `skip-flushes = []` in its `Cargo.toml` and `rbitcoin_store::skip_flushes_before_main!();` at the top of `tests/suite.rs`.
@@ -322,7 +334,7 @@ A test that needs a real flush belongs in a suite that does not call the macro, 
 The `skip-flushes-call` and `skip-flushes-macro` ast-grep rules refuse the switch anywhere else.
 CI's `pread-release` job runs each suite's switch test with the flag.
 
-The `macos-test` job runs the whole workspace with the flag, but only the nine suites above skip flushes.
+The `macos` workspace suite runs the whole workspace with the flag, but only the nine suites above skip flushes.
 The rest, such as store and mempool, still flush.
 The workspace `cargo test` step in the required `test` job and `ci-os-smoke.sh` do not pass the flag, so every suite they run flushes.
 
@@ -673,7 +685,6 @@ If no peer, client, or operator can cause those lines, delete the production bra
 | `electrum_empty_chain_headers_subscribe_and_empty_scripthash` | Electrum | Empty store: `headers.subscribe` errors; scripthash history/balance/unspent/mempool empty |
 | `electrum_tweaks_subscribe_streams_then_done` | Electrum | `electrum_tweaks_subscribe_streams_then_done`. Details follow. |
 | `electrum_max_connections_rejects_extra_client` | Electrum | TCP cap drops the extra client |
-| `electrum_idle_timeout_disconnects_quiet_client` | Electrum | Idle timeout closes a quiet socket |
 | `esplora_broadcast_visible_in_rpc_and_electrum` | Node + Electrum + Esplora + RPC | `esplora_broadcast_visible_in_rpc_and_electrum`. Details follow. |
 | `listing_diff_finds_each_removal_reason_on_esplora` | Node + Esplora + RPC | `listing_diff_finds_each_removal_reason_on_esplora`. Details follow. |
 | `fee_history_backfills_from_the_chain_when_relay_starts` | Node + RPC | `run_p2p` on a mature regtest datadir, started twice; `generate` leaves IBD and turns relay on; the preload writes the fee history file and the restart extends it; with flow cold and too little history, `estimatesmartfee` answers Core's insufficient-data shape. Rates from a ready history are the hub's `far_horizon_follows_block_history_not_pool_tail`; the success object is `smart_fee_json` |
@@ -784,7 +795,7 @@ The resubmit is `duplicate`, and its heavier child becomes the tip.
 
 One regtest hub mined to height 130.
 
-The `nblocks=0` window is covered.
+The `nblocks=-1` window is covered.
 The journey also covers:
 - GBT fee and sigops (bare, P2SH, P2WSH).
 - sigop-adjusted mempool vsize (`getmempoolentry`, package retry, `blockmintxfee`; weight and the Esplora/Electrum histogram stay raw).
@@ -1138,9 +1149,13 @@ And a batch stored after one of its blocks failed is not planted and does not gr
 
 A fifth, on its own hub, because this node takes the forked peer's chain: once the fork height is confirmed and leaves the path, that peer is asked again, a peer that split where this node confirmed another block is not, and with no peer that holds a block by what it announced the header peer is asked too.
 
-A sixth, on its own hub, because a probe must say what a peer has: it asks after the path top alone.
-An empty reply there, or one from genesis that stops at the tip (this node's or Core's form), is asked again from the confirmed tip, where an empty reply is a chain that ends there.
-A reply on the top shows the path below it.
+A sixth, on its own hub, because a probe must say what a peer has: it asks after the path block below the top alone.
+A reply on that block starts with the top and shows the path, also from a peer whose chain ends at the top.
+One from genesis that stops at the tip (this node's or Core's form) is asked again from the confirmed tip, where an empty reply is a chain that ends there.
+With only the tip's child queued the probe asks from the tip at once.
+A peer on a sibling of the top shows the path below it and not the top.
+An empty reply, from a peer one block behind the top, is asked again from the confirmed tip.
+A peer whose chain ended and that then announces a later path block, or a block this node has not seen, is open to a probe again; a known block off the path does not reopen it.
 
 An announcement that crosses the probe leaves its ask open.
 The reply is not a walk answer, and one with a header the walk has not seen gets the walk's own ask.

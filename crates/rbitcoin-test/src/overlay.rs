@@ -78,11 +78,8 @@ pub fn ephemeral_addr() -> SocketAddr {
 }
 
 pub fn base_node(datadir: &Path) -> NodeConfig {
-    let mut cfg = NodeConfig::default()
-        .with_datadir(datadir)
-        .with_network(Network::Regtest)
-        .with_tiny_heads();
-    cfg.listen.use_seeds = false;
+    let mut cfg = crate::node::regtest_node_cfg(datadir);
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Auto;
     cfg.listen.discover = false;
     cfg.max_tip_age_secs = Some(u64::MAX);
     cfg
@@ -115,13 +112,7 @@ impl Drop for NodeProc {
 }
 
 pub async fn spawn_node(cfg: NodeConfig, rpc: SocketAddr) -> NodeProc {
-    // Dedicated blocking pool thread: `run_p2p` does tip-accept on the
-    // future that `block_on` polls. Tokio names spawn_blocking threads
-    // `tokio-rt-worker`; BlockingRegion is the same seam as live P2P tests.
-    let handle = tokio::task::spawn_blocking(move || {
-        let _block = rbitcoin_net::BlockingRegion::enter();
-        tokio::runtime::Handle::current().block_on(rbitcoin_node::run_p2p(cfg))
-    });
+    let handle = crate::node::spawn_run_p2p(cfg);
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if handle.is_finished() {
@@ -418,47 +409,36 @@ impl ControlGate {
 
 /// SOCKS domain CONNECT until the onion TCP port accepts (HSDir / ADD_ONION ready).
 pub async fn wait_socks_onion(proxy: SocketAddr, host: &str, port: u16, wall: Duration) {
-    let deadline = Instant::now() + wall;
-    loop {
+    crate::poll_until(wall, Duration::from_millis(200), || async {
         let dialer = rbitcoin_net::Dialer::socks(proxy, true);
-        match dialer.connect_domain(host, port).await {
-            Ok(_) => return,
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    panic!("SOCKS onion {host}:{port} wall {wall:?}: {e}");
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+        dialer
+            .connect_domain(host, port)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("SOCKS onion {host}:{port} wall {wall:?}: {e}"))
+    })
+    .await;
 }
 
 /// SAM STREAM CONNECT until the dest accepts (leaseset published on the private mesh).
 /// One throwaway session, then drop it before the product node uses this SAM.
 pub async fn wait_i2p_stream(sam: SocketAddr, dest_b32: &str, wall: Duration) {
     let deadline = Instant::now() + wall;
-    let session = loop {
-        match rbitcoin_net::I2pSam::connect(sam, rbitcoin_net::SAM_RETRY_TEST).await {
-            Ok(s) => break s,
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    panic!("I2P session {sam} wall {wall:?}: {e}");
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    loop {
-        match session.stream_connect(dest_b32).await {
-            Ok(_) => return,
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    panic!("I2P STREAM {dest_b32} wall {wall:?}: {e}");
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let session = crate::poll_until(wall, Duration::from_millis(500), || async {
+        rbitcoin_net::I2pSam::connect(sam, rbitcoin_net::SAM_RETRY_TEST)
+            .await
+            .map_err(|e| format!("I2P session {sam} wall {wall:?}: {e}"))
+    })
+    .await;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    crate::poll_until(remaining, Duration::from_millis(500), || async {
+        session
+            .stream_connect(dest_b32)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("I2P STREAM {dest_b32} wall {wall:?}: {e}"))
+    })
+    .await;
 }
 
 pub async fn wait_onion_port(rpc: SocketAddr, port: u16, wall: Duration) -> String {
@@ -552,17 +532,14 @@ pub async fn socks_electrum_rpc(
 }
 
 pub async fn wait_file(path: &Path, wall: Duration) -> String {
-    let deadline = Instant::now() + wall;
-    loop {
+    crate::poll_until(wall, Duration::from_millis(100), || async {
         if let Ok(s) = std::fs::read_to_string(path) {
             let t = s.trim();
             if !t.is_empty() {
-                return t.to_string();
+                return Ok(t.to_string());
             }
         }
-        if Instant::now() >= deadline {
-            panic!("missing {} after {wall:?}", path.display());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        Err(format!("missing {} after {wall:?}", path.display()))
+    })
+    .await
 }

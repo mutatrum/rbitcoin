@@ -695,6 +695,18 @@ impl Store {
         layout: StoreLayout,
         head: crate::address_head::HeadLayout,
     ) -> Result<Self, StoreError> {
+        Self::create_layout_with_head_and_spend_policy(
+            layout,
+            head,
+            crate::spend_delta::Policy::DEFAULT,
+        )
+    }
+
+    pub(crate) fn create_layout_with_head_and_spend_policy(
+        layout: StoreLayout,
+        head: crate::address_head::HeadLayout,
+        spend_policy: crate::spend_delta::Policy,
+    ) -> Result<Self, StoreError> {
         // SH open-address shards open many FDs; raise soft nofile before create.
         crate::file::ensure_nofile_budget();
         let path = layout.dir.clone();
@@ -707,7 +719,13 @@ impl Store {
         }
         let seqsigwit_dir = resolve_seqsigwit_dir(&layout)?;
         let opts = layout.open_opts();
-        let txs = TxTable::create_with_head_layout_seqsigwit(&path, &seqsigwit_dir, head, opts)?;
+        let txs = TxTable::create_with_head_layout_seqsigwit_and_spend_policy(
+            &path,
+            &seqsigwit_dir,
+            head,
+            opts,
+            spend_policy,
+        )?;
         if layout.is_split() {
             write_seqsigwit_reloc(&path)?;
         }

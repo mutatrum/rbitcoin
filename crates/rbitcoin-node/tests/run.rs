@@ -1,24 +1,440 @@
 use rbitcoin_net::send_queue::{PeerOutRx, Queued};
-use rbitcoin_net::{AddrMan, Dialer, PeerConnType, TipEvent};
+use rbitcoin_net::{AddrMan, Dialer, NetAddr, PeerConnType, TipEvent};
 use rbitcoin_node::config::{parse_btc_to_sat, NodeConfig, NodeEnv};
 use rbitcoin_node::run::*;
+use rbitcoin_primitives::{Fk, Height, Network};
 use rbitcoin_query::Query;
+use rbitcoin_store::testutil::TempDir;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
-fn tiny_regtest(dir: impl AsRef<std::path::Path>) -> NodeConfig {
+
+fn tiny_regtest(dir: impl AsRef<Path>) -> NodeConfig {
     NodeConfig::default()
         .with_datadir(dir.as_ref())
-        .with_network(rbitcoin_primitives::Network::Regtest)
+        .with_network(Network::Regtest)
         .with_tiny_heads()
 }
 
-/// The index read happens after the work floor, and never when the index is off.
+fn scratch(label: &str) -> TempDir {
+    TempDir::labeled(label).unwrap()
+}
+
+fn headless_node_cfg(dir: &Path, network: Network) -> NodeConfig {
+    let mut cfg = NodeConfig::default()
+        .with_datadir(dir)
+        .with_network(network)
+        .with_tiny_heads();
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+    cfg.listen.use_seeds = false;
+    cfg.max_run_secs = Some(0);
+    cfg
+}
+
+fn capture_logs_during<R>(f: impl FnOnce() -> R) -> (R, Vec<(rbitcoin_log::Level, String)>) {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            rbitcoin_log::capture_logs(false);
+        }
+    }
+    rbitcoin_log::capture_logs(true);
+    let _guard = Guard;
+    let out = f();
+    let lines = rbitcoin_log::take_logs();
+    (out, lines)
+}
+
+async fn primed_interval(d: Duration) -> tokio::time::Interval {
+    let mut iv = tokio::time::interval(d);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    iv.tick().await;
+    iv
+}
+
+fn version_msg(addr: SocketAddr, relay: bool) -> bitcoin::p2p::message_network::VersionMessage {
+    bitcoin::p2p::message_network::VersionMessage {
+        version: bitcoin::p2p::PROTOCOL_VERSION,
+        services: bitcoin::p2p::ServiceFlags::NETWORK | bitcoin::p2p::ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: bitcoin::p2p::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: 0,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay,
+    }
+}
+
+fn placeholder_sock() -> SocketAddr {
+    "0.0.0.0:8333".parse().unwrap()
+}
+
+fn i2p_addr(tag: u8) -> NetAddr {
+    NetAddr::I2p {
+        dest: [tag; 32],
+        port: 0,
+    }
+}
+
+fn onion_addr(tag: u8) -> NetAddr {
+    NetAddr::Onion {
+        pk: [tag; 32],
+        port: 8333,
+    }
+}
+
+fn book_with(addrs: &[SocketAddr], onion: &[NetAddr], i2p: &[NetAddr]) -> Arc<Mutex<AddrMan>> {
+    let mut book = AddrMan::new();
+    if !onion.is_empty() {
+        book.set_onion_reachable(true);
+    }
+    if !i2p.is_empty() {
+        book.set_i2p_reachable(true);
+    }
+    for addr in addrs {
+        book.add(*addr);
+    }
+    for addr in onion.iter().chain(i2p.iter()) {
+        book.add_addr(*addr);
+    }
+    Arc::new(Mutex::new(book))
+}
+
+fn peer_hub_with_dialer() -> (
+    Arc<rbitcoin_net::PeerHub>,
+    tokio::sync::mpsc::UnboundedReceiver<rbitcoin_net::DialRequest>,
+) {
+    let peers = rbitcoin_net::PeerHub::new();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    peers.set_dialer(tx);
+    (peers, rx)
+}
+
+fn register_peer(
+    peers: &Arc<rbitcoin_net::PeerHub>,
+    net: NetAddr,
+    typ: PeerConnType,
+) -> Arc<rbitcoin_net::LivePeer> {
+    let sock = net.socket_addr().unwrap_or_else(placeholder_sock);
+    peers.register_net(
+        sock,
+        net,
+        sock,
+        &version_msg(sock, false),
+        typ == PeerConnType::Inbound,
+        typ,
+    )
+}
+
+fn dial_sockets(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rbitcoin_net::DialRequest>,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    while let Ok(req) = rx.try_recv() {
+        assert_eq!(req.typ, PeerConnType::OutboundFullRelay);
+        match req.target {
+            rbitcoin_net::DialTarget::Socket(addr) => out.push(addr),
+            other => panic!("expected a socket dial, got {other}"),
+        }
+    }
+    out
+}
+
+fn dial_strings(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rbitcoin_net::DialRequest>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(req) = rx.try_recv() {
+        assert_eq!(req.typ, PeerConnType::OutboundFullRelay);
+        out.push(req.target.to_string());
+    }
+    out
+}
+
+fn diversity_hub() -> (
+    Arc<rbitcoin_net::PeerHub>,
+    Vec<Arc<rbitcoin_net::peers::LivePeer>>,
+) {
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_mock_now(1_700_000_000);
+    let mut rows = Vec::new();
+    for i in 1..=15 {
+        let addr: SocketAddr = format!("45.{i}.0.1:8333").parse().unwrap();
+        rows.push(register_peer(
+            &peers,
+            NetAddr::Ip(addr),
+            PeerConnType::OutboundFullRelay,
+        ));
+    }
+    rows.push(register_peer(
+        &peers,
+        onion_addr(51),
+        PeerConnType::OutboundFullRelay,
+    ));
+    (peers, rows)
+}
+
+struct OutboundRegtestNode {
+    _dir: TempDir,
+    node: rbitcoin_net::P2PNode,
+    mempool: Arc<rbitcoin_net::MempoolHub>,
+    config: NodeConfig,
+}
+
+async fn outbound_regtest_node(label: &str, blocksonly: bool, fresh: bool) -> OutboundRegtestNode {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_net::{MempoolHub, P2PNode};
+
+    let dir = scratch(label);
+    let mut config = tiny_regtest(dir.path());
+    config.mempool.blocksonly = blocksonly;
+    let node = P2PNode::start_outbound_only(
+        Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test/".into(),
+        0,
+        Dialer::Direct,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    if fresh {
+        node.hub.finished_ibd.store(true, Ordering::Release);
+    }
+    let mempool = MempoolHub::open(dir.path().join("mempool"), Arc::clone(&node.query)).unwrap();
+    assert!(
+        node.hub.attach_mempool(Arc::clone(&mempool)).is_ok(),
+        "mempool attaches once"
+    );
+    OutboundRegtestNode {
+        _dir: dir,
+        node,
+        mempool,
+        config,
+    }
+}
+
+async fn accept_socks5_domain_connect(
+    listener: tokio::net::TcpListener,
+    require_auth: bool,
+) -> (String, u16) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut greeting = [0; 2];
+    socket.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting[0], 5);
+    let mut methods = vec![0; greeting[1] as usize];
+    socket.read_exact(&mut methods).await.unwrap();
+    if require_auth {
+        assert!(
+            methods.contains(&2),
+            "addrfetch uses isolated SOCKS credentials"
+        );
+    }
+    if methods.contains(&2) {
+        socket.write_all(&[5, 2]).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 1);
+        let username_len = socket.read_u8().await.unwrap();
+        let mut username = vec![0; username_len as usize];
+        socket.read_exact(&mut username).await.unwrap();
+        let password_len = socket.read_u8().await.unwrap();
+        let mut password = vec![0; password_len as usize];
+        socket.read_exact(&mut password).await.unwrap();
+        if require_auth {
+            assert!(!username.is_empty() && !password.is_empty());
+        }
+        socket.write_all(&[1, 0]).await.unwrap();
+    } else {
+        socket.write_all(&[5, 0]).await.unwrap();
+    }
+    let mut header = [0; 5];
+    socket.read_exact(&mut header).await.unwrap();
+    assert_eq!(&header[..4], &[5, 1, 0, 3]);
+    let mut host = vec![0; header[4] as usize];
+    socket.read_exact(&mut host).await.unwrap();
+    let port = socket.read_u16().await.unwrap();
+    socket
+        .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    (String::from_utf8(host).unwrap(), port)
+}
+
+fn connect_coinbase_block0(q: &Query, txid_tag: u8, output_script: Vec<u8>) {
+    use rbitcoin_query::testutil::{fixture_coinbase_tx, fixture_header, FixtureChain};
+
+    let mut txid = [0u8; 32];
+    txid[31] = txid_tag;
+    let mut ta = fixture_coinbase_tx(txid, 1, vec![0x04, 1], 50_0000_0000, output_script);
+    ta.inputs[0].witness = vec![vec![0x22]];
+    let header = fixture_header(0, 0, Fk::NULL, None, std::slice::from_ref(&ta));
+    q.connect_block(Height(0), &header, &[ta]).unwrap();
+}
+
+fn publish_empty_packed_sh_shard(q: &Query) {
+    let bump = q.store().scripthash.alloc_bump();
+    let session = q.store().scripthash.pack_shard_session(0).unwrap();
+    let pack = session.finish_pack().unwrap();
+    assert_eq!(pack.bump, bump);
+    q.store().scripthash.publish_packed_shard(0, pack).unwrap();
+}
+
+fn open_signet_err(dir: &Path, challenge: Option<&str>) -> String {
+    open_and_close(tiny_signet(dir, challenge))
+        .unwrap_err()
+        .to_string()
+}
+
+#[cfg(unix)]
+struct TestChild {
+    child: Option<std::process::Child>,
+    rx: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+#[cfg(unix)]
+impl TestChild {
+    fn spawn(test_name: &str, envs: &[(&str, &str)], pipe_output: bool) -> Self {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.arg("--exact").arg(test_name).arg("--test-threads=1");
+        if pipe_output {
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        } else {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn node");
+        let rx = pipe_output.then(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            for pipe in [
+                Box::new(child.stdout.take().expect("stdout")) as Box<dyn std::io::Read + Send>,
+                Box::new(child.stderr.take().expect("stderr")),
+            ] {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for line in std::io::BufRead::lines(std::io::BufReader::new(pipe)) {
+                        if tx.send(line.unwrap_or_default()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            rx
+        });
+        Self {
+            child: Some(child),
+            rx,
+        }
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.as_mut()?.try_wait().expect("try_wait")
+    }
+
+    fn signal_and_wait(
+        &mut self,
+        sig: libc::c_int,
+        timeout: Duration,
+        ctx: &str,
+    ) -> (std::process::ExitStatus, Vec<String>) {
+        let child = self.child.as_mut().expect("child still running");
+        // SAFETY: `child` is the node process this test spawned with a handler
+        // installed for `sig` (SIGTERM, SIGHUP, SIGUSR1, or SIGUSR2).
+        let rc = unsafe { libc::kill(child.id() as i32, sig) };
+        assert_eq!(rc, 0, "{ctx}: kill({sig})");
+        let signalled = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                signalled.elapsed() <= timeout,
+                "{ctx}: signal {sig} did not finish shutdown within {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        self.child = None;
+        let out = self
+            .rx
+            .take()
+            .map(|rx| rx.iter().collect())
+            .unwrap_or_default();
+        (status, out)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn wait_node_following(health: SocketAddr, ctx: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let body = http_get_body(health, "/progress").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if v["phase"].as_str() == Some("following") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{ctx}: node never reached following phase: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn deferred_wallet_cfg(dir: &Path, shindex: bool) -> NodeConfig {
+    let mut floor = [0u8; 32];
+    floor[31] = 8;
+    let mut cfg = tiny_regtest(dir);
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+    cfg.listen.use_seeds = false;
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
+    cfg.listen.esplora = Some(rbitcoin_esplora::server::EsploraListen::Tcp(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.shindex = shindex;
+    cfg.minimum_chain_work = Some(floor);
+    cfg
+}
+
+async fn electrum_call(
+    reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    req: &str,
+) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+    reader.get_mut().write_all(b"\n").await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .expect("electrum reply timed out")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Wallet listener gating, stale-follow headroom, and standing relay when
+/// `--trust-peer` is combined with `--proxy`/`--onion`.
 #[test]
-fn scripthash_read_waits_until_min_chain_work() {
+fn wallet_listener_gates_stale_room_and_trust_proxy_relay() {
     let mut reads = 0;
     assert!(!wallet_listeners_ready(false, true, || {
         reads += 1;
@@ -35,43 +451,27 @@ fn scripthash_read_waits_until_min_chain_work() {
         false
     }));
     assert_eq!(reads, 1);
-}
 
-/// `--sh-index` off still binds Electrum/Esplora. Address methods fail
-/// closed inside the servers; the listeners themselves are not the gate.
-#[test]
-fn listeners_ready_without_sh_index() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-shoff-listen-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
+    let dir = scratch("shoff-listen");
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     let gates = enter_tip_mode(&q, None, false);
-    assert!(gates.tip_follow_ready);
-    assert!(
-        gates.sh_tip_ready,
-        "Electrum/Esplora bind when --sh-index is off"
-    );
-    assert!(!q.sh_index_enabled());
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert!(gates.tip_follow_ready && gates.sh_tip_ready && !q.sh_index_enabled());
 
-#[test]
-fn stale_follow_needs_room_at_max_outbound() {
-    assert!(!stale_follow_needs_room(0, 16));
-    assert!(!stale_follow_needs_room(15, 16));
-    assert!(stale_follow_needs_room(16, 16));
-    assert!(stale_follow_needs_room(31, 16));
-    assert!(stale_follow_needs_room(1, 1));
-    assert!(!stale_follow_needs_room(0, 1));
-}
+    for (outbound, max, want) in [
+        (0, 16, false),
+        (15, 16, false),
+        (16, 16, true),
+        (31, 16, true),
+        (1, 1, true),
+        (0, 1, false),
+    ] {
+        assert_eq!(
+            stale_follow_needs_room(outbound, max),
+            want,
+            "{outbound}/{max}"
+        );
+    }
 
-/// `--proxy` or `--onion` with `--trust-peer` must not turn on isolated
-/// broadcast. This node's own txs go out on the standing session.
-#[test]
-fn review_trust_proxy_uses_standing_relay() {
     let mut cfg = NodeConfig::default();
     assert!(!proxy_or_onion_without_trust(&cfg));
     let socks: SocketAddr = "127.0.0.1:9050".parse().unwrap();
@@ -80,7 +480,7 @@ fn review_trust_proxy_uses_standing_relay() {
     cfg.listen.proxy = None;
     cfg.listen.onion = Some(socks);
     assert!(proxy_or_onion_without_trust(&cfg));
-    cfg.trust_peer = Some(rbitcoin_net::NetAddr::Ip("192.0.2.1:8333".parse().unwrap()));
+    cfg.trust_peer = Some(NetAddr::Ip("192.0.2.1:8333".parse().unwrap()));
     assert!(!proxy_or_onion_without_trust(&cfg));
     cfg.listen.onion = None;
     cfg.listen.proxy = Some(socks);
@@ -91,17 +491,13 @@ fn review_trust_proxy_uses_standing_relay() {
 fn trust_peer_dials_only_that_peer() {
     use rbitcoin_node::cli::{operator_config_from_args, OperatorArgs};
     use rbitcoin_node::config::P2pListen;
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-trust-dial-{n}"));
+    let dir = scratch("trust-dial");
     let addr = "192.0.2.1:8333";
     let cfg = match operator_config_from_args(
         [
             "rbitcoin-node",
             "--datadir",
-            dir.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
             "--network",
             "regtest",
             "--trust-peer",
@@ -134,8 +530,8 @@ fn trust_peer_dials_only_that_peer() {
         !open.is_empty(),
         "the peers file is still a dial target when trust-peer is off"
     );
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(book));
-    let pinned = rbitcoin_net::NetAddr::Ip(addr.parse().unwrap());
+    let shared = Arc::new(Mutex::new(book));
+    let pinned = NetAddr::Ip(addr.parse().unwrap());
     let trust_book = rbitcoin_ibd::PeerBookSession::new(ibd_shared_peers(true, &shared), &[pinned]);
     let trust_cands = trust_book
         .book()
@@ -151,150 +547,80 @@ fn trust_peer_dials_only_that_peer() {
             .any(|a| a.to_string() == "198.51.100.9:8333"),
         "flag off still dials the peers file: {open_cands:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn follow_dial_targets_connect_bypasses_diversity() {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    let mut am = AddrMan::new();
-    am.add(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 0, 1)), 8333));
-    am.add(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 0, 1)), 8333));
-    let connect = vec![rbitcoin_net::NetAddr::Ip(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        8333,
-    ))];
-    let occupied = vec![rbitcoin_net::NetAddr::Ip(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(1, 2, 0, 9)),
-        8333,
-    ))];
-    let want = vec![rbitcoin_net::NetAddr::Ip(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        8333,
-    ))];
-    assert_eq!(follow_dial_targets(&connect, &am, 8, &occupied, &[]), want);
-    // Core reports `-connect` peers as `manual`; addrman picks are full relay.
-    assert_eq!(follow_dial_type(&connect), PeerConnType::Manual);
-    assert_eq!(follow_dial_type(&[]), PeerConnType::OutboundFullRelay);
-}
+fn seednode_window_and_delay_timing() {
+    let started = 1_700_000_000u64;
+    for (start, now, want) in [
+        (0, 1_700_000_011, false),
+        (started, started, false),
+        (started, started + 9, false),
+        (started, started + 11, true),
+    ] {
+        assert_eq!(seednode_delay_elapsed(start, now), want, "{start}->{now}");
+    }
 
-#[test]
-fn seednode_window_ignores_the_catchup_dial() {
+    // Arming with queued follow dials drops the stale catch-up sample.
     let clock = rbitcoin_consensus::clock::NodeClock::new();
-    clock.set_mock(1_700_000_000);
+    clock.set_mock(started as i64);
     clock.note_connection_attempt();
     let catch_up = clock.connection_attempt_at();
     clock.set_mock((catch_up + 11) as i64);
-    assert!(
-        seednode_delay_elapsed(catch_up, clock.now_secs()),
-        "a catch-up dial is already 11s old when follow starts"
-    );
+    assert!(seednode_delay_elapsed(catch_up, clock.now_secs()));
     arm_seednode_follow_wait(&clock, 1);
-    assert!(
-        seednode_window_start(clock.connection_attempt_at()).is_none(),
-        "arming the follow wait drops the catch-up sample"
-    );
+    assert!(seednode_window_start(clock.connection_attempt_at()).is_none());
     clock.note_connection_attempt();
     let follow = seednode_window_start(clock.connection_attempt_at()).expect("follow dial");
     assert_ne!(follow, catch_up);
-    assert!(
-        !seednode_delay_elapsed(follow, clock.now_secs()),
-        "the follow dial is the new sample, so the old jump must not add seeds"
-    );
+    assert!(!seednode_delay_elapsed(follow, clock.now_secs()));
     clock.set_mock((follow + 11) as i64);
     assert_eq!(
         seednode_window_start(clock.connection_attempt_at()),
-        Some(follow),
-        "setmocktime during the follow hold must not move that sample"
+        Some(follow)
     );
     assert!(seednode_delay_elapsed(follow, clock.now_secs()));
-}
 
-#[test]
-fn seednode_window_opens_at_arm_when_follow_queues_no_dial() {
+    // Arming with zero queued follow dials opens the window at arm time.
     let clock = rbitcoin_consensus::clock::NodeClock::new();
-    clock.set_mock(1_700_000_000);
+    clock.set_mock(started as i64);
     clock.note_connection_attempt();
     let catch_up = clock.connection_attempt_at();
     clock.set_mock((catch_up + 11) as i64);
-    assert!(
-        seednode_delay_elapsed(catch_up, clock.now_secs()),
-        "the catch-up dial is already old when follow has nothing to dial"
-    );
+    assert!(seednode_delay_elapsed(catch_up, clock.now_secs()));
     arm_seednode_follow_wait(&clock, 0);
-    let started = seednode_window_start(clock.connection_attempt_at())
-        .expect("no follow dial opens the window at arm time");
-    assert_ne!(started, catch_up);
-    assert_eq!(started, clock.now_secs());
-    assert!(
-        !seednode_delay_elapsed(started, clock.now_secs()),
-        "arm time itself is not already 10s old"
-    );
-    clock.set_mock((started + 11) as i64);
+    let arm = seednode_window_start(clock.connection_attempt_at()).expect("arm time");
+    assert!(arm != catch_up && arm == clock.now_secs());
+    assert!(!seednode_delay_elapsed(arm, clock.now_secs()));
+    clock.set_mock((arm + 11) as i64);
     assert_eq!(
         seednode_window_start(clock.connection_attempt_at()),
-        Some(started),
-        "setmocktime must not move the arm sample"
+        Some(arm)
     );
-    assert!(seednode_delay_elapsed(started, clock.now_secs()));
-}
+    assert!(seednode_delay_elapsed(arm, clock.now_secs()));
 
-#[test]
-fn seednode_window_stays_on_the_dial_when_mock_jumps() {
+    // Without catch-up, the window stays anchored on the dial across mock jumps.
     let clock = rbitcoin_consensus::clock::NodeClock::new();
-    clock.set_mock(1_700_000_000);
-    assert!(
-        seednode_window_start(clock.connection_attempt_at()).is_none(),
-        "no dial yet"
-    );
+    clock.set_mock(started as i64);
+    assert!(seednode_window_start(clock.connection_attempt_at()).is_none());
     clock.note_connection_attempt();
-    let started = seednode_window_start(clock.connection_attempt_at()).expect("dial sample");
-    clock.set_mock((started + 11) as i64);
+    let dial = seednode_window_start(clock.connection_attempt_at()).expect("dial sample");
+    clock.set_mock((dial + 11) as i64);
     assert_eq!(
         seednode_window_start(clock.connection_attempt_at()),
-        Some(started),
-        "setmocktime must not move the dial sample"
+        Some(dial)
     );
-    assert!(
-        seednode_delay_elapsed(started, clock.now_secs()),
-        "setmocktime(now+11) after the dial opens the seednode window"
-    );
-    assert!(
-        !seednode_delay_elapsed(clock.now_secs(), clock.now_secs()),
-        "sampling the clock after the jump starts the wait at the mock"
-    );
+    assert!(seednode_delay_elapsed(dial, clock.now_secs()));
+    assert!(!seednode_delay_elapsed(clock.now_secs(), clock.now_secs()));
 }
 
 #[test]
-fn seednode_delay_starts_at_the_first_dial() {
-    assert!(
-        !seednode_delay_elapsed(0, 1_700_000_011),
-        "no dial yet, so a clock jump must not add the seednode"
-    );
-    let started = 1_700_000_000u64;
-    assert!(
-        !seednode_delay_elapsed(started, started),
-        "the dial itself must not add the seednode"
-    );
-    assert!(
-        !seednode_delay_elapsed(started, started + 9),
-        "nine seconds is still inside the addrman window"
-    );
-    assert!(
-        seednode_delay_elapsed(started, started + 11),
-        "setmocktime(now+11) after the dial must open the window"
-    );
-}
-
-#[test]
-fn seednodes_are_off_under_connect() {
+fn seednodes_connect_pinning_and_hostname_resolution() {
     let mut listen = NodeConfig::default().listen;
     assert!(!seednodes_allowed(&listen), "no seednodes");
     listen.seednodes = vec!["127.0.0.1:18444".into()];
     assert!(seednodes_allowed(&listen));
-    listen.connect = vec![rbitcoin_net::NetAddr::Ip(
-        "127.0.0.1:18445".parse().unwrap(),
-    )];
+    listen.connect = vec![NetAddr::Ip("127.0.0.1:18445".parse().unwrap())];
     assert!(
         !seednodes_allowed(&listen),
         "Core skips seednodes under -connect"
@@ -302,18 +628,11 @@ fn seednodes_are_off_under_connect() {
     listen.connect.clear();
     listen.connect_dns = vec!["localhost:18445".into()];
     assert!(!seednodes_allowed(&listen), "a --connect hostname pins too");
-}
 
-/// `--seed-node` looks up a hostname. A bare name takes the chain port. An
-/// IP literal does not go through DNS. Under `--proxy` the name is kept for
-/// the proxy, which is the same pin as `--connect`.
-#[test]
-fn seednode_hostname_resolves_with_the_default_port() {
-    let network = rbitcoin_primitives::Network::Regtest;
+    let network = Network::Regtest;
     let addr = resolve_seednode("localhost", network, false).expect("localhost is a seednode");
     let sock = addr.socket_addr().expect("looked-up socket");
-    assert!(sock.ip().is_loopback(), "{sock}");
-    assert_eq!(sock.port(), network.default_p2p_port());
+    assert!(sock.ip().is_loopback() && sock.port() == network.default_p2p_port());
 
     let literal = resolve_seednode("127.0.0.1", network, false).expect("ip literal");
     assert_eq!(
@@ -322,23 +641,21 @@ fn seednode_hostname_resolves_with_the_default_port() {
     );
 
     let proxied = resolve_seednode("seed.invalid:18333", network, true).expect("proxy seednode");
-    assert!(proxied.socket_addr().is_none(), "{proxied}");
+    assert!(proxied.socket_addr().is_none());
     assert_eq!(proxied.to_string(), "seed.invalid:18333");
 }
 
 /// An empty book dials the looked-up `--seed-node` hostname.
 #[tokio::test]
 async fn hostname_seednode_is_dialed_from_an_empty_book() {
-    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let dir = scratch("host-seednode");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut cfg = tiny_regtest(dir.path());
+    let mut cfg = headless_node_cfg(dir.path(), Network::Regtest);
     cfg.apply_kv("milestone", "0").unwrap();
-    cfg.apply_kv("listen", "0").unwrap();
     cfg.apply_kv("max_inbound", "0").unwrap();
     cfg.apply_kv("seed_node", &format!("localhost:{port}"))
         .unwrap();
-    cfg.listen.use_seeds = false;
     cfg.max_run_secs = Some(2);
     cfg.validate().unwrap();
 
@@ -359,68 +676,29 @@ async fn hostname_seednode_is_dialed_from_an_empty_book() {
 /// [`seednode_delay_elapsed`], not a second live run.
 #[tokio::test]
 async fn onion_seednode_reaches_socks_from_operator_config() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let dir = scratch("onion-seednode");
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let onion = "vqfiycyhxoh44hciaznjyeasgevc7n3ht6sbo5ifbdazxyflq6xoidid.onion";
-    let mut cfg = tiny_regtest(dir.path());
+    let mut cfg = headless_node_cfg(dir.path(), Network::Regtest);
     cfg.apply_kv("milestone", "0").unwrap();
-    cfg.apply_kv("listen", "0").unwrap();
     cfg.apply_kv("max_inbound", "0").unwrap();
     cfg.apply_kv("only_net", "onion").unwrap();
     cfg.apply_kv("onion", &proxy.to_string()).unwrap();
     cfg.apply_kv("seed_node", &format!("{onion}:8333")).unwrap();
-    cfg.listen.use_seeds = false;
     cfg.max_run_secs = Some(2);
     cfg.validate().unwrap();
 
-    let capture = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut greeting = [0; 2];
-        socket.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting[0], 5);
-        let mut methods = vec![0; greeting[1] as usize];
-        socket.read_exact(&mut methods).await.unwrap();
-        assert!(
-            methods.contains(&2),
-            "addrfetch uses isolated SOCKS credentials"
-        );
-        socket.write_all(&[5, 2]).await.unwrap();
-        assert_eq!(socket.read_u8().await.unwrap(), 1);
-        let username_len = socket.read_u8().await.unwrap();
-        let mut username = vec![0; username_len as usize];
-        socket.read_exact(&mut username).await.unwrap();
-        let password_len = socket.read_u8().await.unwrap();
-        let mut password = vec![0; password_len as usize];
-        socket.read_exact(&mut password).await.unwrap();
-        assert!(!username.is_empty() && !password.is_empty());
-        socket.write_all(&[1, 0]).await.unwrap();
-        let mut header = [0; 5];
-        socket.read_exact(&mut header).await.unwrap();
-        assert_eq!(&header[..4], &[5, 1, 0, 3]);
-        let mut host = vec![0; header[4] as usize];
-        socket.read_exact(&mut host).await.unwrap();
-        let port = socket.read_u16().await.unwrap();
-        socket
-            .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        assert_eq!(port, 8333, "empty book dials the operator seednode");
-        (String::from_utf8(host).unwrap(), port)
-    });
+    let capture = tokio::spawn(accept_socks5_domain_connect(listener, true));
     tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
         .await
         .expect("seednode run must stop")
         .unwrap();
-    let captured = tokio::time::timeout(Duration::from_secs(1), capture).await;
-    assert_eq!(
-        captured
-            .expect("onion seednode must reach SOCKS CONNECT")
-            .unwrap(),
-        (onion.to_string(), 8333)
-    );
+    let (host, port) = tokio::time::timeout(Duration::from_secs(1), capture)
+        .await
+        .expect("onion seednode must reach SOCKS CONNECT")
+        .unwrap();
+    assert_eq!(port, 8333, "empty book dials the operator seednode");
+    assert_eq!(host, onion);
 }
 
 /// A task that fails once the node is running stops it through the shutdown
@@ -431,12 +709,10 @@ async fn onion_seednode_reaches_socks_from_operator_config() {
 #[tokio::test]
 async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
     for (skip, in_loop) in [(0, false), (1, true)] {
-        let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
-        let mut cfg = tiny_regtest(dir.path());
+        let dir = scratch(&format!("failed-task-{skip}"));
+        let mut cfg = headless_node_cfg(dir.path(), Network::Regtest);
         cfg.apply_kv("milestone", "0").unwrap();
-        cfg.apply_kv("listen", "0").unwrap();
         cfg.apply_kv("max_inbound", "0").unwrap();
-        cfg.listen.use_seeds = false;
         cfg.max_run_secs = Some(30);
         cfg.tip_perf_every = Duration::from_millis(50);
         cfg.apply_kv("sv2_tp_listen", "127.0.0.1:0").unwrap();
@@ -447,12 +723,20 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
         .unwrap();
         cfg.validate().unwrap();
         arm_fail_mempool_task(skip);
+        let fut = run_p2p(cfg);
+        struct LogGuard;
+        impl Drop for LogGuard {
+            fn drop(&mut self) {
+                rbitcoin_log::capture_logs(false);
+            }
+        }
         rbitcoin_log::capture_logs(true);
-        let ran = tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
+        let guard = LogGuard;
+        let ran = tokio::time::timeout(Duration::from_secs(45), fut)
             .await
             .expect("the failed task stops the run");
         let lines = rbitcoin_log::take_logs();
-        rbitcoin_log::capture_logs(false);
+        drop(guard);
         let err = ran.expect_err("the failed task is the exit error");
         assert!(err.to_string().contains("armed"), "skip={skip}: {err}");
         let logged = |text: &str| lines.iter().any(|(_, l)| l.contains(text));
@@ -482,9 +766,9 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn armed_mempool_failure_is_one_shot() {
-    let dir = scratch_dir("mempool-arm-once");
-    let query = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let mp = rbitcoin_net::MempoolHub::open(dir.join("mempool"), query).unwrap();
+    let dir = scratch("mempool-arm-once");
+    let query = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
+    let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), query).unwrap();
     arm_fail_mempool_task(0);
     let err = mempool_blocking(&mp, |_| ()).await.unwrap_err();
     assert!(err.to_string().contains("armed"), "{err}");
@@ -500,77 +784,75 @@ async fn armed_mempool_failure_is_one_shot() {
     mempool_blocking(&mp, |_| ())
         .await
         .expect("the arm fires once");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn follow_dial_targets_keeps_i2p_connect() {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    let mut am = AddrMan::new();
-    am.add(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 0, 1)), 8333));
-    let i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [7u8; 32],
-        port: 8333,
-    };
-    let connect = vec![i2p];
-    let got = follow_dial_targets(&connect, &am, 8, &[], &[]);
-    assert_eq!(got, vec![i2p]);
-}
-
-#[test]
-fn follow_dial_targets_skips_occupied_group() {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+fn follow_dial_targets_diversity_i2p_and_onion() {
+    use std::net::{IpAddr, Ipv4Addr};
     let mut am = AddrMan::new();
     let same = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 0, 1)), 8333);
     let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 3, 0, 1)), 8333);
     am.add(same);
     am.add(other);
-    let occupied = vec![rbitcoin_net::NetAddr::Ip(SocketAddr::new(
+    let connect = vec![NetAddr::Ip(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        8333,
+    ))];
+    let occupied = vec![NetAddr::Ip(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(1, 2, 0, 9)),
         8333,
     ))];
-    let got = follow_dial_targets(&[], &am, 1, &occupied, &[]);
-    assert_eq!(got, vec![rbitcoin_net::NetAddr::Ip(other)]);
-}
+    assert_eq!(
+        follow_dial_targets(&connect, &am, 8, &occupied, &[]),
+        connect
+    );
+    assert_eq!(
+        (follow_dial_type(&connect), follow_dial_type(&[])),
+        (PeerConnType::Manual, PeerConnType::OutboundFullRelay)
+    );
+    assert_eq!(
+        follow_dial_targets(&[], &am, 1, &occupied, &[]),
+        vec![NetAddr::Ip(other)]
+    );
 
-#[test]
-fn follow_dial_targets_picks_addrman_onion() {
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let mut am = AddrMan::new();
-    am.set_onion_reachable(true);
-    am.set_only_net(vec![rbitcoin_net::OnlyNet::Onion]);
-    am.add_addr(onion);
-    assert_eq!(follow_dial_targets(&[], &am, 1, &[], &[]), vec![onion]);
+    let i2p = NetAddr::I2p {
+        dest: [7u8; 32],
+        port: 8333,
+    };
+    assert_eq!(follow_dial_targets(&[i2p], &am, 8, &[], &[]), vec![i2p]);
+
+    let onion: NetAddr = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+        .parse()
+        .unwrap();
+    let mut onion_am = AddrMan::new();
+    onion_am.set_onion_reachable(true);
+    onion_am.set_only_net(vec![rbitcoin_net::OnlyNet::Onion]);
+    onion_am.add_addr(onion);
+    assert_eq!(
+        follow_dial_targets(&[], &onion_am, 1, &[], &[]),
+        vec![onion]
+    );
     assert!(
-        follow_dial_targets(&[], &am, 1, &[onion], &[onion]).is_empty(),
+        follow_dial_targets(&[], &onion_am, 1, &[onion], &[onion]).is_empty(),
         "live onion net must not be re-dialed via 0.0.0.0 hint"
     );
 }
 
 #[test]
-fn tip_follow_checks_stale_on_perf_and_rpc_stop() {
-    assert!(
-        tip_follow_checks_stale(TipFollowWakeKind::Perf),
-        "5s tip:perf tick must still consider a stale extra outbound"
-    );
-    assert!(
-        tip_follow_checks_stale(TipFollowWakeKind::RpcStop),
-        "RPC-stop tick must still consider a stale extra outbound"
-    );
-    assert!(tip_follow_checks_stale(TipFollowWakeKind::Poll));
-    assert!(tip_follow_checks_stale(TipFollowWakeKind::TipSame));
-    assert!(!tip_follow_checks_stale(TipFollowWakeKind::TipChanged));
-    assert!(!tip_follow_checks_stale(TipFollowWakeKind::Refill));
-    assert!(!tip_follow_checks_stale(TipFollowWakeKind::Stop));
-}
+fn tip_follow_wake_stale_reorg_and_blockmintxfee() {
+    for (kind, want) in [
+        (TipFollowWakeKind::Perf, true),
+        (TipFollowWakeKind::RpcStop, true),
+        (TipFollowWakeKind::Poll, true),
+        (TipFollowWakeKind::TipSame, true),
+        (TipFollowWakeKind::TipChanged, false),
+        (TipFollowWakeKind::Refill, false),
+        (TipFollowWakeKind::Stop, false),
+    ] {
+        assert_eq!(tip_follow_checks_stale(kind), want, "{kind:?}");
+    }
 
-/// Neighborhood of tip-follow classification and Electrum reorg height.
-#[test]
-fn tip_follow_wake_and_electrum_reorg_height() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let ev = TipEvent {
         height: 5,
         hash: genesis.block_hash(),
@@ -578,8 +860,7 @@ fn tip_follow_wake_and_electrum_reorg_height() {
         reorg_branch_len: 0,
     };
     let notify = electrum_tip_notify(ev.clone()).expect("header encodes");
-    assert_eq!(notify.height, 5);
-    assert!(notify.reorg_from_height.is_none());
+    assert_eq!((notify.height, notify.reorg_from_height), (5, None));
     let reorg = TipEvent {
         reorg_branch_len: 1,
         ..ev.clone()
@@ -589,44 +870,34 @@ fn tip_follow_wake_and_electrum_reorg_height() {
         Some(4)
     );
     assert_eq!(
-        tip_follow_wake_kind(&TipFollowWake::Tip(ev.clone()), 5),
-        TipFollowWakeKind::TipSame
+        (
+            tip_follow_wake_kind(&TipFollowWake::Tip(ev.clone()), 5),
+            tip_follow_wake_kind(&TipFollowWake::Tip(ev), 4),
+        ),
+        (TipFollowWakeKind::TipSame, TipFollowWakeKind::TipChanged)
     );
-    assert_eq!(
-        tip_follow_wake_kind(&TipFollowWake::Tip(ev), 4),
-        TipFollowWakeKind::TipChanged
-    );
-}
 
-#[test]
-fn parse_blockmintxfee_btc_to_sat() {
-    assert_eq!(parse_btc_to_sat("0.00000001"), Ok(1));
-    assert_eq!(parse_btc_to_sat("0"), Ok(0));
-    assert_eq!(parse_btc_to_sat("0.025"), Ok(2_500_000));
-    assert_eq!(parse_btc_to_sat("0.00000005"), Ok(5));
-    assert_eq!(parse_btc_to_sat("-0.0001"), Err("must be non-negative"));
-    assert_eq!(parse_btc_to_sat("nope"), Err("invalid"));
-    assert_eq!(
-        parse_btc_to_sat("0.123456789"),
-        Ok(12_345_678),
-        "a ninth frac digit is truncated, not parsed as 123456789"
-    );
-    assert_eq!(parse_btc_to_sat("0.12345678"), Ok(12_345_678));
+    for (raw, want) in [
+        ("0.00000001", Ok(1)),
+        ("0", Ok(0)),
+        ("0.025", Ok(2_500_000)),
+        ("0.00000005", Ok(5)),
+        ("-0.0001", Err("must be non-negative")),
+        ("nope", Err("invalid")),
+        ("0.123456789", Ok(12_345_678)),
+        ("0.12345678", Ok(12_345_678)),
+    ] {
+        assert_eq!(parse_btc_to_sat(raw), want, "{raw}");
+    }
 }
 
 /// Persistent stale interval must complete even when a faster perf tick
 /// is in the same biased `select!` (the old one-shot sleep never did).
 #[tokio::test]
 async fn stale_interval_fires_alongside_faster_perf_tick() {
-    let mut perf = tokio::time::interval(Duration::from_millis(15));
-    perf.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    perf.tick().await;
-    let mut stale = tokio::time::interval(Duration::from_millis(50));
-    stale.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    stale.tick().await;
-    let mut refill = tokio::time::interval(Duration::from_secs(30));
-    refill.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    refill.tick().await;
+    let mut perf = primed_interval(Duration::from_millis(15)).await;
+    let mut stale = primed_interval(Duration::from_millis(50)).await;
+    let mut refill = primed_interval(Duration::from_secs(30)).await;
     let learned = tokio::sync::Notify::new();
     let (_tx, mut tip_rx) = broadcast::channel::<TipEvent>(8);
     let start = Instant::now();
@@ -659,57 +930,58 @@ async fn stale_interval_fires_alongside_faster_perf_tick() {
 }
 
 #[test]
-fn catch_up_ok_genesis_zero_accepts_is_incomplete() {
-    assert_eq!(catch_up_after_ok(0, false, 0, false), CatchUp::Incomplete);
-    assert_eq!(catch_up_after_ok(3, false, 3, true), CatchUp::Incomplete);
-}
-
-/// IBD that caught up at genesis (a peer whose chain is genesis alone) is
-/// complete with or without `--connect`; cancelled, it is not.
-#[test]
-fn catch_up_ok_caught_up_at_genesis_is_complete() {
-    let done = catch_up_after_ok(0, true, 0, false);
-    assert_eq!(
-        done,
-        CatchUp::Complete {
-            dial_failed_all: false
-        }
+fn catch_up_completion_and_connect_follow_transitions() {
+    let ok = CatchUp::Complete {
+        dial_failed_all: false,
+    };
+    for (accepted, caught_up, tip, cancelled, want) in [
+        (0, false, 0, false, CatchUp::Incomplete),
+        (3, false, 3, true, CatchUp::Incomplete),
+        (0, true, 0, false, ok),
+        (0, true, 0, true, CatchUp::Incomplete),
+        (3, false, 3, false, ok),
+        (0, false, 1, false, ok),
+    ] {
+        assert_eq!(
+            catch_up_after_ok(accepted, caught_up, tip, cancelled),
+            want,
+            "({accepted}, {caught_up}, {tip}, {cancelled})"
+        );
+    }
+    assert!(
+        CatchUp::complete().is_complete()
+            && !CatchUp::complete().dial_failed_all()
+            && !CatchUp::Incomplete.is_complete()
     );
-    assert_eq!(catch_up_with_connect(done, false, false, 0), done);
-    assert_eq!(catch_up_with_connect(done, true, false, 0), done);
-    assert_eq!(catch_up_after_ok(0, true, 0, true), CatchUp::Incomplete);
-}
-
-#[test]
-fn catch_up_ok_with_blocks_is_complete() {
-    assert_eq!(
-        catch_up_after_ok(3, false, 3, false),
-        CatchUp::Complete {
-            dial_failed_all: false
-        }
-    );
-    assert_eq!(
-        catch_up_after_ok(0, false, 1, false),
-        CatchUp::Complete {
-            dial_failed_all: false
-        }
-    );
-    assert!(CatchUp::complete().is_complete());
-    assert!(!CatchUp::complete().dial_failed_all());
-    assert!(!CatchUp::Incomplete.is_complete());
-}
-
-#[test]
-fn empty_targets_stay_open_until_a_dialable_address_exists() {
     assert!(catch_up_without_targets(false).is_complete());
     assert!(
         !catch_up_without_targets(true).is_complete(),
         "a swept or seed-pending book is not caught up"
     );
+    for (state, pinned, cancelled, tip, want) in [
+        (ok, false, false, 0, ok),
+        (ok, true, false, 0, ok),
+        (
+            CatchUp::Incomplete,
+            true,
+            false,
+            0,
+            CatchUp::complete_dial_failed(),
+        ),
+        (CatchUp::Incomplete, false, false, 0, CatchUp::Incomplete),
+        (CatchUp::Incomplete, true, true, 0, CatchUp::Incomplete),
+        (CatchUp::Incomplete, true, false, 50, CatchUp::Incomplete),
+    ] {
+        assert_eq!(
+            catch_up_with_connect(state, pinned, cancelled, tip),
+            want,
+            "({state:?}, {pinned}, {cancelled}, {tip})"
+        );
+    }
 }
 
 #[test]
-fn catch_up_err_with_tip_indexes_dials_failed() {
+fn catch_up_error_drain_failure_and_incomplete_exit_status() {
     let shutdown = Shutdown::new();
     let err = rbitcoin_net::NetError::Disconnected;
     assert_eq!(
@@ -720,84 +992,45 @@ fn catch_up_err_with_tip_indexes_dials_failed() {
     );
     assert!(CatchUp::complete_dial_failed().dial_failed_all());
     assert_eq!(
-        catch_up_after_err(&err, 10, false, &shutdown),
-        CatchUp::Incomplete
+        (
+            catch_up_after_err(&err, 10, false, &shutdown),
+            catch_up_after_err(&err, 0, true, &shutdown),
+            shutdown.requested(),
+        ),
+        (CatchUp::Incomplete, CatchUp::Incomplete, false)
     );
-    assert_eq!(
-        catch_up_after_err(&err, 0, true, &shutdown),
-        CatchUp::Incomplete
-    );
-    assert!(!shutdown.requested());
     shutdown.request();
     assert_eq!(
         catch_up_after_err(&err, 10, true, &shutdown),
         CatchUp::Incomplete
     );
     shutdown.result().unwrap();
-}
 
-#[test]
-fn received_drain_failure_cannot_use_indexed_or_pinned_follow() {
-    let err = rbitcoin_net::NetError::IbdUndrained;
+    let undrained = rbitcoin_net::NetError::IbdUndrained;
     for tip in [0, 10] {
-        let shutdown = Shutdown::new();
-        let catch_up = catch_up_after_err(&err, tip, true, &shutdown);
+        let sd = Shutdown::new();
+        let catch_up = catch_up_after_err(&undrained, tip, true, &sd);
         assert_eq!(catch_up, CatchUp::Incomplete);
         assert_eq!(
-            catch_up_with_connect(catch_up, true, shutdown.requested(), tip),
+            catch_up_with_connect(catch_up, true, sd.requested(), tip),
             CatchUp::Incomplete
         );
-        assert!(shutdown.requested());
-        assert!(shutdown.result().is_err());
+        assert!(sd.requested() && sd.result().is_err());
     }
-
-    // A cooperative stop racing teardown keeps its normal exit status.
-    let shutdown = Shutdown::new();
-    shutdown.request();
+    let raced = Shutdown::new();
+    raced.request();
     assert_eq!(
-        catch_up_after_err(&err, 10, true, &shutdown),
+        catch_up_after_err(&undrained, 10, true, &raced),
         CatchUp::Incomplete
     );
-    shutdown.result().unwrap();
-}
+    raced.result().unwrap();
 
-#[test]
-fn incomplete_catch_up_exits_non_zero_unless_the_run_is_capped() {
-    let shutdown = Shutdown::new();
-    end_incomplete_catch_up(Some(406), None, &shutdown);
-    assert!(
-        shutdown.result().is_err(),
-        "an unfinished catch-up exited 0, so Restart=on-failure leaves the node down"
-    );
-
+    let unfinished = Shutdown::new();
+    end_incomplete_catch_up(Some(406), None, &unfinished);
+    assert!(unfinished.result().is_err());
     let capped = Shutdown::new();
     end_incomplete_catch_up(Some(406), Some(60), &capped);
     capped.result().unwrap();
-}
-
-#[test]
-fn connect_genesis_incomplete_enters_tip_follow() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
-        CatchUp::complete_dial_failed()
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, false, false, 0),
-        CatchUp::Incomplete
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, true, 0),
-        CatchUp::Incomplete
-    );
-    assert!(catch_up_with_connect(CatchUp::complete(), true, false, 0).is_complete());
-}
-
-#[test]
-fn connect_nongenesis_incomplete_stays_in_ibd() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 50),
-        CatchUp::Incomplete
-    );
 }
 
 /// Catch-up can leave a full-relay peer connected. When indexing finishes
@@ -806,121 +1039,73 @@ fn connect_nongenesis_incomplete_stays_in_ibd() {
 /// `-blocksonly`, and a stale tip send nothing.
 #[tokio::test]
 async fn indexing_finished_sends_feefilter_once_when_the_tip_is_fresh() {
-    use bitcoin::p2p::address::Address;
     use bitcoin::p2p::message::NetworkMessage;
-    use bitcoin::p2p::message_network::VersionMessage;
-    use bitcoin::p2p::ServiceFlags;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{Dialer, MempoolHub, P2PNode, PeerConnType, PeerOut};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use rbitcoin_net::PeerOut;
+    use std::net::{IpAddr, Ipv4Addr};
 
-    struct Edge {
-        node: P2PNode,
-        mempool: Arc<MempoolHub>,
-        config: NodeConfig,
-        rx: PeerOutRx,
-        floor: i64,
-    }
-
-    async fn world(blocksonly: bool, fresh: bool) -> Edge {
-        let dir = scratch_dir(if fresh && !blocksonly {
-            "index-fee"
-        } else if blocksonly {
-            "index-fee-bo"
-        } else {
-            "index-fee-stale"
-        });
-        let mut config = tiny_regtest(&dir);
-        config.mempool.blocksonly = blocksonly;
-        let node = P2PNode::start_outbound_only(
-            Query::open_or_create_tiny(dir.join("store")).unwrap(),
-            ChainParams::regtest(),
-            Milestone::NONE,
-            "/rbitcoin:test/".into(),
-            0,
-            Dialer::Direct,
-            Duration::from_secs(60),
-        )
-        .await
-        .unwrap();
-        if fresh {
-            node.hub.finished_ibd.store(true, Ordering::Release);
-        }
-        let mempool = MempoolHub::open(dir.join("mempool"), Arc::clone(&node.query)).unwrap();
-        assert!(
-            node.hub.attach_mempool(Arc::clone(&mempool)).is_ok(),
-            "mempool attaches once"
-        );
+    async fn world(
+        label: &str,
+        blocksonly: bool,
+        fresh: bool,
+    ) -> (OutboundRegtestNode, PeerOutRx, i64) {
+        let env = outbound_regtest_node(label, blocksonly, fresh).await;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
-        let ver = VersionMessage {
-            version: 70016,
-            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
-            timestamp: 0,
-            receiver: Address::new(&addr, ServiceFlags::NONE),
-            sender: Address::new(&addr, ServiceFlags::NONE),
-            nonce: 1,
-            user_agent: "/rbitcoin:test/".into(),
-            start_height: 0,
-            relay: true,
-        };
-        let peer = node
-            .peers
-            .register(addr, addr, &ver, false, PeerConnType::OutboundFullRelay);
+        let peer = env.node.peers.register(
+            addr,
+            addr,
+            &version_msg(addr, true),
+            false,
+            PeerConnType::OutboundFullRelay,
+        );
         let (_, rx) = peer.open_out();
-        let floor = node.hub.feefilter_sat_kvb() as i64;
-        Edge {
-            node,
-            mempool,
-            config,
-            rx,
-            floor,
-        }
+        let floor = env.node.hub.feefilter_sat_kvb() as i64;
+        (env, rx, floor)
     }
 
-    async fn run_edge(edge: &Edge) {
-        sync_tx_relay(&edge.node, &edge.config, &edge.mempool)
-            .await
-            .unwrap();
-    }
-
-    let mut fresh = world(false, true).await;
+    let (fresh, mut fresh_rx, floor) = world("index-fee", false, true).await;
     assert!(
         !fresh.node.hub.in_ibd() && !fresh.mempool.relay_enabled(),
         "the tip is fresh and relay has not flipped"
     );
-    run_edge(&fresh).await;
-    match fresh.rx.try_recv().map(Queued::into_out) {
+    sync_tx_relay(&fresh.node, &fresh.config, &fresh.mempool)
+        .await
+        .unwrap();
+    match fresh_rx.try_recv().map(Queued::into_out) {
         Ok(PeerOut::Msg(NetworkMessage::FeeFilter(fee))) => {
-            assert_eq!(fee, fresh.floor, "the filter is the post-IBD floor");
+            assert_eq!(fee, floor, "the filter is the post-IBD floor");
         }
         other => panic!("indexing finished must queue one feefilter, got {other:?}"),
     }
-    assert!(fresh.rx.try_recv().is_err(), "one filter, not a burst");
+    assert!(fresh_rx.try_recv().is_err(), "one filter, not a burst");
     assert!(fresh.mempool.relay_enabled());
     assert!(
         !fresh.mempool.take_fee_backfill_due(),
         "preload is taken on that same edge"
     );
-    run_edge(&fresh).await;
+    sync_tx_relay(&fresh.node, &fresh.config, &fresh.mempool)
+        .await
+        .unwrap();
     assert!(
-        fresh.rx.try_recv().is_err(),
+        fresh_rx.try_recv().is_err(),
         "a second pass does not send another filter"
     );
     assert!(!fresh.mempool.take_fee_backfill_due());
     fresh.node.shutdown().await;
 
-    let mut blocks = world(true, true).await;
-    run_edge(&blocks).await;
-    assert!(blocks.rx.try_recv().is_err(), "-blocksonly sends no filter");
+    let (blocks, mut blocks_rx, _) = world("index-fee-bo", true, true).await;
+    sync_tx_relay(&blocks.node, &blocks.config, &blocks.mempool)
+        .await
+        .unwrap();
+    assert!(blocks_rx.try_recv().is_err(), "-blocksonly sends no filter");
     assert!(!blocks.mempool.relay_enabled());
     blocks.node.shutdown().await;
 
-    let mut stale = world(false, false).await;
+    let (stale, mut stale_rx, _) = world("index-fee-stale", false, false).await;
     assert!(stale.node.hub.in_ibd(), "regtest genesis is still IBD");
-    run_edge(&stale).await;
-    assert!(stale.rx.try_recv().is_err(), "a stale tip sends no filter");
+    sync_tx_relay(&stale.node, &stale.config, &stale.mempool)
+        .await
+        .unwrap();
+    assert!(stale_rx.try_recv().is_err(), "a stale tip sends no filter");
     assert!(!stale.mempool.relay_enabled());
     stale.node.shutdown().await;
 }
@@ -929,34 +1114,14 @@ async fn indexing_finished_sends_feefilter_once_when_the_tip_is_fresh() {
 /// server, and the tip-follow wake is what takes that bit.
 #[tokio::test]
 async fn tip_follow_wake_preloads_fees_without_rpc() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{Dialer, MempoolHub, P2PNode};
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    let dir = scratch_dir("tip-follow-fee");
-    let config = tiny_regtest(&dir);
-    let node = P2PNode::start_outbound_only(
-        Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
-        "/rbitcoin:test/".into(),
-        0,
-        Dialer::Direct,
-        Duration::from_secs(60),
-    )
-    .await
-    .unwrap();
-    node.hub.finished_ibd.store(true, Ordering::Release);
-    let mempool = MempoolHub::open(dir.join("mempool"), Arc::clone(&node.query)).unwrap();
-    assert!(node.hub.attach_mempool(Arc::clone(&mempool)).is_ok());
-    mempool.set_relay_enabled(true);
-    assert!(mempool.relay_enabled());
-    assert!(!node.hub.in_ibd());
+    let env = outbound_regtest_node("tip-follow-fee", false, true).await;
+    env.mempool.set_relay_enabled(true);
+    assert!(env.mempool.relay_enabled());
+    assert!(!env.node.hub.in_ibd());
     let stop = finish_tip_follow_wake(
-        &node,
-        &config,
-        &mempool,
+        &env.node,
+        &env.config,
+        &env.mempool,
         None,
         &TipFollowWake::Perf,
         &Shutdown::new(),
@@ -965,60 +1130,59 @@ async fn tip_follow_wake_preloads_fees_without_rpc() {
     .unwrap();
     assert!(!stop, "a perf wake keeps the loop running");
     assert!(
-        !mempool.take_fee_backfill_due(),
+        !env.mempool.take_fee_backfill_due(),
         "a tip-follow wake with no RPC server still consumes fee preload"
     );
-    node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
+    env.node.shutdown().await;
 }
 
 #[test]
-fn relay_requires_min_chain_work_even_when_following() {
-    assert!(!relay_while_following(false, false, false));
-    assert!(relay_while_following(true, false, false));
-    assert!(!relay_while_following(true, true, false));
-    assert!(!relay_while_following(true, false, true));
+fn relay_min_work_discover_bind_and_cjdns_advertisement() {
+    use rbitcoin_net::netaddr::ExternalEndpoint;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    for (a, b, c, want) in [
+        (false, false, false, false),
+        (true, false, false, true),
+        (true, true, false, false),
+        (true, false, true, false),
+    ] {
+        assert_eq!(relay_while_following(a, b, c), want);
+    }
     let mut cfg = NodeConfig::default();
     assert!(cfg.meets_minimum_chain_work([0; 32]));
     cfg.minimum_chain_work = Some([0xff; 32]);
-    assert!(
-        !cfg.meets_minimum_chain_work([0; 32]),
-        "a non-genesis tip under --min-chain-work follows, but relay stays gated"
-    );
-}
+    assert!(!cfg.meets_minimum_chain_work([0; 32]));
 
-#[test]
-fn discover_from_peers_needs_a_reachable_bind() {
-    let on = |bind: &str| discover_from_peers_on(true, bind.parse().unwrap());
-    assert!(!on("127.0.0.1:8333"), "the default bind is loopback");
-    assert!(!on("127.0.0.1:0"), "the onion listener alone is loopback");
-    assert!(!on("[::1]:8333"));
-    assert!(!on("[::ffff:127.0.0.1]:8333"));
-    assert!(on("0.0.0.0:8333"));
-    assert!(on("[::]:8333"));
-    assert!(on("192.168.1.5:8333"), "behind NAT, forwarded");
-    let any: SocketAddr = "0.0.0.0:8333".parse().unwrap();
-    assert!(!discover_from_peers_on(false, any));
-}
+    for (enabled, bind, want) in [
+        (true, "127.0.0.1:8333", false),
+        (true, "127.0.0.1:0", false),
+        (true, "[::1]:8333", false),
+        (true, "[::ffff:127.0.0.1]:8333", false),
+        (true, "0.0.0.0:8333", true),
+        (true, "[::]:8333", true),
+        (true, "192.168.1.5:8333", true),
+        (false, "0.0.0.0:8333", false),
+    ] {
+        assert_eq!(
+            discover_from_peers_on(enabled, bind.parse().unwrap()),
+            want,
+            "{enabled} {bind}"
+        );
+    }
 
-#[test]
-fn cjdns_listen_is_advertised_without_external_ip() {
-    use rbitcoin_net::netaddr::ExternalEndpoint;
-    use std::net::{IpAddr, Ipv6Addr};
     let fc = Ipv6Addr::new(0xfc00, 1, 2, 3, 4, 5, 6, 7);
     let bind = SocketAddr::from((fc, 8333));
-    let got = external_endpoints_with_cjdns_bind(&[], bind, true);
-    assert_eq!(got, vec![ExternalEndpoint::BareIp(IpAddr::V6(fc))]);
-    assert!(
-        external_endpoints_with_cjdns_bind(&[], bind, false).is_empty(),
-        "fc00 stays unroutable until --cjdns-reachable"
+    assert_eq!(
+        external_endpoints_with_cjdns_bind(&[], bind, true),
+        vec![ExternalEndpoint::BareIp(IpAddr::V6(fc))]
     );
+    assert!(external_endpoints_with_cjdns_bind(&[], bind, false).is_empty());
     let v4 = SocketAddr::from(([1, 2, 3, 4], 8333));
-    assert!(external_endpoints_with_cjdns_bind(&[], v4, true).is_empty());
     let ula = SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 8333));
     assert!(
-        external_endpoints_with_cjdns_bind(&[], ula, true).is_empty(),
-        "fd00::/8 is not CJDNS"
+        external_endpoints_with_cjdns_bind(&[], v4, true).is_empty()
+            && external_endpoints_with_cjdns_bind(&[], ula, true).is_empty()
     );
     let configured = [format!("[{fc}]:28333").parse().unwrap()];
     assert_eq!(
@@ -1028,69 +1192,54 @@ fn cjdns_listen_is_advertised_without_external_ip() {
 }
 
 #[test]
-fn follow_connect_timeout_i2p_is_longer_than_clearnet() {
-    let i2p = rbitcoin_net::NetAddr::I2p {
+fn follow_timeout_peerless_policy_and_target_refresh() {
+    let i2p = NetAddr::I2p {
         dest: [0u8; 32],
         port: 1,
     };
-    let ip: rbitcoin_net::NetAddr = "127.0.0.1:1".parse().unwrap();
+    let ip: NetAddr = "127.0.0.1:1".parse().unwrap();
     assert_eq!(
-        follow_connect_timeout(&Dialer::Direct, ip),
-        Duration::from_secs(FOLLOW_CONNECT_SECS)
+        (
+            follow_connect_timeout(&Dialer::Direct, ip),
+            follow_connect_timeout(&Dialer::Direct, i2p),
+        ),
+        (
+            Duration::from_secs(FOLLOW_CONNECT_SECS),
+            Duration::from_secs(420),
+        )
     );
     assert_eq!(
-        follow_connect_timeout(&Dialer::Direct, i2p),
-        Duration::from_secs(420)
+        (
+            main_catch_up_peerless(false, None),
+            main_catch_up_peerless(true, None),
+            main_catch_up_peerless(false, Some(0)),
+        ),
+        (
+            rbitcoin_ibd::Peerless::Redial {
+                cap: rbitcoin_ibd::PEERLESS_REDIAL_CAP
+            },
+            rbitcoin_ibd::Peerless::GiveUp,
+            rbitcoin_ibd::Peerless::GiveUp,
+        )
     );
-}
 
-#[test]
-fn startup_catch_up_waits_for_peers_only_when_a_give_up_would_exit() {
-    assert_eq!(
-        main_catch_up_peerless(false, None),
-        rbitcoin_ibd::Peerless::Redial {
-            cap: rbitcoin_ibd::PEERLESS_REDIAL_CAP
-        },
-        "a give-up with catch-up indexes would end the process"
-    );
-    assert_eq!(
-        main_catch_up_peerless(true, None),
-        rbitcoin_ibd::Peerless::GiveUp,
-        "a give-up with tip indexes enters tip follow"
-    );
-    assert_eq!(
-        main_catch_up_peerless(false, Some(0)),
-        rbitcoin_ibd::Peerless::GiveUp,
-        "a capped run returns to its caller"
-    );
-}
-
-#[test]
-fn follow_targets_refresh_after_catch_up_learns_peers() {
-    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    let shared = Arc::new(Mutex::new(AddrMan::new()));
     let mut addrman = AddrMan::new();
-    assert!(
-        refresh_follow_targets(false, &[], &shared, &mut addrman, 2, &[]).is_empty(),
-        "empty book has no follow targets"
-    );
+    assert!(refresh_follow_targets(false, &[], &shared, &mut addrman, 2, &[]).is_empty());
     shared
         .lock()
         .unwrap()
-        .add_addr(rbitcoin_net::NetAddr::Ip("127.0.0.1:1".parse().unwrap()));
+        .add_addr(NetAddr::Ip("127.0.0.1:1".parse().unwrap()));
     assert_eq!(
         refresh_follow_targets(false, &[], &shared, &mut addrman, 2, &[]).len(),
-        1,
-        "tip follow must see a peer learned during catch-up"
+        1
     );
-    assert!(
-        refresh_follow_targets(true, &[], &shared, &mut addrman, 2, &[]).is_empty(),
-        "trust-peer does not follow a peer the book learned"
-    );
+    assert!(refresh_follow_targets(true, &[], &shared, &mut addrman, 2, &[]).is_empty());
 }
 
 #[tokio::test]
 async fn empty_book_waits_for_a_discovered_target() {
-    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    let shared = Arc::new(Mutex::new(AddrMan::new()));
     let shutdown = Shutdown::new();
     let peers = Arc::new(rbitcoin_net::PeerHub::new());
     let parked = peers.dial_parked().notified();
@@ -1109,7 +1258,7 @@ async fn empty_book_waits_for_a_discovered_target() {
             &[],
             &shutdown_task,
             false,
-            rbitcoin_primitives::Network::Regtest,
+            Network::Regtest,
         )
         .await
     });
@@ -1124,7 +1273,7 @@ async fn empty_book_waits_for_a_discovered_target() {
     shared
         .lock()
         .unwrap()
-        .add_addr(rbitcoin_net::NetAddr::Ip("127.0.0.1:1".parse().unwrap()));
+        .add_addr(NetAddr::Ip("127.0.0.1:1".parse().unwrap()));
     let found = tokio::time::timeout(Duration::from_millis(50), task)
         .await
         .expect("learned target wakes catch-up within 50ms")
@@ -1139,7 +1288,7 @@ async fn empty_book_waits_for_a_discovered_target() {
     let shutdown = Shutdown::new();
     shutdown.request();
     let peers = Arc::new(rbitcoin_net::PeerHub::new());
-    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    let shared = Arc::new(Mutex::new(AddrMan::new()));
     let mut book = AddrMan::new();
     assert!(
         wait_for_dialable_targets(
@@ -1151,7 +1300,7 @@ async fn empty_book_waits_for_a_discovered_target() {
             &[],
             &shutdown,
             false,
-            rbitcoin_primitives::Network::Regtest,
+            Network::Regtest,
         )
         .await
         .is_none(),
@@ -1159,163 +1308,232 @@ async fn empty_book_waits_for_a_discovered_target() {
     );
 }
 
+/// Pure seed selection rules: default/DNS/proxy gating, proxied `--connect`
+/// pinning, seed addr-fetch queueing, in-flight retry skipping, and rejecting
+/// inbound or DNS self-announce rows as a `--seed-node` answer.
 #[test]
-fn custom_signet_does_not_use_default_signet_seeds() {
-    let mut cfg = NodeConfig::default().with_network(rbitcoin_primitives::Network::Signet);
-    assert!(should_resolve_default_seeds(&cfg));
-    cfg.signet_challenge = Some(bitcoin::ScriptBuf::from_bytes(vec![0x51]));
-    assert!(!should_resolve_default_seeds(&cfg));
+fn seed_selection_proxy_pin_retry_and_answer_rules() {
+    check_default_and_proxy_seed_gates();
+    check_proxied_connect_pin_and_retry();
 }
 
-#[test]
-fn dns_seeds_not_resolved_locally_when_proxy() {
-    let mut cfg = NodeConfig::default();
-    assert!(should_resolve_default_seeds(&cfg));
-    cfg.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
-    assert!(
-        !should_resolve_default_seeds(&cfg),
-        "proxy path must not ToSocketAddrs DNS/fixed seeds"
-    );
-}
-
-/// `--only-net onion` has no IPv4 or IPv6 to reach. A DNS seed lookup, local
-/// or through `--proxy`, would tell a clearnet resolver or seed that this
-/// host runs a node. Only the fixed onion seeds apply.
-#[test]
-fn only_net_without_clearnet_asks_no_dns_seed() {
+fn check_default_and_proxy_seed_gates() {
     use rbitcoin_net::OnlyNet;
-    let mut cfg = NodeConfig::default();
-    cfg.listen.onion = Some("127.0.0.1:9050".parse().unwrap());
-    cfg.listen.only_net = vec![OnlyNet::Onion];
-    assert!(should_resolve_default_seeds(&cfg), "fixed onion seeds stay");
-    assert!(!should_resolve_dns_seeds(&cfg));
-    cfg.listen.only_net = vec![OnlyNet::Onion, OnlyNet::Ipv4];
-    assert!(should_resolve_dns_seeds(&cfg));
-    cfg.listen.only_net.clear();
-    assert!(should_resolve_dns_seeds(&cfg));
 
-    let mut proxied = NodeConfig::default();
-    proxied.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
-    assert!(should_queue_proxy_seeds(&proxied));
-    assert!(!should_add_fixed_seeds_behind_proxy(&proxied));
-    proxied.listen.only_net = vec![OnlyNet::Onion];
-    assert!(!should_queue_proxy_seeds(&proxied));
-    assert!(should_add_fixed_seeds_behind_proxy(&proxied));
-}
+    let mut signet = NodeConfig::default().with_network(Network::Signet);
+    assert!(should_resolve_default_seeds(&signet));
+    signet.signet_challenge = Some(bitcoin::ScriptBuf::from_bytes(vec![0x51]));
+    assert!(!should_resolve_default_seeds(&signet));
 
-#[test]
-fn proxy_seeds_follow_the_local_seed_rules() {
-    use rbitcoin_primitives::Network;
+    let mut local_proxy = NodeConfig::default();
+    assert!(should_resolve_default_seeds(&local_proxy));
+    local_proxy.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
+    assert!(!should_resolve_default_seeds(&local_proxy));
+
+    let mut onion = NodeConfig::default();
+    onion.listen.onion = Some("127.0.0.1:9050".parse().unwrap());
+    onion.listen.only_net = vec![OnlyNet::Onion];
+    assert!(should_resolve_default_seeds(&onion) && !should_resolve_dns_seeds(&onion));
+    onion.listen.only_net = vec![OnlyNet::Onion, OnlyNet::Ipv4];
+    assert!(should_resolve_dns_seeds(&onion));
+    onion.listen.only_net.clear();
+    assert!(should_resolve_dns_seeds(&onion));
+
     let proxied = |network| {
         let mut cfg = NodeConfig::default().with_network(network);
         cfg.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
         cfg
     };
+    let mut main_proxied = proxied(Network::Mainnet);
+    assert!(
+        should_queue_proxy_seeds(&main_proxied)
+            && !should_add_fixed_seeds_behind_proxy(&main_proxied)
+    );
+    main_proxied.listen.only_net = vec![OnlyNet::Onion];
+    assert!(
+        !should_queue_proxy_seeds(&main_proxied)
+            && should_add_fixed_seeds_behind_proxy(&main_proxied)
+    );
+
     assert!(should_queue_proxy_seeds(&proxied(Network::Signet)));
-    assert!(!should_queue_proxy_seeds(&NodeConfig::default()));
     assert!(
-        !should_queue_proxy_seeds(&proxied(Network::Regtest)),
-        "regtest has no seed to ask"
+        !should_queue_proxy_seeds(&NodeConfig::default())
+            && !should_queue_proxy_seeds(&proxied(Network::Regtest))
     );
-
     let mut connect = proxied(Network::Signet);
-    connect.listen.connect = vec![rbitcoin_net::NetAddr::from_socket(
-        "127.0.0.1:38333".parse().unwrap(),
-    )];
-    assert!(
-        !should_queue_proxy_seeds(&connect),
-        "--connect pins the peers"
-    );
-
+    connect.listen.connect = vec![NetAddr::from_socket("127.0.0.1:38333".parse().unwrap())];
     let mut named = proxied(Network::Signet);
     named.listen.connect_dns = vec!["node.example:38333".into()];
-    assert!(!should_queue_proxy_seeds(&named));
-
     let mut custom = proxied(Network::Signet);
     custom.signet_challenge = Some(bitcoin::ScriptBuf::from_bytes(vec![0x51]));
-    assert!(
-        !should_queue_proxy_seeds(&custom),
-        "default signet seeds serve another chain"
-    );
-
     let mut no_seeds = proxied(Network::Signet);
     no_seeds.listen.use_seeds = false;
-    assert!(!should_queue_proxy_seeds(&no_seeds));
-
     let mut trusted = proxied(Network::Signet);
-    trusted.trust_peer = Some(rbitcoin_net::NetAddr::from_socket(
-        "127.0.0.1:38333".parse().unwrap(),
+    trusted.trust_peer = Some(NetAddr::from_socket("127.0.0.1:38333".parse().unwrap()));
+    for cfg in [&connect, &named, &custom, &no_seeds, &trusted] {
+        assert!(!should_queue_proxy_seeds(cfg));
+    }
+}
+
+fn check_proxied_connect_pin_and_retry() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::{on_addrv2, PeerFollowState};
+
+    let regtest_port = Network::Regtest.default_p2p_port();
+    let pinned = proxied_connect_names(
+        &[
+            "peer.example:8444".to_string(),
+            "bare.example".to_string(),
+            "2001:db8::1".to_string(),
+        ],
+        Network::Regtest,
+    );
+    let dialed: Vec<_> = outbound_dial_targets(true, &pinned, &AddrMan::default(), 8, &[])
+        .into_iter()
+        .map(rbitcoin_net::DialTarget::from_net)
+        .collect();
+    let domain = |host: &str, port| rbitcoin_net::DialTarget::Domain {
+        host: host.into(),
+        port,
+    };
+    assert_eq!(
+        dialed,
+        [
+            domain("peer.example", 8444),
+            domain("bare.example", regtest_port),
+            rbitcoin_net::DialTarget::Socket(SocketAddr::new(
+                "2001:db8::1".parse().unwrap(),
+                regtest_port,
+            )),
+        ]
+    );
+
+    let (peers, mut rx) = peer_hub_with_dialer();
+    assert_eq!(
+        queue_proxy_seed_addrfetch(&peers, Network::Signet),
+        2,
+        "signet has two default DNS seeds"
+    );
+    for host_want in [
+        "seed.signet.bitcoin.sprovoost.nl.",
+        "seed.signet.achownodes.org.",
+    ] {
+        let req = rx.try_recv().expect("queued dial request");
+        assert_eq!(req.typ, PeerConnType::AddrFetch);
+        assert_eq!(req.target, domain(host_want, 38333));
+    }
+    assert!(rx.try_recv().is_err(), "no third seed dial");
+
+    // In-flight retry skip and standalone seed wait gate.
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let seed: NetAddr = "1.2.3.4:38333".parse().unwrap();
+    let connecting = peers
+        .claim_dial(&rbitcoin_net::peers::DialTarget::from_net(seed))
+        .expect("first dial of the seed");
+    assert_eq!(redial_seed_nodes(&peers, &[seed]), 0);
+    assert!(rx.try_recv().is_err());
+    drop(connecting);
+    assert_eq!(redial_seed_nodes(&peers, &[seed]), 1);
+    assert_eq!(
+        rx.try_recv().expect("retry dial").typ,
+        PeerConnType::AddrFetch
+    );
+    let redial = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_secs(60),
+    };
+    assert!(seed_nodes_wait(&[seed], redial, false));
+    assert!(!seed_nodes_wait(&[seed], redial, true));
+    assert!(!seed_nodes_wait(
+        &[seed],
+        rbitcoin_ibd::Peerless::GiveUp,
+        false
     ));
+    assert!(!seed_nodes_wait(&[], redial, false));
+
+    // Only the seed node's own row ends the seed wait.
+    let peers = rbitcoin_net::PeerHub::new();
+    let book = Arc::new(Mutex::new(AddrMan::new()));
+    peers.set_addrman(Arc::clone(&book));
+    let reg = |last: u8, typ: PeerConnType| {
+        register_peer(
+            &peers,
+            NetAddr::Ip(SocketAddr::from(([11, 0, 0, last], 38333))),
+            typ,
+        )
+    };
+    let one_row = |peer: &rbitcoin_net::LivePeer, last: u8| {
+        let row = AddrV2Message {
+            time: peer.clock_now() as u32,
+            services: ServiceFlags::NETWORK,
+            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(9, 9, 9, last)),
+            port: 38333,
+        };
+        on_addrv2(&mut PeerFollowState::new(), Some(peer), &[row]).unwrap();
+    };
+    let seed_node = reg(1, PeerConnType::AddrFetch);
+    let seeds = [seed_node.net];
+    let before = peers.addrfetch_replies();
+    one_row(&reg(2, PeerConnType::Inbound), 2);
+    assert_eq!(book.lock().unwrap().len(), 1);
     assert!(
-        !should_queue_proxy_seeds(&trusted),
-        "--trust-peer pins one peer"
+        !seed_book_answered(&peers, &seeds, before),
+        "an inbound peer's row is not the seed node's answer"
+    );
+    one_row(&reg(3, PeerConnType::AddrFetch), 3);
+    assert_eq!(book.lock().unwrap().len(), 2);
+    assert!(
+        !seed_book_answered(&peers, &seeds, before),
+        "a DNS seed's self-announce is not the seed node's answer"
+    );
+    one_row(&seed_node, 1);
+    assert!(
+        seed_book_answered(&peers, &seeds, before),
+        "one row from the seed node is its answer"
     );
 }
 
 #[tokio::test]
 async fn regtest_proxy_start_does_not_wait_for_seeds() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-regtest-proxy-seeds-{nanos}"));
+    let dir = scratch("regtest-proxy-seeds");
     let proxy_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut cfg = tiny_regtest(&dir).with_p2p_listen("127.0.0.1:0".parse().unwrap());
+    let mut cfg = tiny_regtest(dir.path()).with_p2p_listen("127.0.0.1:0".parse().unwrap());
     cfg.listen.proxy = Some(proxy_l.local_addr().unwrap());
     cfg.max_run_secs = Some(0);
-    let result = tokio::time::timeout(Duration::from_secs(5), run_p2p(cfg)).await;
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    tokio::time::timeout(Duration::from_secs(5), run_p2p(cfg))
+        .await
         .expect("regtest has no seed answer to wait for")
         .unwrap();
 }
 
-/// A P2P port another process holds is Core's bind InitError, not a log line
-/// (bitcoin/bitcoin#36305, `feature_port.py`). The primary and an extra
-/// listen fail the same way.
+/// Held P2P primary/extra ports and unassignable bind addresses match Core's
+/// `InitError` bind messages (`feature_port.py`, `NetworkErrorString`).
 #[tokio::test]
-async fn held_p2p_port_is_the_core_bind_init_error() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let taken = held.local_addr().unwrap();
+async fn p2p_bind_errors_match_core_init_error_text() {
+    let (_held, taken) = rbitcoin_net::testutil::bind_std_loopback();
     let want = format!(
         "Error: Unable to bind to {taken} on this computer. rbitcoin is probably already running."
     );
 
-    let dir = std::env::temp_dir().join(format!("rbitcoin-held-p2p-{nanos}"));
-    let cfg = tiny_regtest(&dir).with_p2p_listen(taken);
-    let err = run_p2p(cfg).await.expect_err("held port");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch("held-p2p");
+    let err = run_p2p(tiny_regtest(dir.path()).with_p2p_listen(taken))
+        .await
+        .expect_err("held port");
     assert!(matches!(err, rbitcoin_node::NodeError::Init(_)), "{err:?}");
     assert_eq!(err.to_string(), want);
 
-    let dir = std::env::temp_dir().join(format!("rbitcoin-held-p2p-extra-{nanos}"));
-    let mut cfg = tiny_regtest(&dir).with_p2p_listen("127.0.0.1:0".parse().unwrap());
+    let dir = scratch("held-p2p-extra");
+    let mut cfg = tiny_regtest(dir.path()).with_p2p_listen("127.0.0.1:0".parse().unwrap());
     cfg.listen.p2p_extra.push(taken);
     let err = run_p2p(cfg).await.expect_err("held extra port");
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(matches!(err, rbitcoin_node::NodeError::Init(_)), "{err:?}");
     assert_eq!(err.to_string(), want);
-}
 
-/// Any other bind failure is Core's second bind InitError, with the OS text as
-/// `NetworkErrorString` gives it: `<strerror> (<errno>)`, not Rust's
-/// `(os error N)`. 192.0.2.1 (TEST-NET-1) is never a local address, so `bind`
-/// fails without root.
-#[tokio::test]
-async fn unassignable_p2p_address_is_the_core_bind_error_text() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let addr: std::net::SocketAddr = "192.0.2.1:0".parse().unwrap();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-unassignable-p2p-{nanos}"));
-    let cfg = tiny_regtest(&dir).with_p2p_listen(addr);
-    let err = run_p2p(cfg).await.expect_err("unassignable address");
-    let _ = std::fs::remove_dir_all(&dir);
+    let addr: SocketAddr = "192.0.2.1:0".parse().unwrap();
+    let dir = scratch("unassignable-p2p");
+    let err = run_p2p(tiny_regtest(dir.path()).with_p2p_listen(addr))
+        .await
+        .expect_err("unassignable address");
     assert!(matches!(err, rbitcoin_node::NodeError::Init(_)), "{err:?}");
     let msg = err.to_string();
     let head = format!("Error: Unable to bind to {addr} on this computer (bind returned error ");
@@ -1342,122 +1560,27 @@ async fn unassignable_p2p_address_is_the_core_bind_error_text() {
 /// seeds are the only way to a first peer. The node dials one through SOCKS.
 #[tokio::test]
 async fn proxy_only_net_onion_dials_a_fixed_onion_seed() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let dir = scratch("proxy-only-onion");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut cfg = NodeConfig::default()
-        .with_datadir(dir.path())
-        .with_network(rbitcoin_primitives::Network::Signet)
-        .with_tiny_heads();
+    let mut cfg = headless_node_cfg(dir.path(), Network::Signet);
     cfg.apply_kv("milestone", "0").unwrap();
-    cfg.apply_kv("listen", "0").unwrap();
     cfg.apply_kv("max_inbound", "0").unwrap();
     cfg.apply_kv("only_net", "onion").unwrap();
     cfg.apply_kv("proxy", &listener.local_addr().unwrap().to_string())
         .unwrap();
-    cfg.max_run_secs = Some(0);
+    cfg.listen.use_seeds = true;
     cfg.validate().unwrap();
 
-    let capture = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut greeting = [0; 2];
-        socket.read_exact(&mut greeting).await.unwrap();
-        let mut methods = vec![0; greeting[1] as usize];
-        socket.read_exact(&mut methods).await.unwrap();
-        if methods.contains(&2) {
-            socket.write_all(&[5, 2]).await.unwrap();
-            assert_eq!(socket.read_u8().await.unwrap(), 1);
-            for _ in 0..2 {
-                let len = socket.read_u8().await.unwrap();
-                let mut field = vec![0; len as usize];
-                socket.read_exact(&mut field).await.unwrap();
-            }
-            socket.write_all(&[1, 0]).await.unwrap();
-        } else {
-            socket.write_all(&[5, 0]).await.unwrap();
-        }
-        let mut header = [0; 5];
-        socket.read_exact(&mut header).await.unwrap();
-        assert_eq!(&header[..4], &[5, 1, 0, 3]);
-        let mut host = vec![0; header[4] as usize];
-        socket.read_exact(&mut host).await.unwrap();
-        socket
-            .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        String::from_utf8(host).unwrap()
-    });
+    let capture = tokio::spawn(accept_socks5_domain_connect(listener, false));
     tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
         .await
         .expect("run must stop")
         .unwrap();
-    let host = tokio::time::timeout(Duration::from_secs(1), capture)
+    let (host, _) = tokio::time::timeout(Duration::from_secs(1), capture)
         .await
         .expect("a fixed onion seed must reach SOCKS CONNECT")
         .unwrap();
     assert!(host.ends_with(".onion"), "dialed {host}");
-}
-
-/// Under `--proxy` a `--connect` hostname is pinned by name: catch-up and the
-/// follow dial hand that name to SOCKS, and `--trust-peer` sees a pin. A bare
-/// IPv6 literal needs no lookup and stays a socket at the default port.
-#[test]
-fn proxy_pins_the_connect_hostname_for_the_follow_dial() {
-    let pinned = proxied_connect_names(
-        &[
-            "peer.example:8444".to_string(),
-            "bare.example".to_string(),
-            "2001:db8::1".to_string(),
-        ],
-        rbitcoin_primitives::Network::Regtest,
-    );
-    let dialed: Vec<_> = outbound_dial_targets(true, &pinned, &AddrMan::default(), 8, &[])
-        .into_iter()
-        .map(rbitcoin_net::DialTarget::from_net)
-        .collect();
-    let want = |host: &str, port| rbitcoin_net::DialTarget::Domain {
-        host: host.into(),
-        port,
-    };
-    assert_eq!(
-        dialed,
-        [
-            want("peer.example", 8444),
-            want(
-                "bare.example",
-                rbitcoin_primitives::Network::Regtest.default_p2p_port()
-            ),
-            rbitcoin_net::DialTarget::Socket(std::net::SocketAddr::new(
-                "2001:db8::1".parse().unwrap(),
-                rbitcoin_primitives::Network::Regtest.default_p2p_port()
-            ))
-        ]
-    );
-}
-
-#[test]
-fn proxy_seed_bootstrap_queues_domain_addrfetch() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
-    peers.set_dialer(tx);
-    let n = queue_proxy_seed_addrfetch(&peers, rbitcoin_primitives::Network::Signet);
-    assert_eq!(n, 2, "signet has two default DNS seeds");
-    for want in [
-        "seed.signet.bitcoin.sprovoost.nl.",
-        "seed.signet.achownodes.org.",
-    ] {
-        let req = rx.try_recv().expect("queued dial request");
-        assert_eq!(req.typ, PeerConnType::AddrFetch);
-        match req.target {
-            rbitcoin_net::DialTarget::Domain { host, port } => {
-                assert_eq!(host, want);
-                assert_eq!(port, 38333);
-            }
-            other => panic!("expected domain target, got {other:?}"),
-        }
-    }
-    assert!(rx.try_recv().is_err(), "no third seed dial");
 }
 
 #[test]
@@ -1480,7 +1603,7 @@ fn shutdown_flag_and_node_handle_smoke() {
     // A write-behind thread stores the shared flag, then fails the node.
     let halted = Shutdown::new();
     assert_eq!(halted.since_requested(), Duration::ZERO);
-    halted.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    halted.flag.store(true, Ordering::SeqCst);
     halted.fail(rbitcoin_node::NodeError::Init("write-behind".into()));
     std::thread::sleep(Duration::from_millis(2));
     assert!(
@@ -1488,13 +1611,8 @@ fn shutdown_flag_and_node_handle_smoke() {
         "the stop time is recorded after the flag was already set"
     );
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-run-node-{nanos}"));
-    let cfg = tiny_regtest(&dir);
-    let handle = run_node(cfg).expect("run_node");
+    let dir = scratch("run-node");
+    let handle = run_node(tiny_regtest(dir.path())).expect("run_node");
     assert_eq!(handle.network_name(), "regtest");
     assert_eq!(
         handle.query.store().headers.head_target_slots(),
@@ -1503,7 +1621,6 @@ fn shutdown_flag_and_node_handle_smoke() {
     );
     let _ = format!("{:?}", handle);
     handle.shutdown().expect("shutdown flush");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1544,36 +1661,16 @@ async fn termination_signals_run_the_shutdown_flush() {
     }
 
     for sig in [libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2] {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rbitcoin-sig-{sig}-{n}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"))
-            .env("RBTC_TEST_TERM_SIGNAL", sig.to_string())
-            .env("RBTC_TEST_TERM_DIR", &dir)
-            .arg("--exact")
-            .arg("run::termination_signals_run_the_shutdown_flush")
-            .arg("--test-threads=1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn node");
-        let (tx, rx) = std::sync::mpsc::channel();
-        fn forward(pipe: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Sender<String>) {
-            std::thread::spawn(move || {
-                let reader = std::io::BufReader::new(pipe);
-                for line in std::io::BufRead::lines(reader) {
-                    if tx.send(line.unwrap_or_default()).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        forward(child.stdout.take().expect("stdout"), tx.clone());
-        forward(child.stderr.take().expect("stderr"), tx.clone());
-        drop(tx);
+        let dir = scratch(&format!("sig-{sig}"));
+        let mut child = TestChild::spawn(
+            "run::termination_signals_run_the_shutdown_flush",
+            &[
+                ("RBTC_TEST_TERM_SIGNAL", &sig.to_string()),
+                ("RBTC_TEST_TERM_DIR", dir.path().to_str().unwrap()),
+            ],
+            true,
+        );
+        let rx = child.rx.take().expect("piped output");
         let mut saw_follow = false;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(40) {
@@ -1584,7 +1681,7 @@ async fn termination_signals_run_the_shutdown_flush() {
                 }
                 Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.try_wait().expect("try_wait") {
+                    if let Some(status) = child.try_wait() {
                         panic!("signal {sig} child exited before tip follow: {status}");
                     }
                 }
@@ -1592,37 +1689,21 @@ async fn termination_signals_run_the_shutdown_flush() {
             }
         }
         assert!(saw_follow, "signal {sig} child never reached tip follow");
+        child.rx = Some(rx);
         // The handler is installed before that log. Park it, then signal.
         std::thread::sleep(Duration::from_millis(50));
-        // SAFETY: `child` is the node process this test spawned. `sig` is
-        // SIGHUP, SIGUSR1, or SIGUSR2, and the child installs a handler for it.
-        let rc = unsafe { libc::kill(child.id() as i32, sig) };
-        assert_eq!(rc, 0, "signal {sig} kill");
-        let status = {
-            let start = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().expect("try_wait") {
-                    break status;
-                }
-                if start.elapsed() > Duration::from_secs(30) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("signal {sig} did not finish shutdown");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
+        let (status, _) =
+            child.signal_and_wait(sig, Duration::from_secs(30), &format!("signal {sig}"));
         assert!(
             status.success(),
             "signal {sig} must shut down cleanly, status {status}"
         );
-        let marker = dir.join("store").join("spend_durable");
+        let marker = dir.path().join("store").join("spend_durable");
         assert!(
             marker.is_file(),
             "signal {sig} must run the spend-durable flush, missing {}",
             marker.display()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1660,42 +1741,20 @@ async fn sigterm_ends_a_start_waiting_on_tor_control() {
 
     for held in ["AUTHENTICATE ", "ADD_ONION "] {
         let port = std::net::TcpListener::bind("127.0.0.1:0").expect("control port");
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rbitcoin-torwait-{n}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
-        cmd.env("RBTC_TEST_TOR_WAIT_DIR", &dir)
-            .env(
-                "RBTC_TEST_TOR_WAIT_ADDR",
-                port.local_addr().unwrap().to_string(),
-            )
-            .arg("--exact")
-            .arg("run::sigterm_ends_a_start_waiting_on_tor_control")
-            .arg("--test-threads=1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        let dir = scratch("torwait");
+        let addr = port.local_addr().unwrap().to_string();
+        let mut envs = vec![
+            ("RBTC_TEST_TOR_WAIT_DIR", dir.path().to_str().unwrap()),
+            ("RBTC_TEST_TOR_WAIT_ADDR", addr.as_str()),
+        ];
         if held == "ADD_ONION " {
-            cmd.env("RBTC_TEST_TOR_WAIT_ONION", "1");
+            envs.push(("RBTC_TEST_TOR_WAIT_ONION", "1"));
         }
-        let mut child = cmd.spawn().expect("spawn node");
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        for pipe in [
-            Box::new(child.stdout.take().expect("stdout")) as Box<dyn std::io::Read + Send>,
-            Box::new(child.stderr.take().expect("stderr")),
-        ] {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for line in std::io::BufRead::lines(std::io::BufReader::new(pipe)) {
-                    if tx.send(line.unwrap_or_default()).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
+        let mut child = TestChild::spawn(
+            "run::sigterm_ends_a_start_waiting_on_tor_control",
+            &envs,
+            true,
+        );
         let control = std::thread::spawn(move || {
             let (s, _) = port.accept().expect("the child dials the control port");
             let mut lines = std::io::BufReader::new(s.try_clone().expect("clone"));
@@ -1716,7 +1775,7 @@ async fn sigterm_ends_a_start_waiting_on_tor_control() {
         });
         let start = Instant::now();
         while !control.is_finished() {
-            if let Some(status) = child.try_wait().expect("try_wait") {
+            if let Some(status) = child.try_wait() {
                 panic!("{held}: child exited before it held the command: {status}");
             }
             assert!(
@@ -1729,25 +1788,7 @@ async fn sigterm_ends_a_start_waiting_on_tor_control() {
         assert!(line.starts_with(held), "{line:?}");
         // The handler is a spawned task; the child is parked on the reply now.
         std::thread::sleep(Duration::from_millis(50));
-        // SAFETY: `child` is the node process this test spawned, and it installs
-        // a SIGTERM handler before it dials the control port.
-        let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        assert_eq!(rc, 0, "SIGTERM kill");
-        let signalled = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                break status;
-            }
-            if signalled.elapsed() > Duration::from_secs(5) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("{held}: SIGTERM did not end a start waiting on the control port");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let _ = std::fs::remove_dir_all(&dir);
-        let out: Vec<String> = rx.iter().collect();
+        let (status, out) = child.signal_and_wait(libc::SIGTERM, Duration::from_secs(5), held);
         assert!(
             status.success(),
             "{held}: SIGTERM must exit cleanly, status {status}"
@@ -1786,17 +1827,10 @@ async fn sigterm_ends_a_start_waiting_on_tor_control() {
 #[tokio::test]
 async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-run-p2p-proxy-{nanos}"));
-    let proxy_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = proxy_l.local_addr().unwrap();
-    let target_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let connect = target_l.local_addr().unwrap();
+    let dir = scratch("run-p2p-proxy");
+    let (proxy_l, proxy) = rbitcoin_net::testutil::bind_std_loopback();
+    let (target_l, connect) = rbitcoin_net::testutil::bind_std_loopback();
     let proxy_hit = Arc::new(AtomicBool::new(false));
     let target_hit = Arc::new(AtomicBool::new(false));
     let proxy_flag = Arc::clone(&proxy_hit);
@@ -1817,9 +1851,9 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
         }
     });
 
-    let mut cfg = tiny_regtest(&dir).with_p2p_listen("127.0.0.1:0".parse().unwrap());
+    let mut cfg = tiny_regtest(dir.path()).with_p2p_listen("127.0.0.1:0".parse().unwrap());
     cfg.listen.use_seeds = false;
-    cfg.listen.connect = vec![rbitcoin_net::NetAddr::from_socket(connect)];
+    cfg.listen.connect = vec![NetAddr::from_socket(connect)];
     cfg.listen.proxy = Some(proxy);
     cfg.max_run_secs = Some(0);
     let result = tokio::time::timeout(Duration::from_secs(20), run_p2p(cfg)).await;
@@ -1834,7 +1868,7 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
         !target_hit.load(Ordering::SeqCst),
         "SOCKS dial must not open a direct TCP connection to the target"
     );
-    let peers_path = dir.join("peers");
+    let peers_path = dir.path().join("peers");
     let text = std::fs::read_to_string(&peers_path).expect("peers saved");
     let row = text
         .lines()
@@ -1854,34 +1888,52 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
     );
     let book = AddrMan::load(&peers_path).expect("peers saved");
     assert!(
-        book.entry_of(&rbitcoin_net::NetAddr::from_socket(connect))
-            .is_none(),
+        book.entry_of(&NetAddr::from_socket(connect)).is_none(),
         "loopback is not restored from the peers file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn scratch_dir(label: &str) -> std::path::PathBuf {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-{label}-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
-fn startup_sets_datadir_hdd_on_the_store() {
-    let dir = scratch_dir("datadir-hdd");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(!q.store().datadir_hdd());
-    let mut cfg = NodeConfig::default();
-    cfg.datadir_hdd = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(q.store().datadir_hdd());
-    let _ = std::fs::remove_dir_all(&dir);
+fn startup_index_mode_query_flags_and_prune_guard() {
+    let run_fresh = |label: &str, cfg: &NodeConfig, check: fn(&Query, &NodeConfig)| {
+        let dir = scratch(label);
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        assert!(!q.store().datadir_hdd() && !q.sh_force_rebuild() && q.sh_auto_rebuild());
+        apply_startup_index_mode(&q, cfg, 0).unwrap();
+        check(&q, cfg);
+    };
+
+    let def = NodeConfig::default();
+    assert!(def.sh_auto_rebuild);
+    run_fresh("genesis-coinbase", &def, |q, cfg| {
+        let want = cfg.chain_params().unwrap().genesis_coinbase_txid;
+        assert_eq!(q.genesis_coinbase_txid.get(), Some(&want));
+    });
+
+    let mut hdd = NodeConfig::default();
+    hdd.datadir_hdd = true;
+    run_fresh("datadir-hdd", &hdd, |q, _| assert!(q.store().datadir_hdd()));
+
+    let mut force = NodeConfig::default();
+    force.sh_force_rebuild = true;
+    run_fresh("sh-force-rebuild", &force, |q, _| {
+        assert!(q.sh_force_rebuild())
+    });
+
+    let mut no_auto = NodeConfig::default();
+    no_auto.sh_auto_rebuild = false;
+    run_fresh("sh-auto-rebuild", &no_auto, |q, _| {
+        assert!(!q.sh_auto_rebuild())
+    });
+
+    let prune_dir = scratch("prune-flag-off");
+    let pq = Query::open_or_create_tiny(prune_dir.path()).unwrap();
+    pq.set_prune_seqsigwit(true).unwrap();
+    let err = apply_startup_index_mode(&pq, &NodeConfig::default(), 0).unwrap_err();
+    assert!(
+        err.to_string().contains("restart with --prune-seqsigwit"),
+        "{err}"
+    );
 }
 
 /// The store-read budget is split across the API surfaces this config
@@ -1892,9 +1944,7 @@ fn startup_sets_datadir_hdd_on_the_store() {
 fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
     use rbitcoin_query::ApiSurface::{Electrum, Esplora, Rest, Rpc};
 
-    let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-    /// One config: its budget, and the surfaces it turns on with each one's
-    /// expected minimum and ceiling.
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
     struct Case {
         label: &'static str,
         budget: usize,
@@ -1929,8 +1979,8 @@ fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
     ];
     for Case { label, budget, on } in cases {
         let has = |s| on.iter().any(|(x, _)| *x == s);
-        let dir = scratch_dir(&format!("read-shares-{label}"));
-        let q = Query::open_or_create_tiny(&dir).unwrap();
+        let dir = scratch(&format!("read-shares-{label}"));
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
         let mut cfg = NodeConfig::default();
         cfg.store_read_budget = Some(budget);
         cfg.rpc.listen = has(Rpc).then_some(addr);
@@ -1952,31 +2002,33 @@ fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
         {
             assert_eq!(b.min(surface), 0, "{label}: {surface:?} is off");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
-fn startup_names_the_genesis_coinbase_on_the_query() {
-    let dir = scratch_dir("genesis-coinbase");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let cfg = NodeConfig::default();
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    let want = cfg.chain_params().unwrap().genesis_coinbase_txid;
-    assert_eq!(q.genesis_coinbase_txid.get(), Some(&want));
-    let _ = std::fs::remove_dir_all(&dir);
-}
+fn startup_index_mode_sh_head_degraded_direct_and_tip() {
+    // Degraded marker survives reopen; startup wipes the degraded head while keeping the marker.
+    let degraded_dir = scratch("sh-degraded-marker");
+    {
+        let q = Query::open_or_create_tiny(degraded_dir.path()).unwrap();
+        q.mark_sh_degraded("test fault");
+        assert!(q.sh_degraded_marker_present());
+    }
+    let q = Query::open_or_create_tiny(degraded_dir.path()).unwrap();
+    assert!(q.sh_degraded_marker_present(), "marker survives the reopen");
+    let mut sh_cfg = NodeConfig::default();
+    sh_cfg.shindex = true;
+    apply_startup_index_mode(&q, &sh_cfg, 0).unwrap();
+    assert!(q.sh_degraded_marker_present() && !q.sh_degraded());
 
-#[test]
-fn startup_sets_sh_force_rebuild_on_the_query() {
-    let dir = scratch_dir("sh-force-rebuild");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(!q.sh_force_rebuild());
-    let mut cfg = NodeConfig::default();
-    cfg.sh_force_rebuild = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(q.sh_force_rebuild());
-    let _ = std::fs::remove_dir_all(&dir);
+    // Without a durable head, --sh-index stays Direct; with a pack-marked head, it resumes Tip.
+    let direct_dir = scratch("sh-direct-and-tip");
+    let q = Query::open_or_create_tiny(direct_dir.path()).unwrap();
+    apply_startup_index_mode(&q, &sh_cfg, 0).unwrap();
+    assert!(q.index_mode().unwrap().is_direct());
+    publish_empty_packed_sh_shard(&q);
+    apply_startup_index_mode(&q, &sh_cfg, 0).unwrap();
+    assert!(q.index_mode().unwrap().is_tip());
 }
 
 /// `RBITCOIN_SH_FORCE_REBUILD` requests the rebuild before the store opens,
@@ -1985,9 +2037,9 @@ fn startup_sets_sh_force_rebuild_on_the_query() {
 /// treat the failure as an unfinished first creation.
 #[test]
 fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
-    let dir = scratch_dir("sh-force-rebuild-open");
-    plant_regtest_genesis(&dir);
-    let mut cfg = tiny_regtest(&dir);
+    let dir = scratch("sh-force-rebuild-open");
+    plant_regtest_genesis(dir.path());
+    let mut cfg = tiny_regtest(dir.path());
     let store = cfg.store_layout().dir;
     let shard = rbitcoin_store::scripthash::sh_shard_body_path(&store, 0);
     // Keep the table header; zero the SHAL page under it.
@@ -1999,138 +2051,18 @@ fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     let handle = run_node(cfg).expect("the forced rebuild opens");
     assert!(rbitcoin_store::scripthash::sh_rebuild_marked(&store));
     handle.shutdown().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `NodeConfig::sh_auto_rebuild` (from `RBITCOIN_SH_AUTO_REBUILD`) reaches the
-/// query the supervisor reads. On by default.
-#[test]
-fn startup_sets_sh_auto_rebuild_on_the_query() {
-    let dir = scratch_dir("sh-auto-rebuild");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(q.sh_auto_rebuild(), "default on");
-    let mut cfg = NodeConfig::default();
-    assert!(cfg.sh_auto_rebuild);
-    cfg.sh_auto_rebuild = false;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(!q.sh_auto_rebuild());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A degraded marker left by a previous run makes startup wipe the SH head
-/// before write-behind starts. The marker stays: the cold rebuild at tip
-/// entry has not sealed a replacement head yet.
-#[test]
-fn startup_wipes_a_degraded_sh_head_and_keeps_the_marker() {
-    let dir = scratch_dir("sh-degraded-marker");
-    {
-        let q = Query::open_or_create_tiny(&dir).unwrap();
-        q.mark_sh_degraded("test fault");
-        assert!(q.sh_degraded_marker_present());
-    }
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(q.sh_degraded_marker_present(), "marker survives the reopen");
-    let mut cfg = NodeConfig::default();
-    cfg.shindex = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(
-        q.sh_degraded_marker_present(),
-        "kept until the head is sealed"
-    );
-    assert!(!q.sh_degraded());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A pruned datadir does not start when this process omitted the flag.
-/// The witness files are already the only copy.
-#[test]
-fn pruned_datadir_without_the_flag_does_not_start() {
-    let dir = scratch_dir("prune-flag-off");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let cfg = NodeConfig::default();
-    let err = apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
-    assert!(
-        err.to_string().contains("restart with --prune-seqsigwit"),
-        "{err}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `--sh-index` on a store with no scripthash head stays in Direct mode.
-/// Confirm still defers Class B until the head exists.
-#[test]
-fn startup_with_shindex_stays_direct_without_a_durable_head() {
-    let dir = scratch_dir("sh-direct");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let mut cfg = NodeConfig::default();
-    cfg.shindex = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(q.index_mode().unwrap().is_direct());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A pack-marked head is already the scripthash index. Startup resumes Tip
-/// mode instead of collecting Class A again.
-#[test]
-fn startup_resumes_tip_mode_when_the_scripthash_head_is_durable() {
-    let dir = scratch_dir("sh-tip");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let bump = q.store().scripthash.alloc_bump();
-    let session = q.store().scripthash.pack_shard_session(0).unwrap();
-    let pack = session.finish_pack().unwrap();
-    assert_eq!(pack.bump, bump);
-    q.store().scripthash.publish_packed_shard(0, pack).unwrap();
-    let mut cfg = NodeConfig::default();
-    cfg.shindex = true;
-    apply_startup_index_mode(&q, &cfg, 0).unwrap();
-    assert!(q.index_mode().unwrap().is_tip());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tweak watermark is behind the tip and the keep file is gone.
 /// Startup has to say the repair failed. It must not advance prune height.
 #[test]
 fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_query::TxApply;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
-
-    let dir = scratch_dir("tweak-repair-miss");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let dir = scratch("tweak-repair-miss");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
     let mut script = rbitcoin_primitives::P2TR_PREFIX.to_vec();
     script.extend_from_slice(&[0x11; 32]);
-    let mut txid = [0u8; 32];
-    txid[31] = 0xcb;
-    let ta = TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord::coinbase(
-            u32::MAX,
-            vec![0x04, 1],
-            vec![vec![0x22]],
-        )],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, script)],
-    };
-    let header = HeaderRecord {
-        prev_fk: Fk::NULL,
-        version: 1,
-        timestamp: 1,
-        bits: 0x207f_ffff,
-        nonce: 0,
-        merkle_root: txid,
-        hash: txid,
-        size: 0,
-        weight: 0,
-    };
-    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    connect_coinbase_block0(&q, 0xcb, script);
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     q.clear_seqsigwit_ram_window();
     let spill = q.store().path().join("seqsigwit.keep/0.ssw");
@@ -2144,7 +2076,6 @@ fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
         err.to_string().contains("index startup repair failed"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Tweak-file metadata is not part of an unpruned start. A prune start that
@@ -2153,62 +2084,26 @@ fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
 #[cfg(unix)]
 #[test]
 fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_query::TxApply;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
-
     // A self-referencing `meta` makes `stat` return ELOOP for every uid,
     // including a runner that ignores mode 000.
-    let hide = |dir: &std::path::Path| {
+    let hide = |dir: &Path| {
         let idx = dir.join("sp_tweaks.idx");
         std::fs::create_dir_all(&idx).unwrap();
         std::os::unix::fs::symlink("meta", idx.join("meta")).unwrap();
-        idx
     };
 
-    let dir = scratch_dir("tweak-meta-unused");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    hide(&dir);
+    let dir = scratch("tweak-meta-unused");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    hide(dir.path());
     apply_startup_index_mode(&q, &NodeConfig::default(), 0).unwrap();
-    drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let dir = scratch_dir("tweak-meta-cut");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let mut txid = [0u8; 32];
-    txid[31] = 0xcd;
-    let ta = TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord::coinbase(
-            u32::MAX,
-            vec![0x04, 1],
-            vec![vec![0x22]],
-        )],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-    };
-    let header = HeaderRecord {
-        prev_fk: Fk::NULL,
-        version: 1,
-        timestamp: 1,
-        bits: 0x207f_ffff,
-        nonce: 0,
-        merkle_root: txid,
-        hash: txid,
-        size: 0,
-        weight: 0,
-    };
-    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    let dir = scratch("tweak-meta-cut");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    connect_coinbase_block0(&q, 0xcd, vec![0x51]);
     assert!(q.store().txs.seqsigwit_loc.count() > 0);
-    let body = dir.join("seqsigwit.body");
+    let body = dir.path().join("seqsigwit.body");
     let before = std::fs::metadata(&body).unwrap().len();
-    hide(&dir);
+    hide(dir.path());
     let mut cfg = NodeConfig::default();
     cfg.prune_seqsigwit = true;
     let err = apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
@@ -2221,51 +2116,16 @@ fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
         before,
         "a stat error cut the witness stem"
     );
-    drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store flush that fails at exit fails the stop, so the process exits
 /// non-zero and a service manager sees it (#2144 review).
 #[test]
 fn a_failed_store_flush_at_exit_is_the_exit_error() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_query::TxApply;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
-
-    let dir = scratch_dir("exit-flush-fails");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let dir = scratch("exit-flush-fails");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
-    let mut txid = [0u8; 32];
-    txid[31] = 0xcc;
-    let ta = TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord::coinbase(
-            u32::MAX,
-            vec![0x04, 1],
-            vec![vec![0x22]],
-        )],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-    };
-    let header = HeaderRecord {
-        prev_fk: Fk::NULL,
-        version: 1,
-        timestamp: 1,
-        bits: 0x207f_ffff,
-        nonce: 0,
-        merkle_root: txid,
-        hash: txid,
-        size: 0,
-        weight: 0,
-    };
-    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    connect_coinbase_block0(&q, 0xcc, vec![0x51]);
     let fk = q.block_tx_fks(Height(0)).unwrap()[0];
     let tx = q.get_tx(fk).unwrap();
     let inp = q.tx_input_at_fk(fk, &tx, 0).unwrap();
@@ -2277,27 +2137,18 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     flush_store_for_exit(&hub, &shutdown);
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pack-marked head whose inclusion floor is behind the tip must not open
 /// Electrum. Tip follow still starts so write-behind can catch up.
 #[test]
 fn enter_tip_mode_does_not_ready_electrum_when_inclusion_lags() {
-    let dir = scratch_dir("tip-gate");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let bump = q.store().scripthash.alloc_bump();
-    let session = q.store().scripthash.pack_shard_session(0).unwrap();
-    let pack = session.finish_pack().unwrap();
-    assert_eq!(pack.bump, bump);
-    q.store().scripthash.publish_packed_shard(0, pack).unwrap();
+    let dir = scratch("tip-gate");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    publish_empty_packed_sh_shard(&q);
     assert!(q.store().scripthash.has_durable_index());
     assert!(q.sh_use_writebehind());
     assert!(
@@ -2310,7 +2161,6 @@ fn enter_tip_mode_does_not_ready_electrum_when_inclusion_lags() {
         !gates.sh_tip_ready,
         "lagging inclusion must not start Electrum"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A tip-mode query whose heavy key was torn and then degraded by an append.
@@ -2330,8 +2180,7 @@ fn connect_heavy_pay(q: &Query, nonce: u32) {
     let (fk, rec) = q.header_at_height(tip).unwrap().unwrap();
     let txs = vec![fixture_pay(50_000 + nonce, SH_HEAVY_SCRIPT)];
     let h = fixture_header(tip.0 + 1, nonce, fk, Some(rec.hash), &txs);
-    q.connect_block(rbitcoin_primitives::Height(tip.0 + 1), &h, &txs)
-        .unwrap();
+    q.connect_block(Height(tip.0 + 1), &h, &txs).unwrap();
 }
 
 /// Tip entry and the in-place rebuild must not both own the scripthash build.
@@ -2401,72 +2250,54 @@ fn enter_tip_mode_waits_for_an_in_flight_sh_rebuild() {
     );
 }
 
-/// A degraded index at tip entry is the supervisor's to rebuild: tip entry
-/// must not wipe it or start a cold build, only follow the tip. After the
-/// rebuild a second entry sees a ready head.
+/// Tip entry leaves a degraded index to the supervisor, ends the build-owner
+/// wait on cancel, and avoids naming `scripthash.cold_progress` when cancelled
+/// before any extract exists.
 #[test]
-fn enter_tip_mode_leaves_a_degraded_index_to_the_supervisor() {
+fn enter_tip_mode_degraded_and_cancel_paths() {
     let (_dir, q, _key) = degraded_heavy_query("tip-degraded");
     let gates = enter_tip_mode(&q, None, true);
-    assert!(gates.tip_follow_ready);
-    assert!(!gates.sh_tip_ready, "address routes stay closed");
     assert!(
-        q.sh_degraded(),
-        "tip entry did not touch the degraded index"
+        gates.tip_follow_ready
+            && !gates.sh_tip_ready
+            && q.sh_degraded()
+            && !q.index_mode().unwrap().is_direct()
     );
-    assert!(!q.index_mode().unwrap().is_direct());
     assert!(q.rebuild_sh_if_degraded(None).unwrap());
     assert!(enter_tip_mode(&q, None, true).sh_tip_ready);
-}
 
-/// The wait for the build owner ends at shutdown.
-#[test]
-fn enter_tip_mode_cancel_ends_the_wait_for_the_build_owner() {
-    let (_dir, q, _key) = degraded_heavy_query("tip-cancel-owner");
-    let _owner = q.sh_build_acquire(None).unwrap();
-    let cancel = Arc::new(AtomicBool::new(true));
-    let gates = enter_tip_mode(&q, Some(cancel), true);
-    assert!(gates.tip_follow_ready);
-    assert!(!gates.sh_tip_ready);
-}
+    let (_dir2, q2, _key2) = degraded_heavy_query("tip-cancel-owner");
+    let _owner = q2.sh_build_acquire(None).unwrap();
+    let gates = enter_tip_mode(&q2, Some(Arc::new(AtomicBool::new(true))), true);
+    assert!(gates.tip_follow_ready && !gates.sh_tip_ready);
 
-/// Cancel before any extract file exists must not tell the operator to
-/// resume from `scripthash.cold_progress`.
-#[test]
-fn enter_tip_mode_cancel_does_not_name_missing_cold_progress() {
-    let dir = scratch_dir("tip-cancel");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(!q.store().path().join("scripthash.cold_progress").is_file());
-    assert!(!q.store().path().join("scripthash.unsorted").is_dir());
-    let cancel = Arc::new(AtomicBool::new(true));
-    rbitcoin_log::capture_logs(true);
-    let gates = enter_tip_mode(&q, Some(cancel), true);
-    let lines = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(gates.tip_follow_ready);
-    assert!(!gates.sh_tip_ready);
+    let dir = scratch("tip-cancel");
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(
+        !q.store().path().join("scripthash.cold_progress").is_file()
+            && !q.store().path().join("scripthash.unsorted").is_dir()
+    );
+    let (gates, lines) =
+        capture_logs_during(|| enter_tip_mode(&q, Some(Arc::new(AtomicBool::new(true))), true));
+    assert!(gates.tip_follow_ready && !gates.sh_tip_ready);
     let joined = lines
         .iter()
         .map(|(_, line)| line.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !joined.contains("scripthash.cold_progress"),
-        "cancel warn named a resume file that is not on disk:\n{joined}"
+        !joined.contains("scripthash.cold_progress")
+            && joined.contains("cancelled before a durable scripthash extract"),
+        "unexpected cancel warn:\n{joined}"
     );
-    assert!(
-        joined.contains("cancelled before a durable scripthash extract"),
-        "cancel warn should name the phase that actually exists:\n{joined}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Materialize holds the worker for the whole extract. A reactor thread
-/// must not be that worker.
+/// `enter_tip_mode` panics on a Tokio reactor worker thread and runs cleanly
+/// inside `spawn_blocking` with a `BlockingRegion`.
 #[test]
-fn enter_tip_mode_refuses_a_reactor_worker() {
-    let dir = scratch_dir("tip-reactor");
-    let query = Arc::new(Query::open_or_create_tiny(&dir).unwrap());
+fn enter_tip_mode_requires_blocking_region_off_reactor() {
+    let dir = scratch("tip-reactor-blocking");
+    let query = Arc::new(Query::open_or_create_tiny(dir.path()).unwrap());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("tokio-rt-worker")
@@ -2485,20 +2316,7 @@ fn enter_tip_mode_refuses_a_reactor_worker() {
         .expect("reactor task")
     });
     assert!(panicked, "enter_tip_mode must not run on a tokio-rt-worker");
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// The same call is the blocking-pool job `run_p2p` uses after catch-up.
-#[test]
-fn enter_tip_mode_runs_in_a_blocking_region() {
-    let dir = scratch_dir("tip-blocking");
-    let query = Arc::new(Query::open_or_create_tiny(&dir).unwrap());
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("tokio-rt-worker")
-        .enable_all()
-        .build()
-        .unwrap();
     let on_pool = Arc::clone(&query);
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
@@ -2509,7 +2327,6 @@ fn enter_tip_mode_runs_in_a_blocking_region() {
         .expect("blocking tip entry")
     });
     assert!(!query.enqueues_sh_writebehind());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Direct catch-up, a failed materialize, and `--sh-index` off do not start
@@ -2517,8 +2334,8 @@ fn enter_tip_mode_runs_in_a_blocking_region() {
 /// does not spawn another.
 #[test]
 fn sh_writebehind_starts_only_after_tip_entry() {
-    let dir = scratch_dir("sh-wb-gate");
-    let query = Arc::new(Query::open_or_create_tiny(&dir).unwrap());
+    let dir = scratch("sh-wb-gate");
+    let query = Arc::new(Query::open_or_create_tiny(dir.path()).unwrap());
     query.enter_direct_index_mode_sh(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let mut slot = None;
@@ -2562,22 +2379,15 @@ fn sh_writebehind_starts_only_after_tip_entry() {
             std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
         assert_eq!(comm.trim_end_matches('\n'), "rbtc-sh-wb");
     }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
     slot.take().expect("rbtc-sh-wb").join().expect("rbtc-sh-wb");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn max_run_deadline_wakes_without_the_perf_tick() {
-    let mut perf = tokio::time::interval(Duration::from_secs(30));
-    perf.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    perf.tick().await;
-    let mut stale = tokio::time::interval(Duration::from_secs(30));
-    stale.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    stale.tick().await;
-    let mut refill = tokio::time::interval(Duration::from_secs(30));
-    refill.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    refill.tick().await;
+    let mut perf = primed_interval(Duration::from_secs(30)).await;
+    let mut stale = primed_interval(Duration::from_secs(30)).await;
+    let mut refill = primed_interval(Duration::from_secs(30)).await;
     let learned = tokio::sync::Notify::new();
     let (_tx, mut tip_rx) = broadcast::channel::<TipEvent>(8);
     let start = Instant::now();
@@ -2600,41 +2410,26 @@ async fn max_run_deadline_wakes_without_the_perf_tick() {
     assert!(start.elapsed() < Duration::from_millis(200));
 }
 
-/// A fresh `--proxy` datadir has no targets until a seed's `getaddr`
-/// reply is learned. The wait re-queues the seeds while no addr-fetch
-/// session is live, ignores a book filled only by a self-announce, and
-/// ends on that reply, shutdown, or its deadline.
-///
-/// The clock is paused. Polls still happen before the 400 ms deadline, so
-/// a self-announce cannot pass as a reply, and that wait is not wall time.
+/// Paused-clock `await_seed_book` journeys: proxy seed wait ignores a
+/// self-announce and ends on a learned reply, shutdown, or deadline, while seed
+/// node retry continues even when another addr-fetch session is live.
 #[tokio::test(start_paused = true)]
-async fn proxy_seed_wait_ends_on_a_learned_reply_shutdown_or_deadline() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+async fn await_seed_book_reply_retry_shutdown_and_deadline() {
+    use std::sync::atomic::AtomicU64;
 
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
-    peers.set_dialer(tx);
-    let signet = rbitcoin_primitives::Network::Signet;
-    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
-    let announced: rbitcoin_net::NetAddr = "1.2.3.4:38333".parse().unwrap();
-    shared.lock().unwrap().add_addr(announced);
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let signet = Network::Signet;
+    let shared = Arc::new(Mutex::new(AddrMan::new()));
+    shared
+        .lock()
+        .unwrap()
+        .add_addr("1.2.3.4:38333".parse().unwrap());
     let replies = Arc::new(AtomicU64::new(0));
     let sd = Shutdown::new();
     let short = Duration::from_millis(50);
 
-    let at = std::net::SocketAddr::from(([127, 0, 0, 1], 38333));
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NETWORK,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: "/seed:0/".into(),
-        start_height: 0,
-        relay: true,
-    };
-    let answering = peers.register(at, at, &ver, false, PeerConnType::AddrFetch);
+    let at: SocketAddr = "127.0.0.1:38333".parse().unwrap();
+    let answering = register_peer(&peers, NetAddr::Ip(at), PeerConnType::AddrFetch);
     let counted = Arc::clone(&replies);
     let timed_out = await_seed_book(
         &shared,
@@ -2706,145 +2501,26 @@ async fn proxy_seed_wait_ends_on_a_learned_reply_shutdown_or_deadline() {
     )
     .await;
     assert!(book.is_none(), "shutdown ends the wait with no book");
-}
 
-/// A live addr-fetch session to another target, such as a DNS seed that
-/// sent only its self-announce, does not hold back the seed node retry.
-#[tokio::test(start_paused = true)]
-async fn seed_node_retry_runs_while_another_addrfetch_is_live() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
-    peers.set_dialer(tx);
-    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
-    let at = SocketAddr::from(([127, 0, 0, 1], 38333));
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NETWORK,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&at, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: "/dnsseed:0/".into(),
-        start_height: 0,
-        relay: true,
-    };
-    let _dns_seed = peers.register(at, at, &ver, false, PeerConnType::AddrFetch);
-    let seed: rbitcoin_net::NetAddr = "1.2.3.4:38333".parse().unwrap();
+    // Seed node retry continues while another addr-fetch session is live.
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let shared = Arc::new(Mutex::new(AddrMan::new()));
+    let _dns_seed = register_peer(&peers, NetAddr::Ip(at), PeerConnType::AddrFetch);
+    let seed_addr: NetAddr = "1.2.3.4:38333".parse().unwrap();
     let book = await_seed_book(
         &shared,
         &Shutdown::new(),
         || false,
-        Duration::from_millis(50),
+        short,
         Duration::from_millis(400),
-        || redial_seed_nodes(&peers, &[seed]),
+        || redial_seed_nodes(&peers, &[seed_addr]),
     )
     .await;
     assert!(book.is_none());
     let req = rx.try_recv().expect("the seed node is asked again");
     assert_eq!(req.typ, PeerConnType::AddrFetch);
-    assert_eq!(req.target, rbitcoin_net::DialTarget::from_net(seed));
+    assert_eq!(req.target, rbitcoin_net::DialTarget::from_net(seed_addr));
     assert!(rx.try_recv().is_err(), "a seed in flight is not stacked");
-}
-
-/// The seed node retry asks a seed again only when no dial of it is queued,
-/// connecting, or live. A seed still connecting at the retry tick is not
-/// dialed a second time.
-#[test]
-fn seed_node_retry_skips_a_seed_already_dialing() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<rbitcoin_net::DialRequest>();
-    peers.set_dialer(tx);
-    let seed: rbitcoin_net::NetAddr = "1.2.3.4:38333".parse().unwrap();
-    let connecting = peers
-        .claim_dial(&rbitcoin_net::peers::DialTarget::from_net(seed))
-        .expect("first dial of the seed");
-    assert_eq!(redial_seed_nodes(&peers, &[seed]), 0);
-    assert!(
-        rx.try_recv().is_err(),
-        "a connecting seed is not dialed again"
-    );
-    drop(connecting);
-    assert_eq!(redial_seed_nodes(&peers, &[seed]), 1);
-    let req = rx.try_recv().expect("a seed with no dial is asked again");
-    assert_eq!(req.typ, PeerConnType::AddrFetch);
-}
-
-/// A `--proxy` seed wait on an empty book also asks the seed nodes, so the
-/// seed node wait does not run after it: one 180 s wait, not two.
-#[test]
-fn seed_node_wait_is_skipped_after_a_proxy_seed_wait() {
-    let seeds: Vec<rbitcoin_net::NetAddr> = vec!["1.2.3.4:38333".parse().unwrap()];
-    let redial = rbitcoin_ibd::Peerless::Redial {
-        cap: Duration::from_secs(60),
-    };
-    assert!(seed_nodes_wait(&seeds, redial, false));
-    assert!(!seed_nodes_wait(&seeds, redial, true));
-    assert!(!seed_nodes_wait(
-        &seeds,
-        rbitcoin_ibd::Peerless::GiveUp,
-        false
-    ));
-    assert!(!seed_nodes_wait(&[], redial, false));
-}
-
-/// A seed wait ends on a `--seed-node`'s own answer. A row from an
-/// inbound peer, or a one-row self-announce from a DNS seed's addr-fetch
-/// session, is in the book but is not that answer.
-#[tokio::test]
-async fn seed_wait_ends_on_a_seed_node_row_only() {
-    use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
-    use bitcoin::p2p::message_network::VersionMessage;
-    use bitcoin::p2p::ServiceFlags;
-    use rbitcoin_net::peer::{on_addrv2, PeerFollowState};
-
-    let peers = Arc::new(rbitcoin_net::PeerHub::new());
-    let book = Arc::new(std::sync::Mutex::new(AddrMan::new()));
-    peers.set_addrman(Arc::clone(&book));
-    let register = |last: u8, inbound: bool, typ: PeerConnType| {
-        let at = SocketAddr::from(([11, 0, 0, last], 38333));
-        let ver = VersionMessage {
-            version: bitcoin::p2p::PROTOCOL_VERSION,
-            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
-            timestamp: 0,
-            receiver: Address::new(&at, ServiceFlags::NONE),
-            sender: Address::new(&at, ServiceFlags::NONE),
-            nonce: 0,
-            user_agent: "/seed:0/".into(),
-            start_height: 0,
-            relay: true,
-        };
-        peers.register(at, at, &ver, inbound, typ)
-    };
-    let one_row = |peer: &rbitcoin_net::LivePeer, last: u8| {
-        let row = AddrV2Message {
-            time: peer.clock_now() as u32,
-            services: ServiceFlags::NETWORK,
-            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(9, 9, 9, last)),
-            port: 38333,
-        };
-        on_addrv2(&mut PeerFollowState::new(), Some(peer), &[row]).unwrap();
-    };
-    let seed_node = register(1, false, PeerConnType::AddrFetch);
-    let seeds = [seed_node.net];
-    let before = peers.addrfetch_replies();
-
-    one_row(&register(2, true, PeerConnType::Inbound), 2);
-    assert_eq!(book.lock().unwrap().len(), 1);
-    assert!(
-        !seed_book_answered(&peers, &seeds, before),
-        "an inbound peer's row is not the seed node's answer"
-    );
-    one_row(&register(3, false, PeerConnType::AddrFetch), 3);
-    assert_eq!(book.lock().unwrap().len(), 2);
-    assert!(
-        !seed_book_answered(&peers, &seeds, before),
-        "a DNS seed's self-announce is not the seed node's answer"
-    );
-    one_row(&seed_node, 1);
-    assert!(
-        seed_book_answered(&peers, &seeds, before),
-        "one row from the seed node is its answer"
-    );
 }
 
 /// Core's `ThreadDNSAddressSeed`: an empty book asks the DNS seeds at
@@ -2855,7 +2531,7 @@ async fn seed_wait_ends_on_a_seed_node_row_only() {
 /// The clock is paused, so the waits are not wall time.
 #[tokio::test(start_paused = true)]
 async fn dns_seeds_wait_for_known_peers_first() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     let seed: SocketAddr = "1.2.3.4:8333".parse().unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -2924,20 +2600,16 @@ async fn dns_seeds_wait_for_known_peers_first() {
 /// request held in its handler makes the next request wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_esplora_applies_max_inflight() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_esplora::server::EsploraListen;
-    use rbitcoin_net::{ChainHub, MempoolHub};
-    use rbitcoin_primitives::Network;
+    use rbitcoin_net::MempoolHub;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    let dir = scratch_dir("esplora-max-inflight");
-    let hub = Arc::new(ChainHub::new(
-        Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
+    let dir = scratch("esplora-max-inflight");
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
+        Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
     ));
-    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    let mp = MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query)).unwrap();
     // The stalled request takes the slot, then waits on the one store
     // permit held here. A stalled body would not: it is read first.
     hub.query.set_api_read_budget(1);
@@ -3019,24 +2691,20 @@ async fn start_esplora_applies_max_inflight() {
     for h in handles {
         h.shutdown().await;
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn wallet_listeners_stay_unbound_when_not_ready() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_consensus::ChainParams;
     use rbitcoin_esplora::server::EsploraListen;
-    use rbitcoin_net::{ChainHub, MempoolHub};
-    use rbitcoin_primitives::Network;
+    use rbitcoin_net::MempoolHub;
     use std::sync::atomic::AtomicU8;
 
-    let dir = scratch_dir("wallet-listeners-gate");
-    let hub = Arc::new(ChainHub::new(
-        Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
+    let dir = scratch("wallet-listeners-gate");
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
+        Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
     ));
-    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    let mp = MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query)).unwrap();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let listen = Arc::new(AtomicU8::new(0));
     let params = ChainParams::regtest();
@@ -3077,346 +2745,108 @@ async fn wallet_listeners_stay_unbound_when_not_ready() {
     .await
     .unwrap();
     assert!(handles.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn dial_sockets(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rbitcoin_net::DialRequest>,
-) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    while let Ok(req) = rx.try_recv() {
-        assert_eq!(req.typ, PeerConnType::OutboundFullRelay);
-        match req.target {
-            rbitcoin_net::DialTarget::Socket(addr) => out.push(addr),
-            other => panic!("expected a socket dial, got {other}"),
-        }
-    }
-    out
-}
-
-fn book_of(addrs: &[SocketAddr]) -> Arc<std::sync::Mutex<AddrMan>> {
-    let mut book = AddrMan::new();
-    for addr in addrs {
-        book.add(*addr);
-    }
-    Arc::new(std::sync::Mutex::new(book))
-}
-
-/// A live inbound (or any non-quota session) on the first book row must not
-/// consume the only open outbound slot forever.
+/// Outbound refill rules: skips live addresses, enforces one automatic
+/// outbound per `/16` (including in-flight dials and manual peers, excluding
+/// inbound), grants onion and I2P slots when missing, and fills noban hubs up
+/// to `--max-outbound`.
 #[test]
-fn refill_skips_an_address_that_is_already_live() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
+fn refill_outbound_groups_noban_and_overlay_opportunities() {
+    // Live inbound address is skipped without blocking the open slot.
+    let (peers, mut rx) = peer_hub_with_dialer();
     let taken: SocketAddr = "45.1.0.1:18444".parse().unwrap();
     let next: SocketAddr = "45.2.0.1:18444".parse().unwrap();
     let later: SocketAddr = "45.3.0.1:18444".parse().unwrap();
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NONE,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&taken, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&taken, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: String::new(),
-        start_height: 0,
-        relay: false,
-    };
-    let _inbound = peers.register(taken, taken, &ver, true, PeerConnType::Inbound);
-    let shared = book_of(&[taken, next, later]);
-    let cfg = NodeConfig::default();
-    refill_outbound_full_relay(&cfg, &peers, &shared, 1);
-    let got = dial_sockets(&mut rx);
-    assert_eq!(
-        got,
-        vec![next],
-        "the live inbound address must not be the only candidate for the open slot"
+    let _inbound = register_peer(&peers, NetAddr::Ip(taken), PeerConnType::Inbound);
+    refill_outbound_full_relay(
+        &NodeConfig::default(),
+        &peers,
+        &book_with(&[taken, next, later], &[], &[]),
+        1,
     );
-}
+    assert_eq!(dial_sockets(&mut rx), vec![next]);
 
-fn version_for(addr: SocketAddr) -> bitcoin::p2p::message_network::VersionMessage {
-    bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NONE,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: String::new(),
-        start_height: 0,
-        relay: false,
-    }
-}
-
-/// Eclipse F2: a book whose rows sit in two /16s filled all sixteen
-/// outbound slots with them. Core opens one automatic outbound per /16 and
-/// leaves the other slots empty.
-#[test]
-fn refill_opens_one_outbound_per_slash16() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
+    // Eclipse F2: one outbound per /16, and in-flight dials hold their /16.
+    let (peers, mut rx) = peer_hub_with_dialer();
     let mut rows = Vec::new();
     for host in 1..=8u8 {
         rows.push(SocketAddr::from(([44, 1, 0, host], 18444)));
         rows.push(SocketAddr::from(([44, 2, 0, host], 18444)));
     }
-    let shared = book_of(&rows);
+    let shared = book_with(&rows, &[], &[]);
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
-    // Hold the requests: each keeps its dial in flight until dropped.
     let held: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     let dialed: Vec<String> = held.iter().map(|r| r.target.to_string()).collect();
     assert_eq!(dialed, vec![rows[0].to_string(), rows[1].to_string()]);
-    // An in-flight dial holds its /16: the next pass adds none.
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
     assert!(dial_sockets(&mut rx).is_empty());
     drop(held);
-}
 
-/// Core counts manual, full-relay and block-relay peers toward the group
-/// rule, and not inbound peers, which anyone can open.
-#[test]
-fn refill_group_is_held_by_manual_not_inbound() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
-    let inbound: SocketAddr = "45.1.0.1:18444".parse().unwrap();
-    let manual: SocketAddr = "45.2.0.1:18444".parse().unwrap();
-    let _in = peers.register(
-        inbound,
-        inbound,
-        &version_for(inbound),
-        true,
+    // Manual peers hold their /16; inbound peers do not.
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let _in = register_peer(
+        &peers,
+        NetAddr::Ip("45.1.0.1:18444".parse().unwrap()),
         PeerConnType::Inbound,
     );
-    let _manual = peers.register(
-        manual,
-        manual,
-        &version_for(manual),
-        false,
+    let _manual = register_peer(
+        &peers,
+        NetAddr::Ip("45.2.0.1:18444".parse().unwrap()),
         PeerConnType::Manual,
     );
     let beside_inbound: SocketAddr = "45.1.0.2:18444".parse().unwrap();
     let beside_manual: SocketAddr = "45.2.0.2:18444".parse().unwrap();
-    let shared = book_of(&[beside_manual, beside_inbound]);
-    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 4);
+    refill_outbound_full_relay(
+        &NodeConfig::default(),
+        &peers,
+        &book_with(&[beside_manual, beside_inbound], &[], &[]),
+        4,
+    );
     assert_eq!(dial_sockets(&mut rx), vec![beside_inbound]);
-}
 
-/// The stale-tip replacement is an automatic outbound too: it never shares a
-/// /16 with a live outbound peer, the evicted one included (Core opens its
-/// extra outbound while every peer is still connected).
-#[test]
-fn stale_rotation_replacement_skips_occupied_groups() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let a: SocketAddr = "45.1.0.1:8333".parse().unwrap();
-    let b: SocketAddr = "45.2.0.1:8333".parse().unwrap();
-    let evicted = peers.register(
-        a,
-        a,
-        &version_for(a),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let _b = peers.register(
-        b,
-        b,
-        &version_for(b),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let shared = book_of(&[
-        "45.2.0.2:8333".parse().unwrap(),
-        "45.1.0.2:8333".parse().unwrap(),
-    ]);
-    assert!(
-        stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty(),
-        "every book row shares a /16 with a live outbound peer"
-    );
-    let free: SocketAddr = "45.3.0.1:8333".parse().unwrap();
-    shared.lock().unwrap().add(free);
-    assert_eq!(
-        stale_follow_replacement(&peers, &shared, evicted.id, 2),
-        vec![rbitcoin_net::NetAddr::Ip(free)]
-    );
-}
-
-/// A manually banned candidate is no replacement: rotation runs the
-/// eviction before the dial, so a banned-only book must leave the
-/// current peer in place, and an eligible row behind the banned one
-/// is picked instead of being crowded out by it.
-#[test]
-fn stale_rotation_replacement_skips_banned_candidates() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let a: SocketAddr = "45.1.0.1:8333".parse().unwrap();
-    let evicted = peers.register(
-        a,
-        a,
-        &version_for(a),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let banned: SocketAddr = "45.3.0.1:8333".parse().unwrap();
-    let shared = book_of(&[banned]);
-    let target = rbitcoin_net::ban::parse_ban_target("45.3.0.1").unwrap();
-    peers
-        .ban_add(target, peers.now_secs() + 3600, false)
+    // Single open slot picks onion when no overlay outbound is live (#1511),
+    // and stays clearnet when an outbound onion peer is already live.
+    let onion: NetAddr = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+        .parse()
         .unwrap();
-    assert!(
-        stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty(),
-        "the only candidate is banned, so the current peer stays"
-    );
-    let free: SocketAddr = "45.4.0.1:8333".parse().unwrap();
-    shared.lock().unwrap().add(free);
-    assert_eq!(
-        stale_follow_replacement(&peers, &shared, evicted.id, 2),
-        vec![rbitcoin_net::NetAddr::Ip(free)],
-        "the eligible row behind the banned one is the replacement"
-    );
-}
-
-fn onion_book(
-    clearnet: &[SocketAddr],
-    onion: rbitcoin_net::NetAddr,
-) -> Arc<std::sync::Mutex<AddrMan>> {
-    let mut book = AddrMan::new();
-    book.set_onion_reachable(true);
-    for addr in clearnet {
-        book.add(*addr);
-    }
-    book.add_addr(onion);
-    Arc::new(std::sync::Mutex::new(book))
-}
-
-fn dial_strings(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<rbitcoin_net::DialRequest>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    while let Ok(req) = rx.try_recv() {
-        assert_eq!(req.typ, PeerConnType::OutboundFullRelay);
-        out.push(req.target.to_string());
-    }
-    out
-}
-
-/// With 15 live IPv4 peers, the last normal slot goes to the missing onion
-/// network rather than another IPv4 peer, replacing the lost onion (#1511).
-#[test]
-fn single_slot_refill_replaces_a_lost_onion_peer() {
-    let (peers, rows) = diversity_table();
+    let (peers, rows) = diversity_hub();
     peers.unregister(rows[15].id);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     peers.set_dialer(tx);
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let a: SocketAddr = "46.6.0.1:8333".parse().unwrap();
-    let b: SocketAddr = "46.7.0.1:8333".parse().unwrap();
-    let shared = onion_book(&[a, b], onion);
+    let shared = book_with(
+        &[
+            "46.6.0.1:8333".parse().unwrap(),
+            "46.7.0.1:8333".parse().unwrap(),
+        ],
+        &[onion],
+        &[],
+    );
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
-    assert_eq!(
-        dial_strings(&mut rx),
-        vec![onion.to_string()],
-        "with no live overlay outbound, one open slot goes to the onion row"
-    );
-}
+    assert_eq!(dial_strings(&mut rx), vec![onion.to_string()]);
 
-/// With an outbound onion peer already live, a one-slot refill stays on
-/// clearnet.
-#[test]
-fn single_slot_refill_stays_clearnet_while_an_onion_peer_is_live() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
-    let live: rbitcoin_net::NetAddr =
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
-            .parse()
-            .unwrap();
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let placeholder: SocketAddr = "0.0.0.0:8333".parse().unwrap();
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NONE,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&placeholder, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&placeholder, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: String::new(),
-        start_height: 0,
-        relay: false,
-    };
-    let _live = peers.register_net(
-        placeholder,
-        live,
-        placeholder,
-        &ver,
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let live: NetAddr = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
+        .parse()
+        .unwrap();
+    let _live = register_peer(&peers, live, PeerConnType::OutboundFullRelay);
     let a: SocketAddr = "45.6.0.1:8333".parse().unwrap();
-    let shared = onion_book(&[a], onion);
-    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 2);
-    assert_eq!(
-        dial_strings(&mut rx),
-        vec![a.to_string()],
-        "a live onion outbound keeps the single slot on clearnet"
+    refill_outbound_full_relay(
+        &NodeConfig::default(),
+        &peers,
+        &book_with(&[a], &[onion], &[]),
+        2,
     );
-}
+    assert_eq!(dial_strings(&mut rx), vec![a.to_string()]);
 
-/// Tor and inbound I2P must not satisfy the automatic I2P objective.
-#[test]
-fn refill_gives_i2p_its_own_network_opportunity() {
-    use rbitcoin_net::NetAddr;
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
+    // Tor and inbound I2P must not satisfy the automatic I2P objective.
+    let (peers, mut rx) = peer_hub_with_dialer();
     let sock: SocketAddr = "45.6.0.1:8333".parse().unwrap();
-    let tor = NetAddr::Onion {
-        pk: [51; 32],
-        port: 8333,
-    };
-    let incoming = NetAddr::I2p {
-        dest: [52; 32],
-        port: 0,
-    };
-    let i2p = NetAddr::I2p {
-        dest: [53; 32],
-        port: 0,
-    };
-    peers.register(
-        sock,
-        sock,
-        &version_for(sock),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    peers.register_net(
-        sock,
-        tor,
-        sock,
-        &version_for(sock),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    peers.register_net(
-        sock,
-        incoming,
-        sock,
-        &version_for(sock),
-        true,
-        PeerConnType::Inbound,
-    );
-    let shared = book_of(&["45.7.0.1:8333".parse().unwrap()]);
-    {
-        let mut book = shared.lock().unwrap();
-        book.set_i2p_reachable(true);
-        book.add_addr(i2p);
-    }
+    let i2p = i2p_addr(53);
+    register_peer(&peers, NetAddr::Ip(sock), PeerConnType::OutboundFullRelay);
+    register_peer(&peers, onion_addr(51), PeerConnType::OutboundFullRelay);
+    register_peer(&peers, i2p_addr(52), PeerConnType::Inbound);
+    let shared = book_with(&["45.7.0.1:8333".parse().unwrap()], &[], &[i2p]);
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
     let held = rx
         .try_recv()
@@ -3426,105 +2856,32 @@ fn refill_gives_i2p_its_own_network_opportunity() {
     assert!(rx.try_recv().is_err(), "pending I2P owns its slot");
     drop(held);
 
-    let manual = peers.register_net(
-        sock,
-        i2p,
-        sock,
-        &version_for(sock),
-        false,
-        PeerConnType::Manual,
-    );
+    let manual = register_peer(&peers, i2p, PeerConnType::Manual);
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
     assert_eq!(dial_strings(&mut rx), vec!["45.7.0.1:8333"]);
     peers.unregister(manual.id);
-    {
-        let mut book = shared.lock().unwrap();
-        book.set_only_net(vec![rbitcoin_net::OnlyNet::Ipv4]);
-    }
+    shared
+        .lock()
+        .unwrap()
+        .set_only_net(vec![rbitcoin_net::OnlyNet::Ipv4]);
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
     assert_eq!(dial_strings(&mut rx), vec!["45.7.0.1:8333"]);
-}
 
-/// Stale rotation picks its replacement before it disconnects the evicted
-/// peer. When that peer is the only onion session, the replacement may be
-/// an overlay row, and the evicted onion is not dialed again.
-#[test]
-fn stale_rotation_replaces_the_only_onion_peer_with_an_overlay() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let live: rbitcoin_net::NetAddr =
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
-            .parse()
-            .unwrap();
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let placeholder: SocketAddr = "0.0.0.0:8333".parse().unwrap();
-    let clear: SocketAddr = "45.8.0.1:8333".parse().unwrap();
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NONE,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&placeholder, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&placeholder, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: String::new(),
-        start_height: 0,
-        relay: false,
-    };
-    let evicted = peers.register_net(
-        placeholder,
-        live,
-        placeholder,
-        &ver,
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let _clear = peers.register(clear, clear, &ver, false, PeerConnType::OutboundFullRelay);
-    let mut book = AddrMan::new();
-    book.set_onion_reachable(true);
-    book.add("45.9.0.1:8333".parse().unwrap());
-    book.add_addr(live);
-    book.add_addr(onion);
-    let shared = Arc::new(std::sync::Mutex::new(book));
-    assert_eq!(
-        stale_follow_replacement(&peers, &shared, evicted.id, 2),
-        vec![onion],
-        "evicting the only onion peer frees the overlay slot, not its address"
-    );
-}
-
-/// `--trusted` sets noban. Stale rotation still skips that hub. The book
-/// fill does not: an empty noban hub dials up to `--max-outbound`, and a
-/// hub already at the cap does not queue another wave.
-#[test]
-fn trusted_noban_fills_to_max_outbound_and_stops() {
-    let peers = rbitcoin_net::PeerHub::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    peers.set_dialer(tx);
+    // `--trusted` sets noban: empty hub dials to max-outbound and stops once full.
+    let (peers, mut rx) = peer_hub_with_dialer();
     peers.set_noban(true);
     let a: SocketAddr = "45.4.0.1:18444".parse().unwrap();
     let b: SocketAddr = "45.5.0.1:18444".parse().unwrap();
-    let shared = book_of(&[a, b]);
+    let shared = book_with(&[a, b], &[], &[]);
     let cfg = NodeConfig::default();
     refill_outbound_full_relay(&cfg, &peers, &shared, 2);
-    let got = dial_sockets(&mut rx);
-    assert_eq!(got.len(), 2, "--trusted must still dial the book");
-
-    drop(got);
-    let ver = bitcoin::p2p::message_network::VersionMessage {
-        version: bitcoin::p2p::PROTOCOL_VERSION,
-        services: bitcoin::p2p::ServiceFlags::NONE,
-        timestamp: 0,
-        receiver: bitcoin::p2p::Address::new(&a, bitcoin::p2p::ServiceFlags::NONE),
-        sender: bitcoin::p2p::Address::new(&a, bitcoin::p2p::ServiceFlags::NONE),
-        nonce: 0,
-        user_agent: String::new(),
-        start_height: 0,
-        relay: false,
-    };
-    let _a = peers.register(a, a, &ver, false, PeerConnType::OutboundFullRelay);
-    let _b = peers.register(b, b, &ver, false, PeerConnType::OutboundFullRelay);
+    assert_eq!(
+        dial_sockets(&mut rx).len(),
+        2,
+        "--trusted must still dial the book"
+    );
+    let _a = register_peer(&peers, NetAddr::Ip(a), PeerConnType::OutboundFullRelay);
+    let _b = register_peer(&peers, NetAddr::Ip(b), PeerConnType::OutboundFullRelay);
     refill_outbound_full_relay(&cfg, &peers, &shared, 2);
     assert!(
         dial_sockets(&mut rx).is_empty(),
@@ -3532,14 +2889,74 @@ fn trusted_noban_fills_to_max_outbound_and_stops() {
     );
 }
 
+/// Stale-tip replacement skips occupied `/16` groups and banned candidates,
+/// and replaces a sole evicted onion peer with another overlay address.
+#[test]
+fn stale_rotation_skips_occupied_banned_and_replaces_sole_onion() {
+    let peers = rbitcoin_net::PeerHub::new();
+    let a: SocketAddr = "45.1.0.1:8333".parse().unwrap();
+    let b: SocketAddr = "45.2.0.1:8333".parse().unwrap();
+    let evicted = register_peer(&peers, NetAddr::Ip(a), PeerConnType::OutboundFullRelay);
+    let _b = register_peer(&peers, NetAddr::Ip(b), PeerConnType::OutboundFullRelay);
+    let shared = book_with(
+        &[
+            "45.2.0.2:8333".parse().unwrap(),
+            "45.1.0.2:8333".parse().unwrap(),
+        ],
+        &[],
+        &[],
+    );
+    assert!(stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty());
+    let free: SocketAddr = "45.3.0.1:8333".parse().unwrap();
+    shared.lock().unwrap().add(free);
+    assert_eq!(
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
+        vec![NetAddr::Ip(free)]
+    );
+
+    let peers = rbitcoin_net::PeerHub::new();
+    let evicted = register_peer(&peers, NetAddr::Ip(a), PeerConnType::OutboundFullRelay);
+    let banned: SocketAddr = "45.3.0.1:8333".parse().unwrap();
+    let shared = book_with(&[banned], &[], &[]);
+    let target = rbitcoin_net::ban::parse_ban_target("45.3.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    assert!(stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty());
+    let free: SocketAddr = "45.4.0.1:8333".parse().unwrap();
+    shared.lock().unwrap().add(free);
+    assert_eq!(
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
+        vec![NetAddr::Ip(free)]
+    );
+
+    let peers = rbitcoin_net::PeerHub::new();
+    let live: NetAddr = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
+        .parse()
+        .unwrap();
+    let onion: NetAddr = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+        .parse()
+        .unwrap();
+    let evicted = register_peer(&peers, live, PeerConnType::OutboundFullRelay);
+    let _clear = register_peer(
+        &peers,
+        NetAddr::Ip("45.8.0.1:8333".parse().unwrap()),
+        PeerConnType::OutboundFullRelay,
+    );
+    let shared = book_with(&["45.9.0.1:8333".parse().unwrap()], &[live, onion], &[]);
+    assert_eq!(
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
+        vec![onion],
+        "evicting the only onion peer frees the overlay slot, not its address"
+    );
+}
+
 /// Publishing the listener file wakes a waiter that is already parked.
 #[tokio::test]
 async fn publish_listener_addr_wakes_the_waiter() {
     tokio::time::pause();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-listener-wake-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir_wait = dir.clone();
+    let dir = scratch("listener-wake");
+    let dir_wait = dir.path().to_path_buf();
     let wait = tokio::spawn(async move {
         wait_published_listener(&dir_wait, "rpc", Duration::from_secs(2)).await
     });
@@ -3547,7 +2964,7 @@ async fn publish_listener_addr_wakes_the_waiter() {
         tokio::task::yield_now().await;
     }
     let addr: SocketAddr = "127.0.0.1:18444".parse().unwrap();
-    publish_listener_addr(&dir, "rpc", addr);
+    publish_listener_addr(dir.path(), "rpc", addr);
     tokio::task::yield_now().await;
     let got = tokio::time::timeout(Duration::ZERO, wait).await;
     tokio::time::resume();
@@ -3555,10 +2972,9 @@ async fn publish_listener_addr_wakes_the_waiter() {
         .expect("publish left the waiter on the file poll")
         .expect("waiter");
     assert_eq!(got, addr);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn plant_regtest_genesis(dir: &std::path::Path) {
+fn plant_regtest_genesis(dir: &Path) {
     let cfg = tiny_regtest(dir);
     let q = Query::open_or_create_layout(cfg.store_layout()).unwrap();
     let params = rbitcoin_consensus::ChainParams::regtest();
@@ -3566,113 +2982,72 @@ fn plant_regtest_genesis(dir: &std::path::Path) {
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,
-        rbitcoin_primitives::Height::GENESIS,
+        Height::GENESIS,
         &genesis,
         rbitcoin_consensus::Milestone::NONE,
     )
     .unwrap();
 }
 
-fn quiet_run(dir: &std::path::Path, network: rbitcoin_primitives::Network) -> NodeConfig {
-    let mut cfg = NodeConfig::default()
-        .with_datadir(dir)
-        .with_network(network)
-        .with_tiny_heads();
-    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
-    cfg.listen.use_seeds = false;
-    cfg.max_run_secs = Some(0);
-    cfg
-}
-
-/// No block 0 yet: mainnet still starts.
+/// Empty datadirs open on mainnet, matching regtest genesis opens, and a
+/// regtest datadir opened as mainnet refuses before touching peers or RPC.
 #[tokio::test]
-async fn empty_datadir_opens_on_mainnet() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-empty-main-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    let cfg = quiet_run(&dir, rbitcoin_primitives::Network::Mainnet);
-    tokio::time::timeout(Duration::from_secs(60), run_p2p(cfg))
-        .await
-        .expect("empty datadir must open")
-        .expect("empty datadir must open");
-    let _ = std::fs::remove_dir_all(&dir);
-}
+async fn datadir_open_matches_network_and_refuses_foreign_genesis_early() {
+    let empty_dir = scratch("empty-main");
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_p2p(headless_node_cfg(empty_dir.path(), Network::Mainnet)),
+    )
+    .await
+    .expect("empty datadir must open")
+    .expect("empty datadir must open");
 
-/// The stored genesis matches the started chain.
-#[tokio::test]
-async fn matching_regtest_datadir_opens() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-match-regtest-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    plant_regtest_genesis(&dir);
-    let cfg = quiet_run(&dir, rbitcoin_primitives::Network::Regtest);
-    tokio::time::timeout(Duration::from_secs(60), run_p2p(cfg))
-        .await
-        .expect("matching network must open")
-        .expect("matching network must open");
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let reg_dir = scratch("match-regtest");
+    plant_regtest_genesis(reg_dir.path());
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_p2p(headless_node_cfg(reg_dir.path(), Network::Regtest)),
+    )
+    .await
+    .expect("matching network must open")
+    .expect("matching network must open");
 
-/// A regtest genesis opened as mainnet stops before peers, the peers file,
-/// and RPC.
-#[tokio::test]
-async fn regtest_datadir_refuses_mainnet_before_peers_and_rpc() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-wrong-net-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    plant_regtest_genesis(&dir);
+    let wrong_dir = scratch("wrong-net");
+    plant_regtest_genesis(wrong_dir.path());
     let p2p_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p2p = p2p_l.local_addr().unwrap();
-    let rpc = rpc_l.local_addr().unwrap();
-    drop(p2p_l);
-    drop(rpc_l);
-    let mut cfg = NodeConfig::default()
-        .with_datadir(&dir)
-        .with_network(rbitcoin_primitives::Network::Mainnet)
-        .with_tiny_heads()
-        .with_p2p_listen(p2p);
+    let (p2p, rpc) = (p2p_l.local_addr().unwrap(), rpc_l.local_addr().unwrap());
+    drop((p2p_l, rpc_l));
+    let mut cfg = headless_node_cfg(wrong_dir.path(), Network::Mainnet).with_p2p_listen(p2p);
     cfg.rpc.listen = Some(rpc);
     cfg.rpc.socket = true;
-    cfg.listen.use_seeds = false;
-    cfg.max_run_secs = Some(0);
-    let err = tokio::time::timeout(Duration::from_secs(60), run_p2p(cfg))
+    let msg = tokio::time::timeout(Duration::from_secs(60), run_p2p(cfg))
         .await
         .expect("wrong datadir must refuse before the run cap")
-        .expect_err("wrong datadir must refuse");
-    let msg = err.to_string();
-    assert!(msg.contains("Wrong datadir for network"), "{msg}");
+        .expect_err("wrong datadir must refuse")
+        .to_string();
     let stored = rbitcoin_consensus::ChainParams::regtest()
         .genesis_hash
         .to_string();
-    assert!(msg.contains(&stored), "{msg}");
-    assert!(!dir.join("peers").exists(), "peers file written");
-    assert!(!dir.join("rpc.sock").exists(), "rpc socket created");
-    assert!(!dir.join("rpc.token").exists(), "rpc token created");
     assert!(
-        std::net::TcpStream::connect_timeout(&p2p, Duration::from_millis(200)).is_err(),
-        "p2p accepted a connection"
+        msg.contains("Wrong datadir for network") && msg.contains(&stored),
+        "{msg}"
     );
     assert!(
-        std::net::TcpStream::connect_timeout(&rpc, Duration::from_millis(200)).is_err(),
-        "rpc accepted a connection"
+        !wrong_dir.path().join("peers").exists()
+            && !wrong_dir.path().join("rpc.sock").exists()
+            && !wrong_dir.path().join("rpc.token").exists()
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        std::net::TcpStream::connect_timeout(&p2p, Duration::from_millis(200)).is_err()
+            && std::net::TcpStream::connect_timeout(&rpc, Duration::from_millis(200)).is_err()
+    );
 }
 
-fn tiny_signet(dir: &std::path::Path, challenge: Option<&str>) -> NodeConfig {
+fn tiny_signet(dir: &Path, challenge: Option<&str>) -> NodeConfig {
     let mut cfg = NodeConfig::default()
         .with_datadir(dir)
-        .with_network(rbitcoin_primitives::Network::Signet)
+        .with_network(Network::Signet)
         .with_tiny_heads();
     cfg.signet_challenge =
         challenge.map(|c| rbitcoin_node::config::parse_signet_challenge(c).unwrap());
@@ -3683,21 +3058,14 @@ fn open_and_close(cfg: NodeConfig) -> Result<(), rbitcoin_node::NodeError> {
     run_node(cfg)?.shutdown()
 }
 
-/// Every signet shares one genesis, so only the recorded message start tells
-/// two signets' datadirs apart.
+/// Signet datadirs reopen under their own challenge and refuse a different
+/// custom or default signet challenge with the stored/started magic bytes.
 #[test]
-fn datadir_reopens_under_the_signet_it_was_created_for() {
-    let dir = scratch_dir("net-same");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("same challenge reopens");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn datadir_refuses_a_different_signet_challenge() {
-    let dir = scratch_dir("net-other");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
-    let err = open_and_close(tiny_signet(&dir, Some("52"))).unwrap_err();
+fn datadir_signet_challenge_reopen_and_mismatch_refusal() {
+    let dir = scratch("net-signet-custom");
+    open_and_close(tiny_signet(dir.path(), Some("51"))).expect("first open");
+    open_and_close(tiny_signet(dir.path(), Some("51"))).expect("same challenge reopens");
+    let text = open_signet_err(dir.path(), Some("52"));
     let started = rbitcoin_consensus::signet_magic(
         rbitcoin_node::config::parse_signet_challenge("52")
             .unwrap()
@@ -3708,54 +3076,38 @@ fn datadir_refuses_a_different_signet_challenge() {
             .unwrap()
             .as_script(),
     );
-    let text = err.to_string();
-    assert!(text.contains("Wrong datadir for network?"), "{text}");
     assert!(
-        text.contains(&format!(
-            "stored network signet {}",
-            bitcoin::p2p::Magic::from_bytes(stored)
-        )),
+        text.contains("Wrong datadir for network?")
+            && text.contains(&format!(
+                "stored network signet {}",
+                bitcoin::p2p::Magic::from_bytes(stored)
+            ))
+            && text.contains(&format!(
+                "started network signet {}",
+                bitcoin::p2p::Magic::from_bytes(started)
+            )),
         "{text}"
     );
-    assert!(
-        text.contains(&format!(
-            "started network signet {}",
-            bitcoin::p2p::Magic::from_bytes(started)
-        )),
-        "{text}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+
+    let def_dir = scratch("net-default");
+    open_and_close(tiny_signet(def_dir.path(), None)).expect("default signet opens");
+    let err1 = open_signet_err(def_dir.path(), Some("51"));
+    assert!(err1.contains("stored network signet 0a03cf40"), "{err1}");
+    let err2 = open_signet_err(def_dir.path(), Some(""));
+    assert!(err2.contains("Wrong datadir for network?"), "{err2}");
+    open_and_close(tiny_signet(def_dir.path(), None)).expect("default signet reopens");
 }
 
+/// Missing or empty markers adopt the started network (including legacy signet
+/// adopting the first challenge passed), whereas foreign genesis refusal writes
+/// no marker.
 #[test]
-fn datadir_refuses_a_custom_challenge_after_the_default_signet() {
-    let dir = scratch_dir("net-default");
-    open_and_close(tiny_signet(&dir, None)).expect("default signet opens");
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
-    assert!(
-        err.to_string().contains("stored network signet 0a03cf40"),
-        "{err}"
-    );
-    let err = open_and_close(tiny_signet(&dir, Some(""))).unwrap_err();
-    assert!(
-        err.to_string().contains("Wrong datadir for network?"),
-        "{err}"
-    );
-    open_and_close(tiny_signet(&dir, None)).expect("default signet reopens");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A datadir from before the marker has no record of its network. The node
-/// adopts the started one, says so, and refuses a different one afterwards.
-#[test]
-fn datadir_without_a_marker_adopts_the_started_network() {
-    let dir = scratch_dir("net-legacy");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
-    std::fs::remove_file(dir.join(NETWORK_MARKER)).expect("marker written on create");
-    rbitcoin_log::capture_logs(true);
-    let reopened = open_and_close(tiny_signet(&dir, Some("51")));
-    let lines = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
+fn datadir_network_marker_adoption_and_foreign_refusal() {
+    let dir = scratch("net-legacy");
+    open_and_close(tiny_signet(dir.path(), Some("51"))).expect("first open");
+    std::fs::remove_file(dir.path().join(NETWORK_MARKER)).expect("marker written on create");
+    let (reopened, lines) =
+        capture_logs_during(|| open_and_close(tiny_signet(dir.path(), Some("51"))));
     reopened.expect("legacy datadir opens");
     assert!(
         lines
@@ -3763,58 +3115,28 @@ fn datadir_without_a_marker_adopts_the_started_network() {
             .any(|(_, l)| l.contains("no network marker") && l.contains("adopting signet")),
         "no adopt line in {lines:?}"
     );
-    assert!(open_and_close(tiny_signet(&dir, Some("52"))).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert!(open_and_close(tiny_signet(dir.path(), Some("52"))).is_err());
 
-/// A refused start leaves no marker, so the datadir still opens on its own
-/// network.
-#[test]
-fn foreign_genesis_refusal_does_not_adopt_the_started_network() {
-    let dir = scratch_dir("net-no-adopt");
-    plant_regtest_genesis(&dir);
-    let mainnet = tiny_regtest(&dir).with_network(rbitcoin_primitives::Network::Mainnet);
-    assert!(open_and_close(mainnet).is_err());
-    assert!(!dir.join(NETWORK_MARKER).exists());
-    open_and_close(tiny_regtest(&dir)).expect("regtest datadir still opens");
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let no_adopt = scratch("net-no-adopt");
+    plant_regtest_genesis(no_adopt.path());
+    let mainnet = tiny_regtest(no_adopt.path()).with_network(Network::Mainnet);
+    assert!(open_and_close(mainnet).is_err() && !no_adopt.path().join(NETWORK_MARKER).exists());
+    open_and_close(tiny_regtest(no_adopt.path())).expect("regtest datadir still opens");
 
-/// Every signet shares one genesis, so a datadir from before the marker
-/// takes whichever challenge its first start passes. The other one is then
-/// refused, including the challenge the datadir was really made for.
-#[test]
-fn legacy_signet_datadir_adopts_the_first_challenge_it_is_started_with() {
-    let dir = scratch_dir("net-legacy-first");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
-    std::fs::remove_file(dir.join(NETWORK_MARKER)).expect("marker written on create");
-    open_and_close(tiny_signet(&dir, Some("52"))).expect("legacy datadir adopts 52");
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
-    assert!(
-        err.to_string().contains("Wrong datadir for network?"),
-        "{err}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let first = scratch("net-legacy-first");
+    open_and_close(tiny_signet(first.path(), Some("51"))).expect("first open");
+    std::fs::remove_file(first.path().join(NETWORK_MARKER)).expect("marker written on create");
+    open_and_close(tiny_signet(first.path(), Some("52"))).expect("legacy datadir adopts 52");
+    assert!(open_signet_err(first.path(), Some("51")).contains("Wrong datadir for network?"));
 
-/// A torn marker write leaves an empty file. That adopts, like a missing
-/// marker, instead of locking the datadir out on every later start.
-#[test]
-fn empty_marker_adopts_the_started_network() {
-    let dir = scratch_dir("net-empty");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
-    std::fs::write(dir.join(NETWORK_MARKER), "").unwrap();
-    rbitcoin_log::capture_logs(true);
-    let reopened = open_and_close(tiny_signet(&dir, Some("51")));
-    let lines = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
+    let empty = scratch("net-empty");
+    open_and_close(tiny_signet(empty.path(), Some("51"))).expect("first open");
+    std::fs::write(empty.path().join(NETWORK_MARKER), "").unwrap();
+    let (reopened, lines) =
+        capture_logs_during(|| open_and_close(tiny_signet(empty.path(), Some("51"))));
     reopened.expect("empty marker adopts");
-    assert!(
-        lines.iter().any(|(_, l)| l.contains("adopting signet")),
-        "no adopt line in {lines:?}"
-    );
-    assert!(open_and_close(tiny_signet(&dir, Some("52"))).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(lines.iter().any(|(_, l)| l.contains("adopting signet")));
+    assert!(open_and_close(tiny_signet(empty.path(), Some("52"))).is_err());
 }
 
 /// The marker write is synced: the datadir entry for the renamed file is
@@ -3822,70 +3144,67 @@ fn empty_marker_adopts_the_started_network() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn marker_write_syncs_the_datadir() {
-    let dir = scratch_dir("net-sync");
+    let dir = scratch("net-sync");
     rbitcoin_store::file::arm_fsync_dir_trace();
-    let opened = open_and_close(tiny_signet(&dir, Some("51")));
+    let opened = open_and_close(tiny_signet(dir.path(), Some("51")));
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     opened.expect("first open");
-    assert!(synced.contains(&dir), "datadir not fsynced: {synced:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        synced.contains(&dir.path().to_path_buf()),
+        "datadir not fsynced: {synced:?}"
+    );
 }
 
-/// A symlinked temp file is not followed: its target keeps its bytes.
+/// Marker writes ignore a symlinked temp file, and oversized or symlinked
+/// markers fail with a short bounded error.
 #[cfg(unix)]
 #[test]
-fn marker_write_does_not_follow_a_temp_symlink() {
-    let dir = scratch_dir("net-tmp-link");
-    let victim = dir.join("victim");
+fn marker_refuses_oversized_and_symlink_paths() {
+    let link_dir = scratch("net-tmp-link");
+    let victim = link_dir.path().join("victim");
     std::fs::write(&victim, "keep me\n").unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink(&victim, dir.join(format!("{NETWORK_MARKER}.tmp"))).unwrap();
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
+    std::os::unix::fs::symlink(
+        &victim,
+        link_dir.path().join(format!("{NETWORK_MARKER}.tmp")),
+    )
+    .unwrap();
+    open_and_close(tiny_signet(link_dir.path(), Some("51"))).expect("first open");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
-    assert!(!std::fs::symlink_metadata(dir.join(NETWORK_MARKER))
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert!(
+        !std::fs::symlink_metadata(link_dir.path().join(NETWORK_MARKER))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 
-/// A huge or symlinked marker is refused without loading it into the error.
-#[cfg(unix)]
-#[test]
-fn oversized_or_symlinked_marker_refuses_with_a_short_error() {
-    let dir = scratch_dir("net-huge");
-    open_and_close(tiny_signet(&dir, Some("51"))).expect("first open");
+    let dir = scratch("net-huge");
+    open_and_close(tiny_signet(dir.path(), Some("51"))).expect("first open");
     let huge = "x".repeat(1 << 20);
-    std::fs::write(dir.join(NETWORK_MARKER), &huge).unwrap();
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
+    std::fs::write(dir.path().join(NETWORK_MARKER), &huge).unwrap();
+    let msg = open_signet_err(dir.path(), Some("51"));
     assert!(
-        err.to_string().len() < 512,
-        "error carries the file: {} bytes",
-        err.to_string().len()
+        msg.len() < 512 && msg.contains("longer than 64 bytes"),
+        "{msg}"
     );
-    assert!(err.to_string().contains("longer than 64 bytes"), "{err}");
 
-    std::fs::write(dir.join(NETWORK_MARKER), "x".repeat(64)).unwrap();
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
-    assert!(
-        !err.to_string().contains("longer than 64 bytes"),
-        "64 bytes is a wrong network, not an oversized marker: {err}"
-    );
-    std::fs::write(dir.join(NETWORK_MARKER), "x".repeat(65)).unwrap();
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
-    assert!(err.to_string().contains("longer than 64 bytes"), "{err}");
+    std::fs::write(dir.path().join(NETWORK_MARKER), "x".repeat(64)).unwrap();
+    let msg64 = open_signet_err(dir.path(), Some("51"));
+    assert!(!msg64.contains("longer than 64 bytes"), "{msg64}");
 
-    let target = dir.join("elsewhere");
+    std::fs::write(dir.path().join(NETWORK_MARKER), "x".repeat(65)).unwrap();
+    let msg65 = open_signet_err(dir.path(), Some("51"));
+    assert!(msg65.contains("longer than 64 bytes"), "{msg65}");
+
+    let target = dir.path().join("elsewhere");
     std::fs::write(&target, &huge).unwrap();
-    std::fs::remove_file(dir.join(NETWORK_MARKER)).unwrap();
-    std::os::unix::fs::symlink(&target, dir.join(NETWORK_MARKER)).unwrap();
-    let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();
+    std::fs::remove_file(dir.path().join(NETWORK_MARKER)).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(NETWORK_MARKER)).unwrap();
+    let link_msg = open_signet_err(dir.path(), Some("51"));
     assert!(
-        err.to_string().len() < 512,
+        link_msg.len() < 512,
         "error carries the file: {} bytes",
-        err.to_string().len()
+        link_msg.len()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed Class A sync stops the node with an error, so it exits
@@ -3893,80 +3212,40 @@ fn oversized_or_symlinked_marker_refuses_with_a_short_error() {
 /// shutdown from [`node_shutdown`].
 #[tokio::test]
 async fn class_a_sync_failure_stops_the_node() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-class-a-stop-{n}"));
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
+    let dir = scratch("class-a-stop");
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     let shutdown = node_shutdown(&q);
     let spent = q.store().txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(q.store().txs.sync_class_a_data().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(
         shutdown.requested(),
         "a failed Class A sync left the node running"
     );
     assert!(shutdown.result().is_err(), "the stop must exit non-zero");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn diversity_table() -> (
-    Arc<rbitcoin_net::PeerHub>,
-    Vec<Arc<rbitcoin_net::peers::LivePeer>>,
-) {
-    let peers = rbitcoin_net::PeerHub::new();
-    peers.set_mock_now(1_700_000_000);
-    let mut rows = Vec::new();
-    for i in 1..=15 {
-        let addr: SocketAddr = format!("45.{i}.0.1:8333").parse().unwrap();
-        rows.push(peers.register(
-            addr,
-            addr,
-            &version_for(addr),
-            false,
-            PeerConnType::OutboundFullRelay,
-        ));
-    }
-    let sock = "0.0.0.0:8333".parse().unwrap();
-    rows.push(peers.register_net(
-        sock,
-        rbitcoin_net::NetAddr::Onion {
-            pk: [51; 32],
-            port: 8333,
-        },
-        sock,
-        &version_for(sock),
-        false,
-        PeerConnType::OutboundFullRelay,
-    ));
-    (peers, rows)
 }
 
 /// With one free slot, missing IPv6, onion and I2P each get an opportunity.
 /// Both refill and stale rotation use the shipped selector.
 #[test]
 fn single_slot_refill_and_stale_rotation_offer_all_missing_networks() {
-    use rbitcoin_net::{NetAddr, OnlyNet};
+    use rbitcoin_net::OnlyNet;
     use std::collections::HashSet;
     let mut observed = Vec::new();
     for stale in [false, true] {
-        let (peers, rows) = diversity_table();
+        let (peers, rows) = diversity_hub();
         peers.unregister(rows[15].id);
         if stale {
-            let addr = "45.16.0.1:8333".parse().unwrap();
-            peers.register(
-                addr,
-                addr,
-                &version_for(addr),
-                false,
+            register_peer(
+                &peers,
+                NetAddr::Ip("45.16.0.1:8333".parse().unwrap()),
                 PeerConnType::OutboundFullRelay,
             );
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         peers.set_dialer(tx);
-        let shared = book_of(&["[2606:4700::1111]:8333".parse().unwrap()]);
+        let shared = book_with(&["[2606:4700::1111]:8333".parse().unwrap()], &[], &[]);
         {
             let mut book = shared.lock().unwrap();
             book.set_i2p_reachable(true);
@@ -4023,21 +3302,17 @@ fn single_slot_refill_and_stale_rotation_offer_all_missing_networks() {
 /// Both pre-verack and completed handoffs run against the shipped refill.
 #[test]
 fn diversity_capacity_survives_concurrent_registration() {
-    use rbitcoin_net::NetAddr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::sync::{mpsc, Barrier};
 
     for completed in [true, false] {
-        let (peers, rows) = diversity_table();
+        let (peers, rows) = diversity_hub();
         for p in &rows {
             p.inflight.lock().unwrap().push(1);
         }
-        let i2p = NetAddr::I2p {
-            dest: [61; 32],
-            port: 0,
-        };
+        let i2p = i2p_addr(61);
         let ipv6: NetAddr = "[2606:4700::1111]:8333".parse().unwrap();
-        let shared = book_of(&[]);
+        let shared = book_with(&[], &[], &[]);
         shared.lock().unwrap().add_addr(ipv6);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         peers.set_dialer(tx);
@@ -4057,7 +3332,7 @@ fn diversity_capacity_survives_concurrent_registration() {
             std::thread::spawn(move || {
                 while let Ok(request) = handoff_rx.recv() {
                     start.wait();
-                    let sock = "0.0.0.0:8333".parse().unwrap();
+                    let sock = placeholder_sock();
                     let extra = peers.register_connecting_net(
                         sock,
                         i2p,
@@ -4074,9 +3349,9 @@ fn diversity_capacity_survives_concurrent_registration() {
                                 net: i2p,
                                 addrbind: NetAddr::Ip(sock),
                             },
-                            &version_for(sock),
+                            &version_msg(sock, false),
                             PeerConnType::OutboundFullRelay,
-                            std::sync::Arc::default(),
+                            Arc::default(),
                         );
                         drop(request);
                         None
@@ -4131,12 +3406,10 @@ fn diversity_capacity_survives_concurrent_registration() {
 /// failed setup and a held Bitcoin handshake each leave the old table intact.
 #[test]
 fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
-    use rbitcoin_net::NetAddr;
-    use std::sync::atomic::Ordering;
-    let (peers, rows) = diversity_table();
+    let (peers, rows) = diversity_hub();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     peers.set_dialer(tx);
-    let shared = book_of(&[]);
+    let shared = book_with(&[], &[], &[]);
     let cfg = NodeConfig::default();
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
     assert!(rx.try_recv().is_err());
@@ -4156,15 +3429,8 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
         "a maintenance probe must skip an I2P port rejected by SAM"
     );
     // Addresses learned after every normal slot is occupied still get a probe.
-    let failed = NetAddr::I2p {
-        dest: [52; 32],
-        port: 0,
-    };
-    {
-        let mut book = shared.lock().unwrap();
-        book.set_i2p_reachable(true);
-        book.add_addr(failed);
-    }
+    let failed = i2p_addr(52);
+    shared.lock().unwrap().add_addr(failed);
     peers.set_mock_now(peers.now_secs() + 86_400);
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
     let held = rx
@@ -4172,7 +3438,7 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
         .expect("full healthy table must try missing I2P");
     assert_eq!(held.target.to_string(), failed.to_string());
     let stale_candidate = "46.1.0.1:8333".parse().unwrap();
-    let stale_book = book_of(&[stale_candidate]);
+    let stale_book = book_with(&[stale_candidate], &[], &[]);
     assert!(
         stale_follow_replacement(&peers, &stale_book, rows[0].id, 16).is_empty(),
         "stale rotation shares the temporary allowance"
@@ -4200,10 +3466,7 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
     assert!(rx.try_recv().is_err(), "failure does not bypass pacing");
 
-    let recovered = NetAddr::I2p {
-        dest: [53; 32],
-        port: 0,
-    };
+    let recovered = i2p_addr(53);
     shared.lock().unwrap().add_addr(recovered);
     peers.set_mock_now(peers.now_secs() + 86_400);
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
@@ -4211,7 +3474,7 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
         .try_recv()
         .expect("a later eligible I2P candidate gets a retry");
     assert_eq!(held.target.to_string(), recovered.to_string());
-    let sock = "0.0.0.0:8333".parse().unwrap();
+    let sock = placeholder_sock();
     let extra = peers.register_connecting_net(
         sock,
         recovered,
@@ -4233,10 +3496,7 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
         "a failed Bitcoin handshake leaves healthy peers connected"
     );
     assert!(peers.in_flight_nets().is_empty());
-    let accepted = NetAddr::I2p {
-        dest: [58; 32],
-        port: 0,
-    };
+    let accepted = i2p_addr(58);
     shared.lock().unwrap().add_addr(accepted);
     peers.set_mock_now(peers.now_secs() + 86_400);
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
@@ -4274,7 +3534,7 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
 /// not inbound or block-only service, and permissions still gate the probe.
 #[test]
 fn diversity_representation_permissions_and_small_budgets() {
-    use rbitcoin_net::{NetAddr, OnlyNet};
+    use rbitcoin_net::OnlyNet;
     for typ in [
         PeerConnType::Inbound,
         PeerConnType::BlockRelay,
@@ -4282,33 +3542,12 @@ fn diversity_representation_permissions_and_small_budgets() {
         PeerConnType::Feeler,
         PeerConnType::Manual,
     ] {
-        let (peers, _) = diversity_table();
+        let (peers, _) = diversity_hub();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         peers.set_dialer(tx);
-        let sock = "0.0.0.0:8333".parse().unwrap();
-        let other = NetAddr::I2p {
-            dest: [54; 32],
-            port: 0,
-        };
-        peers.register_net(
-            sock,
-            other,
-            sock,
-            &version_for(sock),
-            typ == PeerConnType::Inbound,
-            typ,
-        );
-        let candidate = NetAddr::I2p {
-            dest: [55; 32],
-            port: 0,
-        };
-        let shared = book_of(&[]);
+        register_peer(&peers, i2p_addr(54), typ);
+        let shared = book_with(&[], &[], &[i2p_addr(55)]);
         let cfg = NodeConfig::default();
-        {
-            let mut book = shared.lock().unwrap();
-            book.set_i2p_reachable(true);
-            book.add_addr(candidate);
-        }
         refill_outbound_full_relay(&cfg, &peers, &shared, 16);
         peers.set_mock_now(peers.now_secs() + 86_400);
         refill_outbound_full_relay(&cfg, &peers, &shared, 16);
@@ -4328,19 +3567,14 @@ fn diversity_representation_permissions_and_small_budgets() {
         "recent",
         "incompatible",
     ] {
-        let (peers, rows) = diversity_table();
+        let (peers, rows) = diversity_hub();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         peers.set_dialer(tx);
-        let candidate = NetAddr::I2p {
-            dest: [56; 32],
-            port: 0,
-        };
-        let shared = book_of(&[]);
+        let candidate = i2p_addr(56);
+        let shared = book_with(&[], &[], &[candidate]);
         let mut cfg = NodeConfig::default();
         {
             let mut book = shared.lock().unwrap();
-            book.set_i2p_reachable(true);
-            book.add_addr(candidate);
             match mode {
                 "only-net" => book.set_only_net(vec![OnlyNet::Ipv4, OnlyNet::Onion]),
                 "unreachable" => book.set_i2p_reachable(false),
@@ -4362,8 +3596,7 @@ fn diversity_representation_permissions_and_small_budgets() {
         refill_outbound_full_relay(&cfg, &peers, &shared, target);
         assert!(rx.try_recv().is_err(), "{mode} must not create an extra");
         assert!(
-            rows.iter()
-                .all(|p| !p.stop.load(std::sync::atomic::Ordering::Relaxed)),
+            rows.iter().all(|p| !p.stop.load(Ordering::Relaxed)),
             "{mode}"
         );
     }
@@ -4375,8 +3608,6 @@ fn diversity_representation_permissions_and_small_budgets() {
 #[test]
 fn diversity_pruning_protects_networks_sync_age_and_downloads() {
     use bitcoin::hashes::Hash;
-    use rbitcoin_net::NetAddr;
-    use std::sync::atomic::Ordering;
     for protection in [
         "sole-networks",
         "manual",
@@ -4386,32 +3617,16 @@ fn diversity_pruning_protects_networks_sync_age_and_downloads() {
         "inflight",
         "useful",
     ] {
-        let (peers, rows) = diversity_table();
-        let shared = book_of(&[]);
+        let (peers, rows) = diversity_hub();
+        let shared = book_with(&[], &[], &[]);
         let cfg = NodeConfig::default();
-        let sock = "0.0.0.0:8333".parse().unwrap();
-        let i2p = NetAddr::I2p {
-            dest: [57; 32],
-            port: 0,
-        };
-        let extra = peers.register_net(
-            sock,
-            i2p,
-            sock,
-            &version_for(sock),
-            false,
-            PeerConnType::OutboundFullRelay,
-        );
+        let extra = register_peer(&peers, i2p_addr(57), PeerConnType::OutboundFullRelay);
         // Make IPv6 and CJDNS sole representatives, too.
         for (index, net) in [(12, "[2606:4700::1111]:8333"), (13, "[fc00::1234]:8333")] {
             peers.unregister(rows[index].id);
-            let addr: NetAddr = net.parse().unwrap();
-            peers.register_net(
-                sock,
-                addr,
-                sock,
-                &version_for(sock),
-                false,
+            register_peer(
+                &peers,
+                net.parse().unwrap(),
                 PeerConnType::OutboundFullRelay,
             );
         }
@@ -4433,22 +3648,12 @@ fn diversity_pruning_protects_networks_sync_age_and_downloads() {
             "useful" => best.note_last_block_announcement(),
             "manual" => {
                 peers.unregister(best.id);
-                peers.register_net(
-                    sock,
-                    best.net,
-                    sock,
-                    &version_for(sock),
-                    false,
-                    PeerConnType::Manual,
-                );
+                register_peer(&peers, best.net, PeerConnType::Manual);
                 // Restore a successful surplus using a redundant IPv4, so the
                 // manual peer's low announcement score is still challenged.
-                let a: SocketAddr = "45.99.0.1:8333".parse().unwrap();
-                let replacement = peers.register(
-                    a,
-                    a,
-                    &version_for(a),
-                    false,
+                let replacement = register_peer(
+                    &peers,
+                    NetAddr::Ip("45.99.0.1:8333".parse().unwrap()),
                     PeerConnType::OutboundFullRelay,
                 );
                 replacement
@@ -4554,49 +3759,24 @@ async fn rpc_post(addr: SocketAddr, token: &str, body: &str) -> serde_json::Valu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
     use bitcoin::hashes::{sha256, Hash};
-    use rbitcoin_esplora::server::EsploraListen;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
     let electrum_sh = rbitcoin_electrum::electrum_scripthash_hex(&[0x51]);
     let esplora_sh = rbitcoin_primitives::hex_encode(sha256::Hash::hash(&[0x51]).as_byte_array());
     for shindex in [false, true] {
-        let dir = scratch_dir(&format!("wallet-minwork-sh-{shindex}"));
-        plant_regtest_genesis(&dir);
-        let mut floor = [0u8; 32];
-        floor[31] = 8;
-
-        let mut cfg = tiny_regtest(&dir);
-        cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
-        cfg.listen.use_seeds = false;
-        cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
-        cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
-        cfg.listen.esplora = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
-        cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
-        cfg.shindex = shindex;
-        cfg.minimum_chain_work = Some(floor);
+        let dir = scratch(&format!("wallet-minwork-sh-{shindex}"));
+        plant_regtest_genesis(dir.path());
+        let cfg = deferred_wallet_cfg(dir.path(), shindex);
 
         let task = tokio::spawn(run_p2p(cfg));
-        let health = wait_published_listener(&dir, "health", Duration::from_secs(15)).await;
-        let rpc = wait_published_listener(&dir, "rpc", Duration::from_secs(15)).await;
-        let token = std::fs::read_to_string(dir.join("rpc.token"))
+        let health = wait_published_listener(dir.path(), "health", Duration::from_secs(15)).await;
+        let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+        let token = std::fs::read_to_string(dir.path().join("rpc.token"))
             .unwrap()
             .trim()
             .to_string();
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let body = http_get_body(health, "/progress").await;
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            if v["phase"].as_str() == Some("following") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "shindex={shindex}: node never reached following phase: {v}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_node_following(health, &format!("shindex={shindex}")).await;
 
         let _ = rpc_post(
             rpc,
@@ -4642,11 +3822,11 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
             "shindex={shindex}: /readyz should report initial block download below min-chain-work: {readyz_below}"
         );
         assert!(
-            !dir.join("run/electrum.addr").exists(),
+            !dir.path().join("run/electrum.addr").exists(),
             "shindex={shindex}: electrum bound while tip work (6) is below --min-chain-work (8)"
         );
         assert!(
-            !dir.join("run/esplora.addr").exists(),
+            !dir.path().join("run/esplora.addr").exists(),
             "shindex={shindex}: esplora bound while tip work (6) is below --min-chain-work (8)"
         );
 
@@ -4656,26 +3836,21 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
             r#"{"id":3,"method":"generatetodescriptor","params":[1,"raw(51)"]}"#,
         )
         .await;
-        let electrum = wait_published_listener(&dir, "electrum", Duration::from_secs(15)).await;
-        let esplora = wait_published_listener(&dir, "esplora", Duration::from_secs(15)).await;
+        let electrum =
+            wait_published_listener(dir.path(), "electrum", Duration::from_secs(15)).await;
+        let esplora = wait_published_listener(dir.path(), "esplora", Duration::from_secs(15)).await;
 
-        let mut el = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(electrum))
-            .await
-            .expect("electrum connect timed out")
-            .unwrap();
-        el.write_all(br#"{"id":1,"method":"server.version","params":["wallet-gate","1.4"]}"#)
-            .await
-            .unwrap();
-        el.write_all(b"\n").await.unwrap();
-        let mut line = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            BufReader::new(&mut el).read_line(&mut line),
+        let mut el = tokio::io::BufReader::new(
+            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(electrum))
+                .await
+                .expect("electrum connect timed out")
+                .unwrap(),
+        );
+        let el_reply = electrum_call(
+            &mut el,
+            r#"{"id":1,"method":"server.version","params":["wallet-gate","1.4"]}"#,
         )
-        .await
-        .expect("electrum server.version timed out")
-        .unwrap();
-        let el_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        .await;
         assert!(
             el_reply["result"].is_array(),
             "shindex={shindex}: electrum server.version failed: {el_reply}"
@@ -4689,18 +3864,9 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
         );
         if shindex {
             let hist_req = format!(
-                "{{\"id\":2,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"{electrum_sh}\"]}}\n"
+                "{{\"id\":2,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"{electrum_sh}\"]}}"
             );
-            el.write_all(hist_req.as_bytes()).await.unwrap();
-            let mut hist_line = String::new();
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                BufReader::new(&mut el).read_line(&mut hist_line),
-            )
-            .await
-            .expect("electrum get_history timed out")
-            .unwrap();
-            let hist_reply: serde_json::Value = serde_json::from_str(&hist_line).unwrap();
+            let hist_reply = electrum_call(&mut el, &hist_req).await;
             assert_eq!(
                 hist_reply["result"].as_array().map(Vec::len),
                 Some(3),
@@ -4721,7 +3887,6 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
             .expect("run_p2p stop timeout")
             .expect("run_p2p join")
             .expect("run_p2p exit ok");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4731,38 +3896,25 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_ends_deferred_wallet_i2p_forward() {
-    use rbitcoin_esplora::server::EsploraListen;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     if let Ok(raw_dir) = std::env::var("RBTC_TEST_I2P_WAIT_DIR") {
-        let dir = std::path::PathBuf::from(raw_dir);
         let sam: SocketAddr = std::env::var("RBTC_TEST_I2P_WAIT_SAM")
             .expect("sam addr")
             .parse()
             .expect("sam addr");
-        let mut floor = [0u8; 32];
-        floor[31] = 8;
-        let mut cfg = tiny_regtest(&dir);
-        cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
-        cfg.listen.use_seeds = false;
-        cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
-        cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
-        cfg.listen.esplora = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
+        let mut cfg = deferred_wallet_cfg(&PathBuf::from(raw_dir), false);
         cfg.electrum_i2p = true;
         cfg.listen.i2p_sam = Some(sam);
-        cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
-        cfg.shindex = false;
-        cfg.minimum_chain_work = Some(floor);
         run_p2p(cfg)
             .await
             .expect("SIGTERM during deferred wallet I2P setup");
         return;
     }
 
-    let dir = scratch_dir("sigterm-deferred-wallet-i2p");
-    plant_regtest_genesis(&dir);
-    let sam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sam_addr = sam_listener.local_addr().unwrap();
+    let dir = scratch("sigterm-deferred-wallet-i2p");
+    plant_regtest_genesis(dir.path());
+    let (sam_listener, sam_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let (forward_tx, mut forward_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let sam_task = tokio::spawn(async move {
         let mut conns = tokio::task::JoinSet::new();
@@ -4792,55 +3944,30 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
             });
         }
     });
-
-    struct ChildGuard {
-        child: Option<std::process::Child>,
-        sam_task: tokio::task::JoinHandle<()>,
-        dir: std::path::PathBuf,
-    }
-    impl Drop for ChildGuard {
+    struct AbortGuard(tokio::task::JoinHandle<()>);
+    impl Drop for AbortGuard {
         fn drop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            self.sam_task.abort();
-            let _ = std::fs::remove_dir_all(&self.dir);
+            self.0.abort();
         }
     }
+    let _sam_guard = AbortGuard(sam_task);
 
-    let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
-        .env("RBTC_TEST_I2P_WAIT_DIR", &dir)
-        .env("RBTC_TEST_I2P_WAIT_SAM", sam_addr.to_string())
-        .arg("--exact")
-        .arg("run::sigterm_ends_deferred_wallet_i2p_forward")
-        .arg("--test-threads=1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn child");
-    let mut guard = ChildGuard {
-        child: Some(child),
-        sam_task,
-        dir: dir.clone(),
-    };
+    let mut child = TestChild::spawn(
+        "run::sigterm_ends_deferred_wallet_i2p_forward",
+        &[
+            ("RBTC_TEST_I2P_WAIT_DIR", dir.path().to_str().unwrap()),
+            ("RBTC_TEST_I2P_WAIT_SAM", &sam_addr.to_string()),
+        ],
+        false,
+    );
 
-    let health = wait_published_listener(&dir, "health", Duration::from_secs(15)).await;
-    let rpc = wait_published_listener(&dir, "rpc", Duration::from_secs(15)).await;
-    let token = std::fs::read_to_string(dir.join("rpc.token"))
+    let health = wait_published_listener(dir.path(), "health", Duration::from_secs(15)).await;
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token"))
         .unwrap()
         .trim()
         .to_string();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let body = http_get_body(health, "/progress").await;
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        if v["phase"].as_str() == Some("following") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never entered following: {v}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_node_following(health, "sigterm-deferred-wallet-i2p").await;
 
     let _ = rpc_post(
         rpc,
@@ -4853,14 +3980,14 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         .expect("deferred wallet I2P forward must send STREAM FORWARD once min-chain-work is met")
         .expect("SAM mock channel open");
     assert!(
-        dir.join("run/electrum.addr").exists(),
+        dir.path().join("run/electrum.addr").exists(),
         "electrum listener must publish before awaiting wallet I2P forwarding"
     );
     assert!(
-        dir.join("run/esplora.addr").exists(),
+        dir.path().join("run/esplora.addr").exists(),
         "esplora listener must bind and publish before awaiting electrum I2P forwarding"
     );
-    let electrum_addr: SocketAddr = std::fs::read_to_string(dir.join("run/electrum.addr"))
+    let electrum_addr: SocketAddr = std::fs::read_to_string(dir.path().join("run/electrum.addr"))
         .unwrap()
         .trim()
         .parse()
@@ -4870,23 +3997,11 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         "STREAM FORWARD must target the published electrum port: {forward_cmd}"
     );
 
-    let child = guard.child.as_mut().expect("child still running");
-    // SAFETY: `child` is the node process spawned above with SIGTERM installed.
-    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    assert_eq!(rc, 0, "SIGTERM kill");
-    let signalled = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break status;
-        }
-        assert!(
-            signalled.elapsed() <= Duration::from_secs(3),
-            "SIGTERM did not cancel deferred wallet I2P SAM setup"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    guard.child = None;
-    drop(guard);
+    let (status, _) = child.signal_and_wait(
+        libc::SIGTERM,
+        Duration::from_secs(3),
+        "deferred wallet I2P SAM setup",
+    );
     assert!(
         status.success(),
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
@@ -4895,13 +4010,9 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
 
 #[test]
 fn trim_prealloc_at_tip_releases_slab_headroom() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("node-tip-trim").unwrap();
+    let dir = scratch("node-tip-trim");
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let four = 4 * 1024 * 1024u64;
     hub.query

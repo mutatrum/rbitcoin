@@ -95,9 +95,8 @@ Required jobs: `qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, an
 script self-tests, then clippy, on one runner. `nixos-module-eval` waits for `qc` and runs beside `pread-release` and
 `toolchains`. It does not gate `coverage`. It is not a Protected status
 check until the ruleset names it. Poll with `--interest nixos-module-eval`.
-`macos-test` (the workspace suite on `macos-26` with `--features skip-flushes`)
-starts with the other jobs and is not a required check either. Poll with
-`--interest macos-test`.
+`macos` runs smoke then the workspace suite on `macos-26` with
+`--features skip-flushes`, on one runner.
 `pread-release` is GitHub Actions only:
 `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query`, then
 `cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,
@@ -107,7 +106,8 @@ and `cargo test --workspace --doc` on the channel in `rust-forward.toml`
 job leaves `RBITCOIN_IO` unset and stays on rustc 1.99. Mutants run nightly
 with workspace tests (`mutants.yml`); they are not a required check.
 Structural scan is `./scripts/ast-grep.sh`. `windows` / `macos` are native
-store plus `--smoke`, not operator zips.
+store plus `--smoke`, not operator zips; `macos` also runs the workspace
+suite.
 
 Label `core-functional` when the PR touches that harness, and on every ship
 version-bump PR. Do not label ordinary net or RPC PRs.

@@ -149,5 +149,25 @@ assert_ok tun_up_accepts_live_address \
 assert_fail_quiet tun_up_reports_dead_address \
   "$ROOT/scripts/overlay-functional/cjdns-tun-up.sh" --timeout 1 fd00:dead:beef::1
 
+# The runner's cjdns core can crash right after the first TCP; the
+# supervisor restarts it and puts the TUN back. cjdns-ready must wait for
+# that restart instead of failing on a snapshot taken while rbtc1 is gone.
+tmp3="$(mktemp -d /tmp/rbtc-cjdns-ready.XXXXXX)"
+trap 'rm -rf "$tmp" "$tmp2" "$tmp3"' EXIT
+mkdir -p "$tmp3/sysfs"
+: >"$tmp3/sysfs/rbtc0"
+printf '::1\n' >"$tmp3/a.ipv6"
+printf '::1\n' >"$tmp3/b.ipv6"
+(sleep 0.5; : >"$tmp3/sysfs/rbtc1") &
+restore_rbtc1=$!
+if CJDNS_SYSFS="$tmp3/sysfs" bash "$ROOT/scripts/overlay-functional/cjdns-ready.sh" "$tmp3" >/dev/null 2>&1; then
+  echo "ok - cjdns_ready_waits_out_tun_restart"
+  PASS=$((PASS + 1))
+else
+  echo "not ok - cjdns_ready_waits_out_tun_restart"
+  FAIL=$((FAIL + 1))
+fi
+wait "$restore_rbtc1" 2>/dev/null || true
+
 echo "$PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

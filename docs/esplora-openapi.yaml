@@ -13,9 +13,22 @@ info:
     ## Hashes
     Every txid and block hash is 64 hex characters in display order (the
     order Core and Esplora print). A scripthash is SHA256(scriptPubKey) in
-    digest order, not reversed. `a-f` and `A-F` are both accepted, as is an
-    optional `0x` or `0X` prefix. A malformed hash in a path or in `?asof=`
-    returns **404** `Not Found`.
+    digest order, not reversed. `a-f` and `A-F` are both accepted. As
+    mempool/electrs answers them, a path txid or block hash that is not 64 hex
+    digits (a `0x` prefix included) is **400** `Invalid hex hash`; a path
+    scripthash that is not hex of even length is **400** `Invalid hex
+    string`, and one that is not 32 bytes **400** `Invalid scripthash`; an
+    address that does not parse is **400** `Invalid Bitcoin address`, one
+    for another network **400** `Address on invalid network`. An unknown
+    txid is **404** `Transaction not found` (`Transaction not found or is
+    unconfirmed` on the merkle proofs), an unknown block **404** `Block not
+    found`. The `/internal` block, address and scripthash routes,
+    `/block/{hash}/txs/summary`, `/tx/{txid}/out/{vout}`, `?asof=` and the
+    `/txs/chain` and `/txs/summary` path cursors keep **404** `Not Found` for
+    a malformed hash; the `/mempool/txids/page` and `/internal/mempool/txs`
+    cursors are **400** `unparseable txid`. No
+    path hash or cursor takes a `0x` prefix; `?asof=`, `?after_txid=` and
+    hashes in a request body do.
 
     ## Stored block reads
     Hash-addressed block routes admit active blocks and blocks disconnected
@@ -39,7 +52,7 @@ info:
     `POST /txs/package` are not stamped. `/internal/mempool/*` is stamped.
     If two sequential fetches disagree on the hash, drop the batch
     and restart. If the pin leaves the best chain mid-request, the response is
-    **503** `chain view moved`. A handler error on a route that already took a
+    **503** `chain view moved`, with `Retry-After: 1`. A handler error on a route that already took a
     pin still carries the chain-tip headers. A bad `?asof=` is rejected before
     that pin and does not.
 
@@ -227,6 +240,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Block" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/header:
     get:
@@ -236,6 +250,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/BlockHash" }]
       responses:
         "200": { $ref: "#/components/responses/PlainHex" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/status:
     get:
@@ -250,6 +265,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/BlockStatus" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/raw:
     get:
@@ -263,6 +279,7 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/txids:
     get:
@@ -276,6 +293,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/Hash" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/txid/{index}:
     get:
@@ -286,6 +304,7 @@ paths:
         - { name: index, in: path, required: true, schema: { type: integer, minimum: 0 } }
       responses:
         "200": { $ref: "#/components/responses/StampedPlainHash" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/txs:
     get:
@@ -294,6 +313,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/BlockHash" }]
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /block/{hash}/txs/summary:
     get:
@@ -301,8 +321,8 @@ paths:
       summary: Txid, fee, weight, and value of every tx in the block (rbitcoin dialect)
       description: |
         Not in Blockstream Esplora API.md. One array row per tx in block order,
-        coinbase first (fee 0). Same 404s as `/txids`; this static segment wins
-        over `/txs/{start_index}`. No `--sh-index`. A pruned block whose
+        coinbase first (fee 0). A malformed or unknown hash is 404
+        `Not Found`; this static segment wins over `/txs/{start_index}`. No `--sh-index`. A pruned block whose
         `txstat` rows predate schema 25 is 404 `pruned` on the active chain.
         An unstamped stale block is 404 without reconstruction.
       parameters: [{ $ref: "#/components/parameters/BlockHash" }]
@@ -350,9 +370,9 @@ paths:
         partial 200 with `pruned: true`, `vout`, and `status`. `sigops` is omitted.
         `fee`, `size`, and `weight` are present only when a txstat row was stored.
         `vin` is omitted when no input edges were stored. When edges exist, each
-        input is only `txid`, `vout`, `is_coinbase`, and `prevout` if the parent
-        output is still stored: no `scriptsig`, `scriptsig_asm`, `witness`, or
-        `sequence`. Does **not** accept `?asof=` (404).
+        input is only `txid`, `vout`, `is_coinbase`, and `prevout` (`null` when
+        the parent output is not stored): no `scriptsig`, `scriptsig_asm`,
+        `witness`, or `sequence`. Does **not** accept `?asof=` (404).
       parameters: [{ $ref: "#/components/parameters/Txid" }]
       responses:
         "200":
@@ -361,6 +381,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /tx/{txid}/hex:
     get:
@@ -369,6 +390,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Txid" }]
       responses:
         "200": { $ref: "#/components/responses/PlainHex" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /tx/{txid}/raw:
     get:
@@ -382,6 +404,7 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /tx/{txid}/status:
     get:
@@ -407,6 +430,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TxStatus" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /tx/{txid}/merkle-proof:
@@ -421,6 +445,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MerkleProof" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /tx/{txid}/merkleblock-proof:
     get:
@@ -429,6 +454,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Txid" }]
       responses:
         "200": { $ref: "#/components/responses/PlainHex" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /tx/{txid}/outspend/{vout}:
     get:
@@ -448,6 +474,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Outspend" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
   /tx/{txid}/outspends:
     get:
@@ -528,12 +555,13 @@ paths:
       summary: Address chain and mempool stats
       description: |
         With `?asof=`, `chain_stats` are as of that block and `mempool_stats` are all zero.
-        A valid address with no history is 200 and all counters are zero. 404 is a bad address or a bad `asof`.
+        A valid address with no history is 200 and all counters are zero. A bad address is 400; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/AddressStats" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /scripthash/{scripthash}:
@@ -542,12 +570,13 @@ paths:
       summary: Scripthash chain and mempool stats
       description: |
         With `?asof=`, `chain_stats` are as of that block and `mempool_stats` are all zero.
-        A valid scripthash with no history is 200 and all counters are zero. 404 is bad hex or a bad `asof`.
+        A valid scripthash with no history is 200 and all counters are zero. A bad scripthash is 400; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/AddressStats" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /address/{address}/utxo:
@@ -558,12 +587,13 @@ paths:
         Live: matches Electrum `listunspent` (adds mempool funding and drops
         confirmed outputs spent in the mempool).
         With `?asof=`: the UTXO set for this script as of that block, with no mempool.
-        A valid address with no unspent outputs is 200 `[]`. 404 is a bad address or a bad `asof`.
+        A valid address with no unspent outputs is 200 `[]`. A bad address is 400; 404 is a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/UtxoList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /scripthash/{scripthash}/utxo:
@@ -576,6 +606,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/UtxoList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /address/{address}/txs:
@@ -589,6 +620,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -603,6 +635,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -615,19 +648,21 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /address/{address}/txs/chain/{last_seen_txid}:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. 404 is a bad address, bad hex, or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad address is 400; 404 is a malformed cursor or a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -640,19 +675,21 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /scripthash/{scripthash}/txs/chain/{last_seen_txid}:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. 404 is bad hex or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad scripthash is 400; 404 is a malformed cursor or a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -661,12 +698,13 @@ paths:
       tags: [addresses]
       summary: Mempool txs for the address (up to 50)
       description: |
-        Does **not** accept `?asof=` (404). A bad address is 404 `Not Found`.
+        Does **not** accept `?asof=` (404). A bad address is 400 `Invalid Bitcoin address` or `Address on invalid network`.
         A valid address with nothing in the mempool is 200 `[]`.
         These responses are not chain-tip stamped.
       parameters: [{ $ref: "#/components/parameters/Address" }]
       responses:
         "200": { $ref: "#/components/responses/MempoolTxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /scripthash/{scripthash}/txs/mempool:
@@ -674,12 +712,14 @@ paths:
       tags: [addresses]
       summary: Mempool txs for the scripthash (up to 50)
       description: |
-        Does **not** accept `?asof=` (404). Bad hex is 404 `Not Found`.
+        Does **not** accept `?asof=` (404). A malformed scripthash is 400
+        (`Invalid hex string` or `Invalid scripthash`).
         A valid scripthash with nothing in the mempool is 200 `[]`.
         These responses are not chain-tip stamped.
       parameters: [{ $ref: "#/components/parameters/Scripthash" }]
       responses:
         "200": { $ref: "#/components/responses/MempoolTxList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /address/{address}/txs/summary:
@@ -697,6 +737,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -711,6 +752,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -724,6 +766,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -738,6 +781,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/SummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/AsOfNotFound" }
         "422": { $ref: "#/components/responses/AfterTxidNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
@@ -843,7 +887,7 @@ paths:
       tags: [mempool]
       summary: Next page of mempool txids after `last_txid`
       parameters:
-        - { name: last_txid, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+        - { name: last_txid, in: path, required: true, schema: { $ref: "#/components/schemas/PathHash" } }
         - { $ref: "#/components/parameters/MaxTxs" }
       responses:
         "200":
@@ -872,7 +916,7 @@ paths:
                     txid: { $ref: "#/components/schemas/Hash" }
                     fee: { type: integer, description: sats }
                     vsize: { type: integer }
-                    value: { type: integer, description: total output value in sats }
+                    value: { type: integer, description: "sum of the inputs' prevout values in sats (outputs plus fee), as electrs" }
   /mempool/removed:
     get:
       tags: [mempool]
@@ -1076,7 +1120,7 @@ paths:
       tags: [internal]
       summary: Next page of mempool tx JSON after `last_txid`
       parameters:
-        - { name: last_txid, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+        - { name: last_txid, in: path, required: true, schema: { $ref: "#/components/schemas/PathHash" } }
         - { $ref: "#/components/parameters/MaxTxs" }
       responses:
         "200": { $ref: "#/components/responses/TxList" }
@@ -1144,7 +1188,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/AddressStats" }
-        "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "404": { $ref: "#/components/responses/InternalAsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /internal/scripthash/{scripthash}:
     get:
@@ -1156,7 +1200,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { $ref: "#/components/responses/AddressStats" }
-        "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "404": { $ref: "#/components/responses/InternalAsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
   /internal/scripthash/{scripthash}/history:
@@ -1194,7 +1238,7 @@ paths:
                   properties:
                     tx_hash: { $ref: "#/components/schemas/Hash" }
                     height: { type: integer }
-        "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "404": { $ref: "#/components/responses/InternalAsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /internal/address/{address}/history:
     get:
@@ -1205,7 +1249,7 @@ paths:
         - { $ref: "#/components/parameters/AsOf" }
       responses:
         "200": { description: "See `/internal/scripthash/{scripthash}/history`" }
-        "404": { $ref: "#/components/responses/AsOfNotFound" }
+        "404": { $ref: "#/components/responses/InternalAsOfNotFound" }
         "503": { $ref: "#/components/responses/Unavailable" }
 components:
   headers:
@@ -1215,6 +1259,9 @@ components:
     ChainTipHeight:
       description: Height of the pinned chain view.
       schema: { type: integer }
+    RetryAfter:
+      description: Seconds to wait before asking again. Sent with `chain view moved` only.
+      schema: { type: integer, example: 1 }
     PoweredBy:
       description: |
         `rbitcoin-esplora/<version>-<hex>` on every response. `<hex>` is the crate version with each byte written as two hex digits.
@@ -1232,9 +1279,9 @@ components:
         block ahead of the visible scripthash index → **404**.
       schema: { $ref: "#/components/schemas/Hash" }
     BlockHash:
-      { name: hash, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+      { name: hash, in: path, required: true, schema: { $ref: "#/components/schemas/PathHash" } }
     Txid:
-      { name: txid, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+      { name: txid, in: path, required: true, schema: { $ref: "#/components/schemas/PathHash" } }
     Address:
       { name: address, in: path, required: true, description: Address on the node's network, schema: { type: string } }
     Scripthash:
@@ -1242,9 +1289,9 @@ components:
       in: path
       required: true
       description: SHA256 of the scriptPubKey, hex in digest order, as electrs reads it. Not reversed like an Electrum scripthash.
-      schema: { $ref: "#/components/schemas/Scripthash" }
+      schema: { $ref: "#/components/schemas/PathScripthash" }
     LastSeenTxid:
-      { name: last_seen_txid, in: path, required: true, schema: { $ref: "#/components/schemas/Hash" } }
+      { name: last_seen_txid, in: path, required: true, schema: { $ref: "#/components/schemas/PathHash" } }
     AfterTxid:
       name: after_txid
       in: query
@@ -1305,12 +1352,18 @@ components:
       headers: { X-Bitcoin-Chain-Tip: { $ref: "#/components/headers/ChainTip" }, X-Bitcoin-Chain-Tip-Height: { $ref: "#/components/headers/ChainTipHeight" }, X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string, pattern: "^[0-9a-f]*$" } } }
     NotFound:
-      description: Unknown object, malformed hash, or `pruned`
+      description: Unknown object, a malformed hash where no 400 is listed, or `pruned`
       headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
     AsOfNotFound:
       description: |
-        Malformed address, wrong network, bad hex, or an `asof` block that is unknown, off the best chain, or ahead of the scripthash index.
+        A malformed path cursor, or an `asof` block that is malformed, unknown, off the best chain, or ahead of the scripthash index.
+        A valid address or scripthash with no history is 200 (zero stats, or an empty array), not 404.
+      headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
+      content: { text/plain: { schema: { type: string } } }
+    InternalAsOfNotFound:
+      description: |
+        A malformed address or scripthash, an address of another network, or an `asof` block that is malformed, unknown, off the best chain, or ahead of the scripthash index.
         A valid address or scripthash with no history is 200 (zero stats, or an empty array), not 404.
       headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
@@ -1332,7 +1385,7 @@ components:
       description: |
         No tip, mempool unavailable, scripthash index disabled, `--max-sh-creates` exceeded, or `chain view moved`.
         Address and scripthash routes also answer `scripthash index rebuilding` while the index is rebuilt after a fault (every script, until the replacement is published) and `scripthash index updating` while a reorg's disconnect rewrites it (once per disconnected block, briefly, and for a request that was already running when it began). Both mean retry; neither is a reason to rescan.
-      headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
+      headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" }, X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
     StoreError:
       description: A store read failed. The request was not answered from partial data; retry, and check the node log if it persists.
@@ -1372,12 +1425,20 @@ components:
   schemas:
     Hash:
       type: string
-      description: Display-order hex. Uppercase and an optional `0x` / `0X` prefix are accepted.
+      description: Display-order hex. Uppercase is accepted. An optional `0x` / `0X` prefix is accepted in a query or body.
       pattern: "^(?:0[xX])?[0-9a-fA-F]{64}$"
+    PathHash:
+      type: string
+      description: Display-order hex in a path. Uppercase is accepted, a `0x` / `0X` prefix is not.
+      pattern: "^[0-9a-fA-F]{64}$"
     Scripthash:
       type: string
-      description: SHA256 of the scriptPubKey, hex in digest order (not reversed). Uppercase and an optional `0x` / `0X` prefix are accepted.
+      description: SHA256 of the scriptPubKey, hex in digest order (not reversed). Uppercase is accepted. An optional `0x` / `0X` prefix is accepted in a query or body.
       pattern: "^(?:0[xX])?[0-9a-fA-F]{64}$"
+    PathScripthash:
+      type: string
+      description: SHA256 of the scriptPubKey in a path, hex in digest order (not reversed). Uppercase is accepted, a `0x` / `0X` prefix is not.
+      pattern: "^[0-9a-fA-F]{64}$"
     Block:
       type: object
       required: [id, height, version, timestamp, tx_count, size, weight, merkle_root, previousblockhash, mediantime, nonce, bits, difficulty]
@@ -1434,7 +1495,7 @@ components:
             status: { $ref: "#/components/schemas/TxStatus" }
     Vin:
       type: object
-      required: [txid, vout, is_coinbase]
+      required: [txid, vout, is_coinbase, prevout]
       properties:
         txid: { $ref: "#/components/schemas/Hash" }
         vout: { type: integer }
@@ -1446,6 +1507,7 @@ components:
         inner_redeemscript_asm: { type: string }
         inner_witnessscript_asm: { type: string }
         prevout:
+          description: The spent output; `null` for a coinbase input or an output the node does not hold.
           oneOf: [{ $ref: "#/components/schemas/Vout" }, { type: "null" }]
     Transaction:
       type: object

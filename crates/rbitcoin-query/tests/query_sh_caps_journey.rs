@@ -1,13 +1,3 @@
-#[cfg(debug_assertions)]
-static SH_PAGE_SCAN_HELD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(debug_assertions)]
-fn note_sh_page_scan_heavy_held(q: &Query) {
-    let held = q.heavy_sh_join.available_permits() == 0;
-    SH_PAGE_SCAN_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
-}
-
 fn assert_unspent_newest_page_stops(
     q: &Query,
     quiet_sh: [u8; 32],
@@ -103,15 +93,26 @@ fn height_window_obeys_create_cap(
     #[cfg(debug_assertions)]
     {
         q.set_heavy_sh_creates(1);
-        q.sh_join_probe.arm();
+        let refused_before = q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let held = std::sync::Arc::clone(&q.heavy_sh_join)
+            .try_acquire_owned()
+            .expect("turn free");
+        let err = q.scripthash_history_filtered(sh, &filter).unwrap_err();
+        assert!(
+            err.to_string() == "heavy turn busy",
+            "a height window above --heavy-sh-creates takes the turn: {err}"
+        );
+        assert_eq!(
+            q.heavy_turn_refusals
+                .load(std::sync::atomic::Ordering::SeqCst),
+            refused_before + 1
+        );
+        drop(held);
         q.scripthash_history_filtered(sh, &filter)
             .expect("cap 0 serves the height window under the heavy turn");
-        assert_eq!(
-            q.sh_join_probe.entered(),
-            (0, 1),
-            "a height window above --heavy-sh-creates takes the turn"
-        );
-        q.sh_join_probe.disarm();
+        assert_eq!(q.heavy_sh_join.available_permits(), 1);
         q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     }
     q.set_max_sh_creates(2);
@@ -503,7 +504,10 @@ fn newest_page_gap_obeys_create_cap() {
     let prev = q.connect_block(Height(1), &h1, &[cb1]).unwrap();
     let (h2, cb2) = coinbase_block(2, prev, Some(h1.hash));
     let mut spend = cb2.clone();
-    spend.tx.txid[31] = 0x5e;
+    let spend_txid = {
+        spend.tx.txid[31] = 0x5e;
+        spend.tx.txid
+    };
     spend.outputs = vec![OutputRecord::unspent(1, vec![0x54])];
     spend.inputs = vec![InputRecord {
         prev_txid: create0_txid,
@@ -533,57 +537,63 @@ fn newest_page_gap_obeys_create_cap() {
     assert_eq!(q.scripthash_create_count(&sh).unwrap(), 3);
 
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
-    let members = q.strong_sh_creates(&sh, &view).unwrap();
-    let window = rbitcoin_query::scripthash::NewestWindow {
-        bound: Some(1),
-        creates: Vec::new(),
+    let page_filter = |to_height: Option<i64>| rbitcoin_query::scripthash::HistoryFilter {
+        limit: Some(2),
+        to_height,
+        ..rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None)
     };
-    let spend_of_oldest = |hits: Vec<rbitcoin_query::scripthash::SpendHit>| {
-        hits.into_iter()
-            .any(|hit| hit.parent == create0 && hit.height == 2)
+    let spend_of_oldest = |rows: &[rbitcoin_query::scripthash::ScriptHashTxSummary]| {
+        rows.iter()
+            .any(|row| row.txid == spend_txid && row.height == 2)
     };
 
     q.set_max_sh_creates(2);
-    for (gap, high) in [("in-window", 2), ("wide", 8_066)] {
-        match q.spends_for_newest_page(&sh, &members, &window, high, &view) {
+    for (gap, to_height) in [("in-window", Some(3)), ("wide", Some(8_067))] {
+        match q.scripthash_history_summary_filtered_in(&sh, &page_filter(to_height), &view) {
             Err(err) => assert!(
                 err.to_string() == "scripthash join exceeds --max-sh-creates (3 creates, cap 2)",
                 "{gap}: {err}"
             ),
-            Ok(_) => panic!("a {gap} gap over the cap must refuse the join"),
+            Ok(_) => panic!("a {gap} gap over the cap must refuse the page"),
         }
     }
 
     q.set_max_sh_creates(0);
-    for (gap, high) in [("in-window", 2), ("wide", 8_066)] {
+    for (gap, to_height) in [("in-window", Some(3)), ("wide", Some(8_067))] {
         let open = q
-            .spends_for_newest_page(&sh, &members, &window, high, &view)
-            .unwrap_or_else(|e| panic!("cap 0 still joins the {gap} gap: {e}"));
+            .scripthash_history_summary_filtered_in(&sh, &page_filter(to_height), &view)
+            .unwrap_or_else(|e| panic!("cap 0 still serves the {gap} gap: {e}"));
         assert!(
-            spend_of_oldest(open),
-            "the {gap} gap returns the spend of the create below the page bound"
+            spend_of_oldest(&open.rows),
+            "the {gap} gap returns the spend of the create below the page bound: {:?}",
+            open.rows
         );
     }
     #[cfg(debug_assertions)]
     {
         q.set_heavy_sh_creates(1);
-        q.sh_join_probe.arm();
-        SH_PAGE_SCAN_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
-        rbitcoin_query::scripthash::set_sh_page_scan_hook_for_test(Some(
-            note_sh_page_scan_heavy_held,
-        ));
-        q.spends_for_newest_page(&sh, &members, &window, 2, &view)
-            .expect("an in-window page under the heavy turn");
-        assert_eq!(
-            q.sh_join_probe.entered(),
-            (0, 1),
-            "an in-window page above --heavy-sh-creates takes the turn"
-        );
+        let refused_before = q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let held = std::sync::Arc::clone(&q.heavy_sh_join)
+            .try_acquire_owned()
+            .expect("turn free");
+        let err = q
+            .scripthash_history_summary_filtered_in(&sh, &page_filter(Some(3)), &view)
+            .unwrap_err();
         assert!(
-            SH_PAGE_SCAN_HELD.load(std::sync::atomic::Ordering::SeqCst),
-            "the heavy turn was dropped before the page scan"
+            err.to_string() == "heavy turn busy",
+            "an in-window page above --heavy-sh-creates takes the turn: {err}"
         );
-        q.sh_join_probe.disarm();
+        assert_eq!(
+            q.heavy_turn_refusals
+                .load(std::sync::atomic::Ordering::SeqCst),
+            refused_before + 1
+        );
+        drop(held);
+        q.scripthash_history_summary_filtered_in(&sh, &page_filter(Some(3)), &view)
+            .expect("an in-window page under the heavy turn");
+        assert_eq!(q.heavy_sh_join.available_permits(), 1);
         q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -629,25 +639,9 @@ fn block_touch_skips_unspent_siblings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static TOUCH_REPLACE: std::cell::RefCell<Option<(HeaderRecord, TxApply)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(debug_assertions)]
-fn replace_tip_during_touch(q: &Query) {
-    let (header, tx) = TOUCH_REPLACE
-        .with(|slot| slot.borrow_mut().take())
-        .expect("replacement block");
-    q.disconnect_tip().unwrap();
-    q.connect_block(Height(1), &header, &[tx]).unwrap();
-}
-
-/// A touch set is the block whose header was read, even when a same-height
-/// reorg lands before the set is built. Keyed by that header's hash, the
-/// replacement's set would hide the old block's scripts if it reconnects.
-#[cfg(debug_assertions)]
+/// A touch set is the block of the pinned view even after a same-height reorg.
+/// Keyed by `(height, hash)`, the replacement's set never collides with the
+/// old block's entry.
 #[test]
 fn block_touch_is_the_block_whose_header_was_read() {
     let (dir, q) = temp_query("touch-reorg");
@@ -656,24 +650,30 @@ fn block_touch_is_the_block_whose_header_was_read() {
     let (h1a, mut cb1a) = coinbase_block(1, prev, Some(h0.hash));
     cb1a.outputs = vec![OutputRecord::unspent(1, vec![0x5a])];
     q.connect_block(Height(1), &h1a, &[cb1a]).unwrap();
+    let view_a = q.pin_sh_chain_view().unwrap().expect("view_a");
     let (mut h1b, mut cb1b) = coinbase_block(1, prev, Some(h0.hash));
     h1b.nonce = h1b.nonce.wrapping_add(1);
     rehash_header(&mut h1b, &h0.hash);
     cb1b.tx.txid[5] = 0xbb;
     cb1b.outputs = vec![OutputRecord::unspent(1, vec![0x5b])];
-    TOUCH_REPLACE.with(|slot| *slot.borrow_mut() = Some((h1b.clone(), cb1b)));
-    rbitcoin_query::scripthash::set_block_touch_hook_for_test(Some(replace_tip_during_touch));
-    let touch = q.block_touch(Height(1)).unwrap();
+    q.disconnect_tip().unwrap();
+    q.connect_block(Height(1), &h1b, &[cb1b]).unwrap();
+    let touch = q.block_touch_in(&view_a).unwrap();
     assert!(
         touch.touches(&script_hash(&[0x5a])),
-        "the block whose header was read"
+        "the block of the pinned view"
     );
     assert!(
         !touch.touches(&script_hash(&[0x5b])),
         "the replacement's set under the old block's hash"
     );
-    let touch = q.block_touch(Height(1)).unwrap();
-    assert!(touch.touches(&script_hash(&[0x5b])), "the replacement, read again");
+    let touch_b = q.block_touch(Height(1)).unwrap();
+    assert!(touch_b.touches(&script_hash(&[0x5b])), "the replacement, read again");
+    assert!(!touch_b.touches(&script_hash(&[0x5a])), "replacement does not carry old script");
+    assert!(
+        q.block_touch_in(&view_a).unwrap().touches(&script_hash(&[0x5a])),
+        "old block's cache entry remains distinct"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1140,12 +1140,11 @@ fn short_newest_page_decodes_in_output_bounded_waves() {
     assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
 }
 
-/// A newest-first page longer than its limit decodes the bodies of its
-/// rows in the same output-bounded waves as its spend read. With
-/// `--max-sh-creates` at 4, two transactions at one height each pay the
-/// script once among three outputs; a page of one keeps both (same
-/// height), counts two outputs paying the script and is served, and no
-/// decode holds more than one transaction's three outputs.
+/// A newest-first page longer than its limit decodes its creates in a single
+/// output-bounded wave pass. With `--max-sh-creates` at 4, two transactions at
+/// one height each pay the script once among three outputs; a page of one
+/// keeps both (same height), counts two outputs paying the script and is
+/// served, and no decode holds more than one transaction's three outputs.
 #[cfg(debug_assertions)]
 #[test]
 fn newest_page_body_decodes_in_output_bounded_waves() {
@@ -1174,20 +1173,10 @@ fn newest_page_body_decodes_in_output_bounded_waves() {
     assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
 }
 
-#[cfg(debug_assertions)]
-static SH_PAGE_BODY_HELD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(debug_assertions)]
-fn note_sh_page_body_heavy_held(q: &Query) {
-    let held = q.heavy_sh_join.available_permits() == 0;
-    SH_PAGE_BODY_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// A newest-first page of one row over a script paid by two transactions
 /// is admitted light on its create count (`--heavy-sh-creates` at 4). Its
-/// spend read expands five outputs paying the script and takes the heavy
-/// turn; the page still holds that turn when it decodes its rows' bodies.
+/// single-pass scan expands five outputs paying the script and takes the
+/// heavy turn (refusing while the turn is held, succeeding once free).
 #[cfg(debug_assertions)]
 #[test]
 fn newest_page_keeps_the_heavy_turn_its_outputs_took() {
@@ -1206,19 +1195,21 @@ fn newest_page_keeps_the_heavy_turn_its_outputs_took() {
         limit: Some(1),
         ..rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None)
     };
-    assert_eq!(q.heavy_sh_join.available_permits(), 1);
-    SH_PAGE_BODY_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
-    rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(Some(
-        note_sh_page_body_heavy_held,
-    ));
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    let err = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .unwrap_err();
+    assert!(
+        err.to_string() == "heavy turn busy",
+        "expanding 5 outputs escalates to the heavy turn: {err}"
+    );
+    drop(held);
     let page = q
         .scripthash_history_summary_filtered_in(&sh, &filter, &view)
         .expect("a one-row newest page");
     assert_eq!(page.rows.len(), 1);
-    assert!(
-        SH_PAGE_BODY_HELD.load(std::sync::atomic::Ordering::SeqCst),
-        "the heavy turn was released before the page decoded its rows"
-    );
     assert_eq!(q.heavy_sh_join.available_permits(), 1);
 }
 
@@ -1234,12 +1225,11 @@ fn short_newest_page(
         .map(|page| page.rows)
 }
 
-/// A newest-first page no longer than its limit decodes its rows' bodies,
-/// and with the spend index its spend read decodes them first. With
-/// `--max-sh-creates` at 4, a transaction paying the script once among
-/// five outputs is refused from its `create.loc` row before either decode,
-/// with the spend index and without it. With the cap lifted the page is
-/// served.
+/// A newest-first page no longer than its limit decodes its rows in one
+/// output-bounded pass. With `--max-sh-creates` at 4, a transaction paying
+/// the script once among five outputs is refused from its `create.loc` row
+/// before its decode, with the spend index and without it. With the cap
+/// lifted the page is served.
 #[cfg(debug_assertions)]
 #[test]
 fn a_short_newest_page_refuses_a_transaction_past_the_cap_before_its_decode() {
@@ -1271,16 +1261,6 @@ fn a_short_newest_page_refuses_a_transaction_past_the_cap_before_its_decode() {
     }
 }
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static SH_SHORT_PAGE_BODIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(debug_assertions)]
-fn count_short_page_body(_q: &Query) {
-    SH_SHORT_PAGE_BODIES.with(|n| n.set(n.get() + 1));
-}
-
 /// A newest-first page no longer than its limit holds the outputs paying
 /// the script of its rows, one per row and the extra ones past the first.
 /// With `--max-sh-creates` at 4 (a wave of 4 outputs), two transactions
@@ -1288,9 +1268,8 @@ fn count_short_page_body(_q: &Query) {
 /// and are served. Three transactions paying it with all four outputs are
 /// refused once the extra outputs pass 4, after the second transaction's
 /// wave (6 extra), with the spend index and without it; no decode holds
-/// more than one transaction's outputs. With the spend index the spend
-/// read refuses, so the page body is never decoded; without it the body
-/// decode refuses. With the cap lifted the page of three is served.
+/// more than one transaction's outputs. With the cap lifted the page of
+/// three is served.
 #[cfg(debug_assertions)]
 #[test]
 fn a_short_newest_page_counts_the_extra_outputs_paying_the_script() {
@@ -1316,10 +1295,7 @@ fn a_short_newest_page_counts_the_extra_outputs_paying_the_script() {
         assert!(rows.iter().all(|row| row.value == 6), "{rows:?}");
         assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3, "spend index {spend_index}");
 
-        SH_SHORT_PAGE_BODIES.with(|n| n.set(0));
-        rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(Some(count_short_page_body));
         let err = short_newest_page(&q, &sh_refused).unwrap_err();
-        rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(None);
         assert!(
             matches!(
                 err,
@@ -1328,8 +1304,6 @@ fn a_short_newest_page_counts_the_extra_outputs_paying_the_script() {
             "spend index {spend_index}: {err}"
         );
         assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4, "spend index {spend_index}");
-        let bodies = if spend_index { 0 } else { 1 };
-        assert_eq!(SH_SHORT_PAGE_BODIES.with(std::cell::Cell::get), bodies);
 
         let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
         let rows = short_newest_page(&q, &sh_refused).expect("the page with the cap lifted");

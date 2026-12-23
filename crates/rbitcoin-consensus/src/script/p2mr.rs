@@ -1,8 +1,8 @@
 //! P2MR (BIP 360 draft): a 32-byte witness v2 program is the Merkle root of
 //! a script tree. It is spent like a Taproot script path whose control block
-//! has no internal key, and there is no key path. A leaf of version 0xc0
-//! runs as tapscript at every depth of the tree, with the BIP341 signature
-//! message.
+//! has no internal key, and there is no key path. A leaf runs as
+//! the same leaf version does in Taproot, at every depth of the tree, with the
+//! BIP341 signature message.
 
 use bitcoin::hashes::Hash;
 use bitcoin::script::Script;
@@ -10,8 +10,7 @@ use bitcoin::{Amount, Transaction};
 
 use super::crypto;
 use super::p2tr::{
-    bip341_annex, merkle_root, run_tapscript, tapleaf_hash, CONTROL_MAX_NODES, CONTROL_NODE,
-    TAPSCRIPT_LEAF,
+    bip341_annex, merkle_root, run_tapleaf, tapleaf_hash, CONTROL_MAX_NODES, CONTROL_NODE,
 };
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
@@ -36,11 +35,11 @@ pub fn verify(
         ));
     }
     let annex = bip341_annex(witness);
-    let mut stack: Vec<Vec<u8>> = witness.iter().map(<[u8]>::to_vec).collect();
+    let mut items: Vec<&[u8]> = witness.iter().collect();
     if annex.is_some() {
-        stack.pop();
+        items.pop();
     }
-    let (Some(control), Some(script)) = (stack.pop(), stack.pop()) else {
+    let (Some(control), Some(script)) = (items.pop(), items.pop()) else {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     };
     let path_len = control.len().wrapping_sub(CONTROL_BASE);
@@ -54,17 +53,13 @@ pub fn verify(
         return Err(ConsensusError::Script("P2MR_CONTROL_BIT".into()));
     }
     let leaf = control[0] & 0xfe;
-    let script = Script::from_bytes(&script);
+    let script = Script::from_bytes(script);
     let tapleaf_hash = tapleaf_hash(leaf, script);
     if merkle_root(tapleaf_hash, &control[CONTROL_BASE..]).as_byte_array() != root {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     }
-    // Other leaf versions are valid spends, as in Taproot.
-    // DISCOURAGE_UPGRADABLE_TAPROOT_VERSION is standardness. Confirm never sets it.
-    if leaf != TAPSCRIPT_LEAF {
-        return Ok(());
-    }
-    run_tapscript(
+    run_tapleaf(
+        leaf,
         job,
         input_index,
         tx,
@@ -72,7 +67,7 @@ pub fn verify(
         amount,
         spk,
         script,
-        stack,
+        &items,
         tapleaf_hash,
         annex,
     )

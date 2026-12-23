@@ -21,7 +21,8 @@ pub mod server;
 #[doc(hidden)]
 pub mod tx_json;
 
+pub use rbitcoin_rpc::http::DEFAULT_MIN_DRAIN_RATE;
 pub use server::{
     perf_totals, run_esplora, sample_reset_perf, BlockTemplateFn, EsploraConfig, EsploraHandle,
-    EsploraListen, DEFAULT_MIN_DRAIN_RATE,
+    EsploraListen,
 };

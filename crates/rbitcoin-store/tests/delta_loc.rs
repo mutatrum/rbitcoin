@@ -77,14 +77,8 @@ fn delta_loc_checkpoint_enospc_drops_the_ovf_row() {
         cursor += len;
     }
     let off = loc.off.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(off, 1);
-    let _disarm = Disarm(off);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(off);
     let err = loc
         .append(&starts, &lens)
         .expect_err("seqsigwit.off disk full");
@@ -245,14 +239,8 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
     f.write_all(&(FILE_HEADER_LEN as u64).to_le_bytes())
         .unwrap();
     drop(f);
-    struct Disarm;
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_fail_pread_len();
-        }
-    }
     rbitcoin_store::io_handle::arm_fail_pread_len(2, 1);
-    let disarm = Disarm;
+    let disarm = rbitcoin_store::io_handle::FaultGuard::thread();
     match DeltaLoc::open(&path, "seqsigwit") {
         Err(StoreError::Io { .. }) => {}
         Ok(_) => panic!("an unreadable locator slot opened"),

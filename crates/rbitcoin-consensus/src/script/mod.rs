@@ -20,6 +20,8 @@ pub mod p2tr;
 pub mod p2wpkh;
 #[doc(hidden)]
 pub mod p2wsh;
+#[doc(hidden)]
+pub mod stack_item;
 
 #[cfg(feature = "corpus")]
 pub mod core_script;
@@ -357,7 +359,7 @@ pub fn verify_bare(
     // `OP_CODESEPARATOR` + `OP_CHECKMULTISIG` (sig left of codesep; pubkey script
     // after), then a pre-BIP65 `OP_NOP2`/`CLTV`+`DROP` scriptPubKey.
     let input = &tx.input[input_index.get()];
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack = Vec::new();
     let ss = input.script_sig.as_script();
     if !ss.as_bytes().is_empty() {
         let ctx_sig = interpreter::EvalContext::from_job(
@@ -819,7 +821,8 @@ pub mod crypto {
 
         /// BIP341 signature message hash with BIP342 extension (Core
         /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`): key version 0 for
-        /// BIP340 keys, 3 for SHRINCS keys (bip-checkshrincs).
+        /// BIP340 keys, 3 for SHRINCS keys and 4 for P-521 keys
+        /// (bip-tapscript-c2).
         pub fn signature_hash(
             &self,
             hash_type: bitcoin::sighash::TapSighashType,

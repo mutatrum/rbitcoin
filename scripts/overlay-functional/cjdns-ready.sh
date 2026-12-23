@@ -59,23 +59,39 @@ then
   exit 1
 fi
 
-for pair in a:rbtc0 b:rbtc1; do
-  name="${pair%%:*}"
-  dev="${pair#*:}"
-  # A supervisor that kept the survivor after an angel crash is fine: the
-  # device and its address are what the journeys bind, so require those.
-  if [[ ! -e "/sys/class/net/$dev" ]]; then
-    echo "cjdns: $dev not up after TCP wait" >&2
+SYSFS="${CJDNS_SYSFS:-/sys/class/net}"
+
+tun_devices_up() {
+  [[ -e "$SYSFS/rbtc0" && -e "$SYSFS/rbtc1" ]]
+}
+
+show_tun_failure() {
+  echo "cjdns: TUN still dead after supervisor restart" >&2
+  for pair in a:rbtc0 b:rbtc1; do
+    local name="${pair%%:*}"
+    local dev="${pair#*:}"
+    if [[ ! -e "$SYSFS/$dev" ]]; then
+      echo "cjdns: $dev not up after TCP wait" >&2
+    fi
+    echo "--- $name.log ---" >&2
     tail -n 40 "$ROOT/$name.log" >&2 || true
+  done
+}
+
+# GHA: the core can crash ~1s after the first TCP. The supervisor puts a
+# fresh one back, TUN and address included; wait out that restart before
+# requiring the devices and bindable addresses so the journeys never get a
+# dead TUN. A crash loop never settles and fails here, with the log.
+sleep 2
+deadline=$((SECONDS + 15))
+while ! tun_devices_up; do
+  if (( SECONDS >= deadline )); then
+    show_tun_failure
     exit 1
   fi
+  sleep 0.25
 done
-# GHA: the core can crash ~1s after the first TCP. The supervisor puts a
-# fresh one back, TUN and address included; wait for both addresses to bind
-# again so the journeys never get a dead TUN. A crash loop never settles
-# and fails here, with the log.
-sleep 2
-if ! bash "$HERE/cjdns-tun-up.sh" --timeout 15 "$IPV6_A" "$IPV6_B"; then
-  echo "cjdns: TUN still dead after supervisor restart" >&2
+if ! bash "$HERE/cjdns-tun-up.sh" --timeout 15 "$IPV6_A" "$IPV6_B" || ! tun_devices_up; then
+  show_tun_failure
   exit 1
 fi

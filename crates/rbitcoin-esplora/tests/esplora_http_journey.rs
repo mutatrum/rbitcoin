@@ -1,3 +1,20 @@
+use rbitcoin_consensus::testutil::{op_true_out, op_true_script, tx_in_max, tx_in_out_rbf};
+
+async fn start_relay_esplora(
+    dir: &std::path::Path,
+    q: &Arc<Query>,
+) -> (Arc<rbitcoin_net::MempoolHub>, EsploraHandle) {
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    (hub, handle)
+}
+
 struct HttpPad {
     q: Arc<Query>,
     hub: Arc<rbitcoin_net::MempoolHub>,
@@ -352,30 +369,14 @@ async fn repost_answers_the_txid(pad: &HttpPad, spend: &bitcoin::Transaction) {
 
 /// A mempool-only spend is full Esplora JSON (not a stub) on every route.
 async fn mempool_spend_is_full_json(pad: &HttpPad) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let addr = pad.addr;
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[0]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
     let txid_hex = display_txid(spend.compute_txid());
@@ -469,11 +470,11 @@ async fn mempool_spend_outspends_and_hex(pad: &HttpPad, spend: &bitcoin::Transac
 async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
     let h0hex = block_hash_hex(genesis);
     for (path, want) in [
-        ("/block/zz".to_string(), 404),
-        ("/tx/aa".into(), 404),
-        ("/scripthash/aa".into(), 404),
+        ("/block/zz".to_string(), 400),
+        ("/tx/aa".into(), 400),
+        ("/scripthash/aa".into(), 400),
         ("/block-height/nope".into(), 400),
-        ("/address/not-an-address".into(), 404),
+        ("/address/not-an-address".into(), 400),
         (format!("/tx/{h0hex}/outspend/nope"), 400),
         (format!("/tx/{}/outspend/0", "ab".repeat(32)), 404),
         ("/blocks/nope".into(), 400),
@@ -662,22 +663,15 @@ async fn pruned_tail_is_partial_json(pad: &mut HttpPad) {
 /// The confirmed page comes back, without that mempool tx.
 #[tokio::test(flavor = "current_thread")]
 async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let (dir, q) = temp_query("mempool-past-page");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -692,23 +686,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let sh = hex_encode(script_hash(&[0x51]));
     let mut admitted = Vec::new();
     for i in 0..51u32 {
-        let tx = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(pad.cbs[i as usize]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000 - 2_000 - u64::from(i)),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[i as usize]), 0)], vec![op_true_out(50_0000_0000 - 2_000 - u64::from(i))]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx {i}: {body}");
         admitted.push(tx.compute_txid().to_byte_array());
@@ -774,7 +752,6 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     assert!(missing.contains("after_txid not found"), "{missing}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs` and `/scripthashes/txs` deduplicate, sort, apply
@@ -782,22 +759,15 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
 /// building any tx JSON.
 #[tokio::test(flavor = "current_thread")]
 async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    use bitcoin::ScriptBuf;
 
     let (dir, q) = temp_query("multi-mempool-cap");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -849,26 +819,10 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     pad.connect(vec![c_new]);
 
     // One mempool batch tx paying all 20 distinct addresses.
-    let shared_mp_tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(fan_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: shared_pairs
+    let shared_mp_tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), 0)], shared_pairs
             .iter()
-            .map(|(_, spk)| TxOut {
-                value: Amount::from_sat(249_900),
-                script_pubkey: spk.clone(),
-            })
-            .collect(),
-    };
+            .map(|(_, spk)| tx_out(249_900, spk.clone()))
+            .collect());
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&shared_mp_tx).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx shared: {body}");
     let shared_mp_id = shared_mp_tx.compute_txid().to_string();
@@ -923,23 +877,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     let mut distinct_mp = Vec::with_capacity(60);
     for i in 0..60usize {
         let spk = if i < 30 { spk_a.clone() } else { spk_b.clone() };
-        let tx = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(fan_txid),
-                    vout: (1 + i) as u32,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(5_000_000 - 2_000 - i as u64),
-                script_pubkey: spk,
-            }],
-        };
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), (1 + i) as u32)], vec![tx_out(5_000_000 - 2_000 - i as u64, spk)]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx distinct {i}: {body}");
         distinct_mp.push(tx.compute_txid().to_string());
@@ -1029,7 +967,103 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `vsize` on `/mempool/recent` and `/mempool` is BIP141 vsize,
+/// `ceil(weight / 4)`, as Bitcoin Core rounds it (COMPAT rule 1), and
+/// `/mempool` sums it per tx. mempool/electrs e55bd2a floors it
+/// (`src/util/fees.rs:16`, `tx.weight().to_wu() / 4`); Blockstream/electrs
+/// a5e1bd6 rounds up (`src/util/fees.rs:26`). Each child spends a P2WSH
+/// output with a witness, so its weight is not a multiple of 4: ceil and
+/// floor differ per tx, and the sum of the per-tx ceilings is larger than
+/// the ceiling of the summed weight.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_vsize_rounds_up_as_core() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("mempool-vsize");
+    let q = Arc::new(q);
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let witness_script = op_true_script();
+    let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    let parent = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            tx_out(25_0000_0000, p2wsh.clone()),
+            tx_out(25_0000_0000 - 2_000, p2wsh),
+        ]);
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&parent).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx parent: {body}");
+    let children: Vec<Transaction> = (0..2u32)
+        .map(|vout| Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: parent.compute_txid(),
+                    vout,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[witness_script.as_bytes()]),
+            }],
+            output: vec![TxOut {
+                value: parent.output[vout as usize].value - Amount::from_sat(3_000),
+                script_pubkey: op_true_script(),
+            }],
+        })
+        .collect();
+    let weights: Vec<u64> = std::iter::once(&parent)
+        .chain(&children)
+        .map(|tx| tx.weight().to_wu())
+        .collect();
+    for (i, w) in weights.iter().enumerate().skip(1) {
+        assert_ne!(w % 4, 0, "child {i} weight {w} must not divide by 4");
+    }
+    let per_tx_sum: u64 = weights.iter().map(|w| w.div_ceil(4)).sum();
+    let summed_once = weights.iter().sum::<u64>().div_ceil(4);
+    assert!(
+        per_tx_sum > summed_once,
+        "fixture must tell the per-tx sum ({per_tx_sum}) from one rounding ({summed_once})"
+    );
+    for child in &children {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(child).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx child: {body}");
+    }
+
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    for (child, w) in children.iter().zip(&weights[1..]) {
+        let row = rows
+            .iter()
+            .find(|r| r["txid"] == child.compute_txid().to_string())
+            .unwrap_or_else(|| panic!("child missing: {body}"));
+        assert_eq!(row["vsize"], w.div_ceil(4), "ceil(weight/4): {body}");
+    }
+
+    let (st, body) = http_get(pad.addr, "/mempool").await;
+    assert_eq!(st, 200, "{body}");
+    let info: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        info["vsize"], per_tx_sum,
+        "/mempool vsize sums each tx's ceil(weight/4): {body}"
+    );
+
+    handle.shutdown().await;
 }
 
 /// Position and outpoint output objects. Genesis and a mempool-only tx are
@@ -1073,30 +1107,14 @@ async fn output_misses_are_absent(addr: SocketAddr, genesis: &str, cb2: &str) {
 }
 
 async fn mempool_spend_stays_unspent(pad: &HttpPad) {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let addr = pad.addr;
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST spend of height-1 coinbase: {body}");
     let (st, body) = http_get(addr, "/block-height/1/tx/0/out/0").await;
@@ -1184,14 +1202,7 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
 
     let (dir, q) = temp_query("esplora-tcp");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     empty_chain_has_no_tip(handle.local_addr).await;
 
     let mut pad = HttpPad {
@@ -1228,7 +1239,6 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
     pruned_tail_is_partial_json(&mut pad).await;
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `max_connections` bounds the listener, not each route. Requests held on
@@ -1502,6 +1512,151 @@ async fn tx_routes(addr: SocketAddr, txid: &str) -> Vec<(String, u16, String)> {
     out
 }
 
+/// Malformed and unknown path segments answer with mempool/electrs
+/// `e55bd2a`'s status and plain-text body (`src/rest.rs`). Address:
+/// `Invalid Bitcoin address` (`From<bitcoin::address::ParseError>`,
+/// `:2175-2180`) and `Address on invalid network` (`address_to_scripthash`,
+/// `:2088-2124`), parsed before a path cursor, which electrs drops.
+/// Scripthash: `Invalid hex string` (`From<FromHexError>`, `:2164-2169`) and
+/// `Invalid scripthash` (`parse_scripthash`, `:2126-2133`). Txid and block
+/// hash: `Invalid hex hash` (`From<HexToArrayError>`, `:2170-2174`), a `0x`
+/// prefix included. Unknown: `Block not found` and `tx index out of range`
+/// (`:837-916`), `Transaction not found` (`:1375`, `:1419`, `:1493`) and
+/// `Transaction not found or is unconfirmed` (`:1445`, `:1461`).
+///
+/// COMPAT rows that win over electrs: a testnet address on regtest is
+/// refused as Bitcoin Core refuses it, and an unknown
+/// `/tx/:txid/outspend/:vout` or `/block/:hash/status` stays 404 where
+/// electrs answers 200.
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_and_unknown_segments_answer_as_electrs() {
+    let (_dir, q) = temp_query("electrs-error-texts");
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let mut tip = Fk::NULL;
+    let mut last = None;
+    let mut hashes = Vec::new();
+    for h in 0..3u32 {
+        let (header, cb) = coinbase(h, tip, last);
+        tip = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        last = Some(header.hash);
+        hashes.push(header.hash);
+    }
+    let expect = |path: String, st: u16, body: &'static str| (path, st, body);
+    let mut cases = Vec::new();
+    let mainnet = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    // BIP173's testnet P2WPKH: valid on testnet, not on regtest (`bcrt`).
+    let testnet = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    for suffix in [
+        "",
+        "/utxo",
+        "/txs",
+        "/txs/chain",
+        "/txs/chain/zz",
+        "/txs/mempool",
+        "/txs/summary",
+        "/txs/summary/zz",
+    ] {
+        cases.push(expect(
+            format!("/address/xyz{suffix}"),
+            400,
+            "Invalid Bitcoin address",
+        ));
+        for other in [mainnet, testnet] {
+            cases.push(expect(
+                format!("/address/{other}{suffix}"),
+                400,
+                "Address on invalid network",
+            ));
+        }
+        cases.push(expect(format!("/scripthash/zz{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abc{suffix}"), 400, "Invalid hex string"));
+        cases.push(expect(format!("/scripthash/abcd{suffix}"), 400, "Invalid scripthash"));
+        cases.push(expect(
+            format!("/scripthash/0x{}{suffix}", "cd".repeat(32)),
+            400,
+            "Invalid hex string",
+        ));
+    }
+    let short = "ab".repeat(31);
+    let prefixed = format!("0x{}", "ab".repeat(32));
+    let unknown = "ee".repeat(32);
+    for bad in ["zz", short.as_str(), prefixed.as_str()] {
+        for suffix in [
+            "", "/header", "/raw", "/status", "/txids", "/txid/0", "/txs", "/txs/0",
+        ] {
+            cases.push(expect(format!("/block/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+        for suffix in [
+            "", "/hex", "/raw", "/status", "/outspends", "/outspend/0", "/merkle-proof",
+            "/merkleblock-proof",
+        ] {
+            cases.push(expect(format!("/tx/{bad}{suffix}"), 400, "Invalid hex hash"));
+        }
+    }
+    for suffix in [
+        "", "/header", "/raw", "/status", "/txids", "/txid/0", "/txs", "/txs/0",
+    ] {
+        cases.push(expect(format!("/block/{unknown}{suffix}"), 404, "Block not found"));
+    }
+    // A path cursor and the rbitcoin-only routes keep 404 `Not Found`. The
+    // coinbase of block 1 is a real txid, so its `0x` form fails only on
+    // the prefix.
+    let coinbase_txid = block_hash_hex(&q.block_txids(Height(1)).unwrap()[0]);
+    let real_prefixed = format!("0x{coinbase_txid}");
+    let sh = "cd".repeat(32);
+    let regtest = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    for cursor in ["zz", short.as_str(), real_prefixed.as_str()] {
+        for owner in [format!("/address/{regtest}"), format!("/scripthash/{sh}")] {
+            for list in ["chain", "summary"] {
+                cases.push(expect(format!("{owner}/txs/{list}/{cursor}"), 404, "Not Found"));
+            }
+        }
+        cases.push(expect(format!("/tx/{cursor}/out/0"), 404, "Not Found"));
+        cases.push(expect(
+            format!("/mempool/txids/page/{cursor}"),
+            400,
+            "unparseable txid",
+        ));
+    }
+    cases.push(expect(
+        format!("/block/0x{}/txs/summary", block_hash_hex(&hashes[1])),
+        404,
+        "Not Found",
+    ));
+    let known = block_hash_hex(&hashes[1]);
+    cases.push(expect(
+        format!("/block/{known}/txid/1"),
+        404,
+        "tx index out of range",
+    ));
+    for suffix in ["", "/hex", "/raw", "/outspends", "/outspend/0"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found",
+        ));
+    }
+    for suffix in ["/merkle-proof", "/merkleblock-proof"] {
+        cases.push(expect(
+            format!("/tx/{unknown}{suffix}"),
+            404,
+            "Transaction not found or is unconfirmed",
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (path, st, body) in &cases {
+        let (got_st, got_body) = http_get(addr, path).await;
+        if (got_st, got_body.as_str()) != (*st, *body) {
+            wrong.push(format!("{path}: {got_st} {got_body:?}, want {st} {body:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    handle.shutdown().await;
+}
+
 /// A transaction that was in a block, is no longer on the active chain, and is
 /// not in the mempool is gone: 404 on every `/tx/:txid` route that returns
 /// the transaction. On `/status` it answers `200 {"confirmed":false}`, as a
@@ -1509,22 +1664,15 @@ async fn tx_routes(addr: SocketAddr, txid: &str) -> Vec<(String, u16, String)> {
 /// for both.
 #[tokio::test(flavor = "current_thread")]
 async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let (dir, q) = temp_query("reorged-out-tx");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1537,29 +1685,10 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         pad.connect(Vec::new());
     }
     let cbs = pad.cbs.clone();
-    let spend = |cb: usize, tweak: u64| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000 - tweak),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-        ],
-    };
+    let spend = |cb: usize, tweak: u64| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000 - tweak),
+        ]);
     // `conflicted` loses its input to `other`. `dropped` is reorged out and
     // spends a coin nobody else takes, so the mempool can hold it again.
     let conflicted = spend(0, 0);
@@ -1622,7 +1751,11 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "never seen: {path}");
+            assert_eq!(
+                (st, body.as_str()),
+                (404, "Transaction not found"),
+                "never seen: {path}"
+            );
         }
     }
 
@@ -1658,7 +1791,6 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     assert_eq!(st, 404, "asof never answers for a txid the store never saw");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A 102 block chain with the listener and a mempool, and `spend_tx` coins.
@@ -1671,14 +1803,7 @@ async fn reorg_pad(
 ) {
     let (dir, q) = temp_query(label);
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1700,7 +1825,7 @@ async fn reorg_pad(
 #[tokio::test(flavor = "current_thread")]
 async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
+    let (_dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
     let spend = spend_tx(&pad, 0);
     let spend_id = spend.compute_txid().to_byte_array();
     pad.connect(vec![stored_spend(&spend, pad.cbs[0])]);
@@ -1754,38 +1879,18 @@ async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-output spend of coinbase `cb`.
 fn spend_tx(pad: &HttpPad, cb: usize) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-        ],
-    }
+    
+    
+    tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000),
+        ])
 }
 
 /// `tx` stored by a block with a witness, as a copy of it that the mempool
@@ -1830,10 +1935,14 @@ fn forget_tip(pad: &mut HttpPad) {
 }
 
 fn app_state(pad: &HttpPad) -> AppState {
+    app_state_for(Arc::clone(&pad.q), Some(Arc::clone(&pad.hub)))
+}
+
+fn app_state_for(query: Arc<Query>, mempool: Option<Arc<rbitcoin_net::MempoolHub>>) -> AppState {
     AppState {
-        query: Arc::clone(&pad.q),
+        query,
         network: Network::Regtest,
-        mempool: Some(Arc::clone(&pad.hub)),
+        mempool,
         max_body: 1 << 20,
         sh_join: Arc::new(Mutex::new(JoinCache::default())),
         join_header_trusted: false,
@@ -1854,7 +1963,7 @@ fn app_state(pad: &HttpPad) -> AppState {
 #[tokio::test(flavor = "current_thread")]
 async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     use bitcoin::consensus::encode::serialize_hex;
-    let (dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_with_witness(&tx, pad.cbs[0], vec![0xdd; 100])]);
@@ -1900,7 +2009,6 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// While a connect, disconnect or reorg holds the pool (`template_hold`, odd
@@ -1910,7 +2018,7 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
 /// that return the transaction answer 404 and `/status` `confirmed: false`.
 #[tokio::test(flavor = "current_thread")]
 async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
@@ -1930,12 +2038,11 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");
         } else {
-            assert_eq!((st, body.as_str()), (404, "Not Found"), "{path}");
+            assert_eq!((st, body.as_str()), (404, "Transaction not found"), "{path}");
         }
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// In the same window the disconnected spend of a coin is neither confirmed
@@ -1943,7 +2050,7 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
 /// instead of calling the coin unspent, and answer once the pool settles.
 #[tokio::test(flavor = "current_thread")]
 async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
     let tx = spend_tx(&pad, 0);
     use bitcoin::hashes::Hash;
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -1978,7 +2085,6 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
     assert_eq!(slot["status"]["confirmed"], false, "{body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read at a named block (`?asof=`) answers from that block and never meets
@@ -1986,7 +2092,7 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
 #[tokio::test(flavor = "current_thread")]
 async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
     use bitcoin::hashes::Hash;
-    let (dir, pad, handle) = reorg_pad("asof-hold").await;
+    let (_dir, pad, handle) = reorg_pad("asof-hold").await;
     let asof = block_hash_hex(&pad.hashes[pad.hashes.len() - 1]);
     let sh = hex_encode(script_hash(&[0x51]));
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -2009,7 +2115,6 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
         );
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `/utxo` read that arrives while a connect holds the pool waits, then
@@ -2019,7 +2124,7 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
+    let (_dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
     let tx = spend_tx(&pad, 0);
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
     let path = format!("/scripthash/{}/utxo", hex_encode(script_hash(&[0x51])));
@@ -2050,7 +2155,6 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A block connected after the view was pinned spends the coin above the
@@ -2061,7 +2165,7 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
 async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     use bitcoin::hashes::Hash;
     use rbitcoin_esplora::handlers::write_outspends;
-    let (dir, pad, handle) = reorg_pad("outspend-after-pin").await;
+    let (_dir, pad, handle) = reorg_pad("outspend-after-pin").await;
     let tx = spend_tx(&pad, 0);
     let cb = pad.cbs[0];
     let settle0 = pad.hub.pool_settle_gen();
@@ -2096,7 +2200,6 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     assert_eq!(err.to_string(), "chain view moved", "{err}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `tx_status` reads the status on the view it pinned and asks the mempool
@@ -2105,7 +2208,7 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
 /// mempool lacks, and a 503 when the pool moved since the request began.
 #[tokio::test(flavor = "current_thread")]
 async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("status-mid-request").await;
+    let (_dir, mut pad, handle) = reorg_pad("status-mid-request").await;
     let st = app_state(&pad);
     let ran = std::cell::Cell::new(0u32);
     let id = |tx: &bitcoin::Transaction| {
@@ -2162,7 +2265,6 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
 
     assert_eq!(ran.get(), 3, "every gap ran");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs`, `/scripthashes/txs`, and their `/summary` variants
@@ -2173,22 +2275,15 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "current_thread")]
 async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    use bitcoin::{Amount, ScriptBuf};
 
     let (dir, q) = temp_query("bulk-pin-view");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q: Arc::clone(&q),
         hub: Arc::clone(&hub),
@@ -2240,23 +2335,7 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     pad.connect(vec![fan_tx, tx_a1, tx_b1]);
     let hash1 = pad.hashes[1];
 
-    let mp_pay = |vout: u32, spk: &ScriptBuf| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(fan_txid),
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(4_998_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let mp_pay = |vout: u32, spk: &ScriptBuf| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), vout)], vec![tx_out(4_998_000, spk.clone())]);
     let tx_m = mp_pay(0, &spk_a);
     let id_m = tx_m.compute_txid().to_string();
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m).as_bytes()).await;
@@ -2654,5 +2733,893 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     assert!(!rows.iter().any(|r| r["txid"] == id_a4c || r["txid"] == id_b4c));
 
     handle.shutdown().await;
+}
+
+/// Contract with mempool/electrs e55bd2a (Blockstream/electrs a5e1bd6 the
+/// same): a `/mempool/recent` row's `value` is the sum of the tx's prevout
+/// values (`src/new_index/mempool.rs:529`,
+/// `prevouts.values().map(|prevout| prevout.value.to_sat()).sum()`), so it
+/// is the outputs plus the fee.
+#[tokio::test(flavor = "current_thread")]
+async fn mempool_recent_value_is_the_input_sum() {
+    
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    
+    use bitcoin::ScriptBuf;
+
+    let (dir, q) = temp_query("mempool-recent-value");
+    let q = Arc::new(q);
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    for _ in 0..102u32 {
+        pad.connect(Vec::new());
+    }
+    let tx = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            op_true_out(30_0000_0000),
+            tx_out(20_0000_0000 - 3_000, ScriptBuf::from_bytes(vec![0x52])),
+        ]);
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    let (st, body) = http_get(pad.addr, "/mempool/recent").await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["txid"], tx.compute_txid().to_string(), "{body}");
+    assert_eq!(rows[0]["fee"], 3_000, "{body}");
+    assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
+    handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A regtest [`rbitcoin_net::ChainHub`] whose blocks connect through
+/// `connect_at` with a maintained pool, served over HTTP and one Electrum
+/// session. Block 102 holds `fund`, which pays `FUNDED_SCRIPT`; the pool
+/// holds `pooled`. [`ChainPad::spend_block`] is the next block, spending
+/// `fund:0` without the pool ever seeing that spend.
+#[cfg(debug_assertions)]
+struct ChainPad {
+    dir: rbitcoin_query::testutil::TempDir,
+    chain: Arc<rbitcoin_net::ChainHub>,
+    mp: Arc<rbitcoin_net::MempoolHub>,
+    addr: SocketAddr,
+    handle: rbitcoin_esplora::server::EsploraHandle,
+    electrum: tokio::io::BufReader<tokio::io::DuplexStream>,
+    /// The session ends when its tip channel closes.
+    _electrum_tips: tokio::sync::broadcast::Sender<rbitcoin_electrum::server::TipNotify>,
+    fund: bitcoin::Transaction,
+    pooled: bitcoin::Transaction,
+}
+
+/// Anyone can spend it (`OP_2`), and no coinbase of the pad pays it.
+#[cfg(debug_assertions)]
+const FUNDED_SCRIPT: [u8; 1] = [0x52];
+
+#[cfg(debug_assertions)]
+fn op_true_spend(prev: bitcoin::OutPoint, value: u64, script: &[u8]) -> bitcoin::Transaction {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: prev,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(value),
+            script_pubkey: ScriptBuf::from_bytes(script.to_vec()),
+        }],
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ChainPad {
+    async fn open(label: &str) -> Self {
+        let label = label.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::mine_pad(&label));
+        });
+        let (dir, chain, mp, fund, pooled) = rx.await.expect("the pad is mined");
+        let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+        let handle = run_esplora(cfg, Arc::clone(&chain.query), Some(Arc::clone(&mp)))
+            .await
+            .expect("listen");
+        let params = rbitcoin_consensus::ChainParams::regtest();
+        let ecfg = rbitcoin_electrum::server::ElectrumConfig::for_params(
+            "127.0.0.1:0".parse().unwrap(),
+            &params,
+        );
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (tip_tx, tip_rx) = tokio::sync::broadcast::channel(4);
+        tokio::spawn(rbitcoin_electrum::server::handle_client(
+            server,
+            "127.0.0.1:9".parse().unwrap(),
+            Arc::clone(&chain.query),
+            Arc::new(ecfg),
+            Arc::new(params),
+            tip_rx,
+            Some(Arc::clone(&mp)),
+            rbitcoin_electrum::server::ElectrumStop::new(false),
+        ));
+        Self {
+            dir,
+            addr: handle.local_addr,
+            handle,
+            chain,
+            mp,
+            electrum: tokio::io::BufReader::new(client),
+            _electrum_tips: tip_tx,
+            fund,
+            pooled,
+        }
+    }
+
+    /// On a plain thread: block connects run on `tip-accept`, and no runtime
+    /// thread may wait for that.
+    #[allow(clippy::type_complexity)] // the fixture parts, sent once to `open` over a channel
+    fn mine_pad(
+        label: &str,
+    ) -> (
+        rbitcoin_query::testutil::TempDir,
+        Arc<rbitcoin_net::ChainHub>,
+        Arc<rbitcoin_net::MempoolHub>,
+        bitcoin::Transaction,
+        bitcoin::Transaction,
+    ) {
+        let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+        let chain = chain.into_arc();
+        chain.ensure_genesis().unwrap();
+        let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mp"), Arc::clone(&chain.query))
+            .unwrap();
+        assert!(chain.attach_mempool(Arc::clone(&mp)).is_ok());
+        let gen = chain.tip_hash().unwrap();
+        let now = chain.clock.now_secs() as u32;
+        chain
+            .accept_block(rbitcoin_consensus::mine_empty_regtest(gen, now, 1))
+            .unwrap();
+        chain.confirm_empty_regtest(100).unwrap();
+        assert!(mp.pool_maintained(), "blocks strip the pool");
+        let coinbase = |h: u32| bitcoin::OutPoint {
+            txid: chain
+                .query
+                .reconstruct_block_at_height(Height(h))
+                .unwrap()
+                .txdata[0]
+                .compute_txid(),
+            vout: 0,
+        };
+        let fund = op_true_spend(coinbase(1), 49_9999_0000, &FUNDED_SCRIPT);
+        let block = Self::next_block(&chain, vec![fund.clone()]);
+        chain.accept_block(block).unwrap();
+        let pooled = op_true_spend(coinbase(2), 49_9999_0000, &[0x51]);
+        mp.admit(&pooled).expect("a mature coinbase spend");
+        (dir, chain, mp, fund, pooled)
+    }
+
+    fn next_block(chain: &rbitcoin_net::ChainHub, txs: Vec<bitcoin::Transaction>) -> bitcoin::Block {
+        let prev = chain.tip_hash().unwrap();
+        let time = chain.tip_header().unwrap().time.saturating_add(1);
+        let height = chain.tip_height().unwrap().saturating_add(1);
+        rbitcoin_consensus::mine_regtest_paying(
+            prev,
+            time,
+            height,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            txs,
+        )
+    }
+
+    /// The next block: it spends `fund:0` and returns the spend.
+    fn spend_block(&self) -> (bitcoin::Block, bitcoin::Transaction) {
+        let prev = bitcoin::OutPoint {
+            txid: self.fund.compute_txid(),
+            vout: 0,
+        };
+        let spend = op_true_spend(prev, 49_9998_0000, &[0x51]);
+        (Self::next_block(&self.chain, vec![spend.clone()]), spend)
+    }
+
+    /// Connect `block` on another thread with the latch armed at `at`, and
+    /// return once the connect is parked there.
+    fn connect_parked(&self, block: bitcoin::Block, at: rbitcoin_net::chain::ParkAt) -> Parked {
+        let chain = Arc::clone(&self.chain);
+        self.park(at, move || {
+            chain.accept_block(block).expect("the block connects");
+        })
+    }
+
+    /// Run `step` on another thread with the latch armed at `at`, and return
+    /// once it is parked there.
+    fn park(&self, at: rbitcoin_net::chain::ParkAt, step: impl FnOnce() + Send + 'static) -> Parked {
+        self.chain.test_park.arm(at);
+        let parked = Parked {
+            chain: Arc::clone(&self.chain),
+            join: Some(std::thread::spawn(step)),
+        };
+        assert!(
+            self.chain.test_park.wait_parked(Duration::from_secs(10)),
+            "the step did not reach {at:?}"
+        );
+        parked
+    }
+
+    fn funded_sh(&self) -> String {
+        hex_encode(script_hash(&FUNDED_SCRIPT))
+    }
+
+    async fn electrum_call(&mut self, id: u32, method: &str, params: Value) -> Value {
+        use tokio::io::AsyncBufReadExt;
+        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        self.electrum
+            .get_mut()
+            .write_all(line.as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(10), self.electrum.read_line(&mut reply))
+            .await
+            .expect("an Electrum reply")
+            .unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    /// The directory goes last: the chain and the pool still hold files
+    /// in it until they drop.
+    async fn close(self) {
+        let ChainPad {
+            dir,
+            chain,
+            mp,
+            handle,
+            electrum,
+            _electrum_tips,
+            ..
+        } = self;
+        handle.shutdown().await;
+        drop((electrum, _electrum_tips, chain, mp));
+        drop(dir);
+    }
+}
+
+/// A connect or disconnect parked on the latch. Dropping it, also when an
+/// assertion fails while it is parked, lets the step go on, so a failing
+/// test never leaves a chain thread parked.
+#[cfg(debug_assertions)]
+struct Parked {
+    chain: Arc<rbitcoin_net::ChainHub>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(debug_assertions)]
+impl Parked {
+    /// Let the step go on and wait for it to finish.
+    fn release(mut self) {
+        self.chain.test_park.release();
+        if let Some(join) = self.join.take() {
+            join.join().expect("the parked step finishes");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Parked {
+    /// Let the step go on and wait for it, so a failed assertion never
+    /// removes the fixture under a running connect. The step's own result
+    /// is dropped: the test is already failing.
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            self.chain.test_park.release();
+            let _ = join.join();
+        }
+    }
+}
+
+/// While a block is still being validated, nothing a coin read joins has
+/// moved: the store serves the old tip and the pool is not stripped. Funded
+/// script stats, its UTXO list, an unspent outspend, a pooled tx and the
+/// Electrum balance and listunspent answer that state, even with the
+/// settle wait at zero, instead of 503 "chain view moved" for the whole
+/// connect.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coin_reads_answer_the_old_tip_while_a_block_validates() {
+    let mut pad = ChainPad::open("settle-validate").await;
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let (block, _) = pad.spend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let pooled = display_txid(pad.pooled.compute_txid());
+    let sh = pad.funded_sh();
+    let connect = pad.connect_parked(block, rbitcoin_net::chain::ParkAt::ConnectBeforeWrite);
+
+    // Every answer first, so a failure names each read that did not answer.
+    let mut wrong = Vec::new();
+    let (st, body) = http_get(pad.addr, "/blocks/tip/height").await;
+    if (st, body.as_str()) != (200, "102") {
+        wrong.push(format!("tip height: {st} {body}"));
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}")).await;
+    let stats: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if st != 200
+        || stats["chain_stats"]["funded_txo_count"] != 1
+        || stats["chain_stats"]["spent_txo_count"] != 0
+    {
+        wrong.push(format!("/scripthash stats: {st} {body}"));
+    }
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    let utxo: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if st != 200 || utxo.as_array().map(Vec::len) != Some(1) || utxo[0]["txid"] != fund {
+        wrong.push(format!("/scripthash utxo: {st} {body}"));
+    }
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    if (st, body.as_str()) != (200, r#"{"spent":false}"#) {
+        wrong.push(format!("/outspend: {st} {body}"));
+    }
+    let (st, body) = http_get(pad.addr, &format!("/tx/{pooled}/status")).await;
+    if (st, body.as_str()) != (200, r#"{"confirmed":false}"#) {
+        wrong.push(format!("pooled /status: {st} {body}"));
+    }
+    let esh = rbitcoin_electrum::server::electrum_scripthash_hex(&FUNDED_SCRIPT);
+    let bal = pad
+        .electrum_call(1, "blockchain.scripthash.get_balance", json!([esh]))
+        .await;
+    if bal["result"]["confirmed"] != 49_9999_0000u64 {
+        wrong.push(format!("electrum get_balance: {bal}"));
+    }
+    let unspent = pad
+        .electrum_call(2, "blockchain.scripthash.listunspent", json!([esh]))
+        .await;
+    if unspent["result"][0]["tx_hash"] != fund || unspent["result"][0]["height"] != 102 {
+        wrong.push(format!("electrum listunspent: {unspent}"));
+    }
+    assert!(wrong.is_empty(), "reads during validation:\n{}", wrong.join("\n"));
+
+    connect.release();
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    assert_eq!(slot["status"]["block_height"], 103, "{body}");
+    pad.close().await;
+}
+
+/// A settle refusal is transient, so the 503 tells the client when to ask
+/// again (`Retry-After`, RFC 9110 10.2.3) instead of leaving it to guess.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settle_refusal_says_when_to_retry() {
+    let (_dir, pad, handle) = reorg_pad("settle-retry-after").await;
+    let sh = hex_encode(script_hash(&[0x51]));
+    pad.hub.set_settle_wait_max(Duration::ZERO);
+    let hold = pad.hub.template_hold();
+    let (st, raw, body) = http_get_raw(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    drop(hold);
+    assert_eq!((st, body.as_str()), (503, "chain view moved"));
+    assert_eq!(header_value(&raw, "retry-after").as_deref(), Some("1"), "{raw}");
+    handle.shutdown().await;
+}
+
+/// A pool compaction renumbers the slots each pooled tx's row sits in, and a
+/// later strip marks the confirmed tx's slot DEAD on disk. After a restart a
+/// pooled spender is still there: outspend names it rather than
+/// `{"spent":false}`, and `/utxo` lists its output once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{OutPoint, Transaction};
+    let (dir, mut pad, handle) = reorg_pad("compact-restart").await;
+    for _ in 0..4 {
+        pad.connect(Vec::new());
+    }
+    // Slots follow admission: `first` holds slot 0 and confirms before the
+    // compaction, so every survivor moves.
+    let first = spend_tx(&pad, 0);
+    let moved = spend_tx(&pad, 1);
+    let parent = spend_tx(&pad, 2);
+    let child = tx_v2(vec![tx_in_out_rbf(OutPoint::new(parent.compute_txid(), 0))], vec![op_true_out(20_0000_0000 - 2_000)]);
+    let last = spend_tx(&pad, 3);
+    for tx in [&first, &moved, &parent, &child, &last] {
+        pad.hub.admit(tx).expect("admit");
+    }
+    let strip = |pad: &mut HttpPad, tx: &Transaction, cb: usize| {
+        pad.connect(vec![stored_spend(tx, pad.cbs[cb])]);
+        let spent: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(pad.hub.remove_for_block_spent(&[tx.compute_txid()], &spent), 1);
+    };
+    strip(&mut pad, &first, 0);
+    pad.hub.compact().unwrap();
+    let stats = pad.hub.lock_read().compact_stats();
+    assert_eq!((stats.runs, stats.rebuilds), (1, 0), "renumbered in place");
+    strip(&mut pad, &moved, 1);
+    pad.hub.flush().unwrap();
+
+    // Restart: a new pool over the same files, a new listener.
+    handle.shutdown().await;
+    let q = Arc::clone(&pad.q);
+    pad.hub = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&q)).unwrap();
+    pad.hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, q, Some(Arc::clone(&pad.hub)))
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+    assert_eq!(pad.hub.live_count(), 3);
+
+    let txid = |tx: &Transaction| display_txid(tx.compute_txid());
+    let cb2 = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[2]));
+    for (coin, spender) in [(cb2, &parent), (txid(&parent), &child)] {
+        let (st, body) = http_get(addr, &format!("/tx/{coin}/outspend/0")).await;
+        assert_eq!(st, 200, "{coin}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["spent"], true, "{coin}: {body}");
+        assert_eq!(v["txid"], txid(spender), "{coin}: {body}");
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let listed = |tx: &Transaction, vout: u32| {
+        rows.iter()
+            .filter(|r| r["txid"] == txid(tx) && r["vout"] == vout)
+            .count()
+    };
+    assert_eq!(listed(&child, 0), 1, "{body}");
+    assert_eq!(listed(&parent, 1), 1, "{body}");
+    assert_eq!(listed(&parent, 0), 0, "spent in the pool: {body}");
+
+    handle.shutdown().await;
+}
+
+#[cfg(debug_assertions)]
+impl ChainPad {
+    /// `fund:0` spent to `FUNDED_SCRIPT` again, admitted to the pool, and
+    /// the next block confirming it.
+    fn pooled_respend_block(&self) -> (bitcoin::Block, bitcoin::Transaction) {
+        let prev = bitcoin::OutPoint {
+            txid: self.fund.compute_txid(),
+            vout: 0,
+        };
+        let spend = op_true_spend(prev, 49_9998_0000, &FUNDED_SCRIPT);
+        self.mp.admit(&spend).expect("the spend enters the pool");
+        (Self::next_block(&self.chain, vec![spend.clone()]), spend)
+    }
+}
+
+/// Between the tip move and the end of the pool strip the store is at the
+/// new tip while the pool still holds the block's transactions. No read
+/// answers from that mix: no `{"spent":false}` for the coin the block spent,
+/// no 404 for the transaction it confirmed, and no output listed twice
+/// (confirmed and pooled) in `/utxo`. Guarded reads refuse with
+/// `Retry-After` past the wait bound.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_false_unspent_between_the_tip_move_and_the_strip() {
+    reads_between_the_tip_move_and_the_strip(
+        "settle-strip-window",
+        rbitcoin_net::chain::ParkAt::ConnectBeforeStrip,
+    )
+    .await;
+}
+
+/// The same reads parked directly after the confirm commit that moved the
+/// tip, before the connect's own `open()` ahead of the strip. Only the
+/// tip-move hook inside the commit has opened the window here, so this pins
+/// that it fires: without it a fresh read joins the new tip with the
+/// unstripped pool.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_false_unspent_right_after_the_tip_move() {
+    reads_between_the_tip_move_and_the_strip(
+        "settle-after-tip-move",
+        rbitcoin_net::chain::ParkAt::ConnectAfterTipMove,
+    )
+    .await;
+}
+
+#[cfg(debug_assertions)]
+async fn reads_between_the_tip_move_and_the_strip(label: &str, at: rbitcoin_net::chain::ParkAt) {
+    let mut pad = ChainPad::open(label).await;
+    let (block, spend) = pad.pooled_respend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let connect = pad.connect_parked(block, at);
+    assert_eq!(pad.chain.tip_height(), Some(103), "the tip moved");
+    assert!(pad.mp.contains(&spend.compute_txid()), "the pool is not stripped");
+
+    // The block's spend is confirmed at the new tip, so the outspend may
+    // answer it. It must never say unspent.
+    for path in [
+        format!("/tx/{fund}/outspend/0"),
+        format!("/tx/{fund}/outspends"),
+    ] {
+        let (st, body) = http_get(pad.addr, &path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let slot = if v.is_array() { &v[0] } else { &v };
+        assert_eq!(slot["spent"], true, "{path}: {body}");
+        assert_eq!(slot["txid"], spent_by, "{path}: {body}");
+        assert_eq!(slot["status"]["confirmed"], true, "{path}: {body}");
+        assert_eq!(slot["status"]["block_height"], 103, "{path}: {body}");
+    }
+    // Listing the funded script would join the new tip's coin with the
+    // pooled copy of its transaction.
+    for path in [format!("/scripthash/{sh}/utxo"), format!("/scripthash/{sh}")] {
+        let (st, raw, body) = http_get_raw(pad.addr, &path).await;
+        assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+        assert_eq!(header_value(&raw, "retry-after").as_deref(), Some("1"), "{path}");
+    }
+    let (st, body) = http_get(pad.addr, &format!("/tx/{spent_by}/status")).await;
+    assert_eq!(st, 200, "the confirming tx is never 404: {body}");
+    let status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["confirmed"], true, "{body}");
+    let esh = rbitcoin_electrum::server::electrum_scripthash_hex(&FUNDED_SCRIPT);
+    for (id, method) in [
+        (1, "blockchain.scripthash.get_balance"),
+        (2, "blockchain.scripthash.listunspent"),
+    ] {
+        let r = pad.electrum_call(id, method, json!([esh])).await;
+        assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");
+    }
+    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
+
+    connect.release();
+    pad.close().await;
+}
+
+/// The straddle the window exists for: an outspend read pins the old tip,
+/// then a whole connect runs (tip move, strip) before the read looks at the
+/// pool. The coin's spend is above the pinned view and has left the pool,
+/// so the joined answer would be `{"spent":false}`. The settle generation
+/// moved across the read, so it is a 503 instead.
+#[cfg(all(unix, debug_assertions))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outspend_read_straddling_a_connect_is_refused_not_unspent() {
+    let pad = ChainPad::open("settle-straddle").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let chain = Arc::clone(&pad.chain);
+    let _hook = rbitcoin_esplora::internal::set_outspends_pin_hook_for_test(
+        &pad.chain.query,
+        Box::new(move || {
+            std::thread::spawn(move || chain.accept_block(block).expect("connects"))
+                .join()
+                .unwrap();
+        }),
+    );
+    let outpoint = format!("{}:0", display_txid(pad.fund.compute_txid()));
+    let st = app_state_for(Arc::clone(&pad.chain.query), Some(Arc::clone(&pad.mp)));
+    let resp = rbitcoin_esplora::internal::post_outspends_by_outpoint(
+        State(st),
+        Bytes::from(json!([outpoint]).to_string()),
+    )
+    .await;
+    assert_eq!(resp.status(), 503);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"chain view moved");
+    assert_eq!(pad.chain.tip_height(), Some(103), "the connect ran");
+    assert!(!pad.mp.contains(&spend.compute_txid()), "and stripped");
+    pad.close().await;
+}
+
+/// A disconnect keeps the whole hold: until the disconnected block's
+/// transactions are back in the pool, the coin they spent must not read
+/// unspent. Guarded reads refuse; once they are back the spend shows as
+/// unconfirmed.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coin_reads_refuse_until_a_disconnect_reaccepts() {
+    let mut pad = ChainPad::open("settle-disconnect").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let chain = Arc::clone(&pad.chain);
+    std::thread::spawn(move || chain.accept_block(block).expect("connects"))
+        .join()
+        .unwrap();
+    let fund = display_txid(pad.fund.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let chain = Arc::clone(&pad.chain);
+    let disconnect = pad.park(
+        rbitcoin_net::chain::ParkAt::DisconnectBeforeReaccept,
+        move || {
+            chain.disconnect_to(102).expect("disconnects");
+        },
+    );
+    assert!(!pad.mp.contains(&spend.compute_txid()), "not back yet");
+    for path in [
+        format!("/tx/{fund}/outspend/0"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/scripthash/{sh}"),
+        format!("/tx/{}", display_txid(spend.compute_txid())),
+    ] {
+        let (st, raw, body) = http_get_raw(pad.addr, &path).await;
+        assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+        assert_eq!(header_value(&raw, "retry-after").as_deref(), Some("1"), "{path}");
+    }
+    let esh = rbitcoin_electrum::server::electrum_scripthash_hex(&FUNDED_SCRIPT);
+    for (id, method) in [
+        (1, "blockchain.scripthash.get_balance"),
+        (2, "blockchain.scripthash.listunspent"),
+    ] {
+        let r = pad.electrum_call(id, method, json!([esh])).await;
+        assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");
+    }
+    disconnect.release();
+    assert!(pad.mp.contains(&spend.compute_txid()), "back in the pool");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    assert_eq!(slot["status"]["confirmed"], false, "{body}");
+    pad.close().await;
+}
+
+/// A read that arrives between the tip move and the strip waits for the
+/// strip and answers the stripped state: the coin listed once, and
+/// `mempool_stats` not counting the just-confirmed transaction again.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_in_the_strip_window_waits_for_the_stripped_pool() {
+    let pad = ChainPad::open("settle-strip-wait").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    let connect = pad.connect_parked(block, rbitcoin_net::chain::ParkAt::ConnectBeforeStrip);
+    pad.mp.set_settle_wait_max(Duration::from_secs(30));
+    let addr = pad.addr;
+    let utxo_path = format!("/scripthash/{sh}/utxo");
+    let read = tokio::spawn(async move { http_get(addr, &utxo_path).await });
+    let t0 = Instant::now();
+    while pad.mp.settle_waiters() == 0 {
+        assert!(
+            !read.is_finished() && t0.elapsed() < Duration::from_secs(10),
+            "the read did not park in its settle wait"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    connect.release();
+    let (st, body) = read.await.unwrap();
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    let rows = utxo.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one coin, listed once: {body}");
+    assert_eq!(rows[0]["txid"], spent_by, "{body}");
+    assert_eq!(rows[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}")).await;
+    assert_eq!(st, 200, "{body}");
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 2, "{body}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 1, "{body}");
+    assert_eq!(stats["mempool_stats"]["tx_count"], 0, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    assert_eq!(slot["status"]["confirmed"], true, "{body}");
+    pad.close().await;
+}
+
+/// Once the pool is stripped the connect has nothing a coin read could
+/// join wrongly, so the fee history it records next does not hold reads:
+/// parked right before it, with the settle wait at zero, `/utxo` and the
+/// outspend answer the new tip.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_answer_while_the_connect_records_fee_history() {
+    let pad = ChainPad::open("settle-fee-history").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let connect = pad.connect_parked(
+        block,
+        rbitcoin_net::chain::ParkAt::ConnectBeforeFeeHistory,
+    );
+    assert!(!pad.mp.contains(&spend.compute_txid()), "the pool is stripped");
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    let rows = utxo.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one coin, listed once: {body}");
+    assert_eq!(rows[0]["txid"], spent_by, "{body}");
+    assert_eq!(rows[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    connect.release();
+    pad.close().await;
+}
+
+/// A batch confirm (`confirm_write`) closes its window once the pool strip
+/// is done, so the fee history it records next does not hold reads either.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_answer_while_a_batch_confirm_records_fee_history() {
+    let pad = ChainPad::open("settle-batch-fee-history").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let chain = Arc::clone(&pad.chain);
+    let confirm = pad.park(
+        rbitcoin_net::chain::ParkAt::ConfirmBeforeFeeHistory,
+        move || {
+            let height = Height(chain.tip_height().unwrap() + 1);
+            let loaded = chain
+                .confirm_wire_load_phase(&[(height, block)])
+                .expect("load")
+                .expect("contiguous");
+            let scripted =
+                rbitcoin_query::confirm_scripts_phase(loaded.batch).expect("scripts");
+            chain.confirm_write(scripted.batch).expect("write");
+        },
+    );
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    let rows = utxo.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one coin, listed once: {body}");
+    assert_eq!(rows[0]["txid"], spent_by, "{body}");
+    assert_eq!(rows[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    assert!(!pad.mp.contains(&spend.compute_txid()), "the pool is stripped");
+    confirm.release();
+    pad.close().await;
+}
+
+/// A branch that only extends the tip has nothing to disconnect, so its
+/// blocks connect like single ones: while a block is still checked, coin
+/// reads answer the old tip instead of waiting for the whole branch.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_that_only_extends_the_tip_does_not_hold_reads_while_it_validates() {
+    let pad = ChainPad::open("settle-branch-extend").await;
+    let (block, _spend) = pad.spend_block();
+    let fund = display_txid(pad.fund.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    let chain = Arc::clone(&pad.chain);
+    let connect = pad.park(rbitcoin_net::chain::ParkAt::ConnectBeforeWrite, move || {
+        chain
+            .accept_branch(&[Arc::new(block)])
+            .expect("the branch connects");
+    });
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(&fund), "the old tip's coin: {body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"spent":false}"#));
+    connect.release();
+    assert_eq!(pad.chain.tip_height(), Some(103), "the branch connected");
+    pad.close().await;
+}
+
+/// A block that fails validation never moves the tip, so it does not stop
+/// at the step that follows a tip move: the connect returns its error.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_block_does_not_stop_after_a_tip_move() {
+    use bitcoin::hashes::Hash;
+    let pad = ChainPad::open("settle-rejected-no-tip-move").await;
+    let missing = bitcoin::OutPoint {
+        txid: bitcoin::Txid::from_byte_array([0x5a; 32]),
+        vout: 0,
+    };
+    let block = ChainPad::next_block(
+        &pad.chain,
+        vec![op_true_spend(missing, 1_0000, &[0x51])],
+    );
+    pad.chain
+        .test_park
+        .arm(rbitcoin_net::chain::ParkAt::ConnectAfterTipMove);
+    let chain = Arc::clone(&pad.chain);
+    let connect = std::thread::spawn(move || chain.accept_block(block));
+    let t0 = Instant::now();
+    while !connect.is_finished() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let returned = connect.is_finished();
+    pad.chain.test_park.release();
+    let result = connect.join().expect("the connect thread");
+    assert!(returned, "the rejected block stopped after a tip move it never made");
+    assert!(result.is_err(), "the block spends a missing coin: {result:?}");
+    assert_eq!(pad.chain.tip_height(), Some(102), "the tip did not move");
+    pad.close().await;
+}
+
+/// A branch block that fails after its tip move leaves the branch to undo
+/// it. Reads stay held from that tip move until the restore has put the
+/// pool back, so no read joins the moved tip with the unstripped pool.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_block_failing_after_its_tip_move_keeps_reads_held_for_the_restore() {
+    let pad = ChainPad::open("settle-branch-fault").await;
+    let (block, _spend) = pad.pooled_respend_block();
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    pad.chain.test_park.fail_next_after_tip_move();
+    let chain = Arc::clone(&pad.chain);
+    let connect = pad.park(rbitcoin_net::chain::ParkAt::BranchBeforeRestore, move || {
+        let err = chain
+            .accept_branch(&[Arc::new(block)])
+            .expect_err("the injected fault");
+        assert!(err.is_local_fault(), "{err}");
+    });
+    let (st, raw, body) = http_get_raw(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!((st, body.as_str()), (503, "chain view moved"), "{raw}");
+    connect.release();
+    assert_eq!(pad.chain.tip_height(), Some(102), "the restore put the old tip back");
+    pad.close().await;
+}
+
+/// A batch strip that cannot read a confirmed block back still leaves no
+/// confirmed or conflicting transaction in the pool when it lets reads go
+/// on: the pool is checked against the chain instead.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strip_that_cannot_read_its_block_still_clears_the_pool() {
+    let pad = ChainPad::open("settle-strip-read-fault").await;
+    let (block, spend) = pad.pooled_respend_block();
+    let block_hash = bitcoin::hashes::Hash::to_byte_array(block.block_hash());
+    let fund = display_txid(pad.fund.compute_txid());
+    let spent_by = display_txid(spend.compute_txid());
+    let sh = pad.funded_sh();
+    pad.mp.set_settle_wait_max(Duration::ZERO);
+    pad.chain.test_park.fail_next_strip_read();
+    let chain = Arc::clone(&pad.chain);
+    let confirm = pad.park(
+        rbitcoin_net::chain::ParkAt::ConfirmBeforeFeeHistory,
+        move || {
+            let height = Height(chain.tip_height().unwrap() + 1);
+            let loaded = chain
+                .confirm_wire_load_phase(&[(height, block)])
+                .expect("load")
+                .expect("contiguous");
+            let scripted =
+                rbitcoin_query::confirm_scripts_phase(loaded.batch).expect("scripts");
+            chain.confirm_write(scripted.batch).expect("write");
+        },
+    );
+    assert!(!pad.mp.contains(&spend.compute_txid()), "the confirmed tx left the pool");
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let utxo: Value = serde_json::from_str(&body).unwrap();
+    let rows = utxo.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one coin, listed once: {body}");
+    assert_eq!(rows[0]["txid"], spent_by, "{body}");
+    assert_eq!(rows[0]["status"]["confirmed"], true, "{body}");
+    let (st, body) = http_get(pad.addr, &format!("/tx/{fund}/outspend/0")).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    confirm.release();
+    assert_eq!(pad.chain.test_park.strip_read_faults(), 1, "the strip read failed");
+    // Read after the release: the parked confirm holds the template mark.
+    assert_eq!(
+        pad.mp.template_prev(),
+        Some(block_hash),
+        "templates build on the batch's tip"
+    );
+    pad.close().await;
 }

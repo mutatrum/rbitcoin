@@ -4,11 +4,11 @@ mod electrum_sh_journey;
 mod json_cpu;
 mod server;
 mod silent_scan;
+mod source_cap;
 mod tweaks;
 
 /// Admit as an unattributed relay through
-/// [`rbitcoin_net::MempoolHub::accept_with_utxo`], the sync core that peer
-/// relay and orphan promotion ship.
+/// [`rbitcoin_net::MempoolHub::accept_tx_from_async`].
 pub(crate) trait Admit {
     fn admit(
         &self,
@@ -16,17 +16,24 @@ pub(crate) trait Admit {
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError>;
 }
 
-impl Admit for rbitcoin_net::MempoolHub {
+impl Admit for std::sync::Arc<rbitcoin_net::MempoolHub> {
     fn admit(
         &self,
         tx: &bitcoin::Transaction,
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
-        self.accept_with_utxo(
-            tx,
-            &self.utxo_provider(),
-            rbitcoin_net::TxOrigin::Relay(None),
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
+        let hub = std::sync::Arc::clone(self);
+        let tx = tx.clone();
+        let run = move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("admit runtime")
+                .block_on(hub.accept_tx_from_async(tx, rbitcoin_net::TxOrigin::Relay(None)))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run).join().expect("admit thread")
+        } else {
+            run()
+        }
     }
 }

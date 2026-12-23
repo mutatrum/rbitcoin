@@ -1317,7 +1317,7 @@ thread_local! {
 }
 
 /// Run the one-shot hook a test set with
-/// [`crate::testutil::set_before_class_a_seal`]. It runs on the sync thread
+/// `crate::testutil::set_before_class_a_seal`. It runs on the sync thread
 /// after the latch check at entry and before the writer count is read.
 fn run_before_seal_hook(txs: &TxTable) {
     #[cfg(debug_assertions)]
@@ -1730,6 +1730,22 @@ impl TxTable {
         layout: HeadLayout,
         opts: HeadOpenOpts,
     ) -> Result<Self, StoreError> {
+        Self::create_with_head_layout_seqsigwit_and_spend_policy(
+            dir,
+            seqsigwit_dir,
+            layout,
+            opts,
+            crate::spend_delta::Policy::DEFAULT,
+        )
+    }
+
+    pub(crate) fn create_with_head_layout_seqsigwit_and_spend_policy(
+        dir: &Path,
+        seqsigwit_dir: &Path,
+        layout: HeadLayout,
+        opts: HeadOpenOpts,
+        spend_policy: crate::spend_delta::Policy,
+    ) -> Result<Self, StoreError> {
         if seqsigwit_dir != dir {
             std::fs::create_dir_all(seqsigwit_dir).map_err(|e| StoreError::io(seqsigwit_dir, e))?;
         }
@@ -1762,7 +1778,7 @@ impl TxTable {
             rebuild_workers: workers,
             prune_seqsigwit_mode: std::sync::atomic::AtomicBool::new(false),
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
-            spend_pages: crate::spend_delta::SpendPageLog::create(dir)?,
+            spend_pages: crate::spend_delta::SpendPageLog::create_with(dir, spend_policy)?,
             class_a_sync: std::sync::Mutex::new(()),
             class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
@@ -3828,7 +3844,8 @@ impl TxTable {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn disarm_short_body_pwrite(&self) {
-        crate::io_handle::disarm_short_pwrite();
+        crate::io_handle::disarm_handle(self.body.body_write_fd());
+        crate::io_handle::disarm_handle(self.seqsigwit.body_write_fd());
     }
 
     #[allow(clippy::too_many_arguments)] // IO/session args stay unbundled

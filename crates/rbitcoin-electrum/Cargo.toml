@@ -14,15 +14,15 @@ doctest = false
 
 [features]
 # Nightly cargo-mutants only. Off for the node build.
-mutants = ["dep:mutants"]
+mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only hooks. Kept off in release builds.
+testutil = []
 
 
 [dependencies]
-# Attribute only. cargo-mutants reads it; it does not change compiled code.
-mutants = { version = "0.0.4", optional = true }
 rbitcoin-primitives = { workspace = true }
 rbitcoin-log = { workspace = true }
 rbitcoin-query = { workspace = true }
@@ -35,6 +35,11 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-electrum = { path = ".", features = ["testutil"] }
+rbitcoin-net = { workspace = true, features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -47,10 +52,6 @@ path = "tests/suite.rs"
 [[test]]
 name = "listener_limits"
 path = "tests/listener_limits.rs"
-
-[[test]]
-name = "source_cap"
-path = "tests/source_cap.rs"
 
 [lints]
 workspace = true

@@ -890,7 +890,8 @@ async fn pre_segwit_omits_witness_and_descendants() {
         op_true.clone(),
     );
     for row in mempool
-        .submit_package_rpc(&[legacy_tx, funding_tx, wit_parent, wit_child])
+        .submit_package_rpc_eval_async(vec![legacy_tx, funding_tx, wit_parent, wit_child], true)
+        .await
         .rows
     {
         row.result.expect("admit pre-segwit test tx");

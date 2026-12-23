@@ -305,18 +305,14 @@ fn raw_tx_block(ctx: &RpcContext, hash: [u8; 32]) -> Result<RawTxBlock, Value> {
     if fks.is_empty() {
         return Err(missing());
     }
-    // height_of_hash is the active chain. Confirm and disconnect do not move
-    // together, so the header now at that height may not be this one. Active
-    // only when the confirmed slot still points at this header.
-    let located = q.height_of_hash(&hash).map_err(misc)?;
-    let active = match located {
-        Some(height) => q.store().confirmed.get(height).map_err(misc)? == Some(header_fk),
-        None => false,
-    };
+    let active_view = q
+        .pin_chain_view_at(&hash)
+        .map_err(misc)?
+        .filter(|v| v.header_fk == header_fk);
     Ok(RawTxBlock {
         header_fk,
-        active,
-        height: located.filter(|_| active).map(|h| h.0),
+        active: active_view.is_some(),
+        height: active_view.map(|v| v.height.0),
         timestamp: header.timestamp,
         hash,
         fks,

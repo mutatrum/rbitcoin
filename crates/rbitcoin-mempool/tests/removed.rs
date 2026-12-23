@@ -1,7 +1,5 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{OutPoint, Transaction, Txid};
 use rbitcoin_mempool::accept::{MapUtxoProvider, PrepareOpts, SiblingEviction};
 use rbitcoin_mempool::{
     ActiveMempool, ChainTipCtx, Coin, PoolSequence, Removal, RemovalReason, RemovedRow,
@@ -28,10 +26,7 @@ fn chain_coins(n: u8) -> (Vec<OutPoint>, MapUtxoProvider) {
             vout: 0,
         };
         let coin = Coin {
-            txout: TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            txout: rbitcoin_consensus::testutil::op_true_out(100_000),
             create_height: 1,
             create_mtp: 0,
             is_coinbase: false,
@@ -44,20 +39,7 @@ fn chain_coins(n: u8) -> (Vec<OutPoint>, MapUtxoProvider) {
 }
 
 fn spend(op: OutPoint, out_value: u64) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(out_value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    rbitcoin_consensus::testutil::spend_op_true_rbf(op.txid, op.vout, out_value)
 }
 
 /// Core's `mempool_sequence` counts changes. A compact rebuilds the graph and
@@ -292,7 +274,7 @@ fn a_budget_pass_syncs_its_deaths_once() {
     mp.max_weight = 0;
     #[cfg(all(unix, debug_assertions))]
     rbitcoin_store::file::arm_fsync_dir_trace();
-    assert_eq!(mp.evict_to_budget(None).unwrap().len(), 4, "four chunks");
+    assert_eq!(mp.evict_to_budget().unwrap().len(), 4, "four chunks");
     // One mark publish and one clear each sync guard/. Four evictions that
     // each flushed would sync it eight times.
     #[cfg(all(unix, debug_assertions))]

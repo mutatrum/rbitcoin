@@ -1,4 +1,5 @@
-//! Shared vectors for P2MR (BIP 360) and OP_CHECKSHRINCS, from the reference branch of Bitcoin Core
+//! Shared vectors for P2MR (BIP 360) and leaf version 0xc2
+//! (bip-tapscript-c2), from the reference branch of Bitcoin Core
 //! (`tests/fixtures/README.md` has the commit).
 //!
 //! Each entry is one input spend, in Core's `script_assets_test.json` shape,
@@ -24,13 +25,28 @@ use rbitcoin_consensus::script::verify_input;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
-const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
+const IMPLEMENTED: &[&str] = &["P2MR", "TAPSCRIPT_C2"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect. A Core error may map to more than one of ours:
 /// Core's PUSH_SIZE covers both an oversized witness item and an oversized push.
 const ERRORS: &[(&str, &str)] = &[
     ("Invalid Schnorr signature", "tapscript CHECKSIG failed"),
+    (
+        "Invalid Schnorr signature size",
+        "tapscript CHECKSIG failed",
+    ),
+    (
+        "OP_IF/NOTIF argument must be minimal in tapscript",
+        "MINIMALIF",
+    ),
+    (
+        "OP_CHECKMULTISIG(VERIFY) is not available in tapscript",
+        "CHECKMULTISIG disabled in tapscript",
+    ),
+    ("Invalid P-521 signature hash type", "P521_SIG_HASHTYPE"),
+    ("Invalid P-521 signature size", "P521_SIG_SIZE"),
+    ("Invalid P-521 signature", "P521_SIG"),
     (
         "Invalid Taproot control block size",
         "TAPROOT_WRONG_CONTROL_SIZE",
@@ -64,8 +80,6 @@ const ERRORS: &[(&str, &str)] = &[
         "Script number overflowed or is non-minimally encoded",
         "scriptnum overflow",
     ),
-    // OP_CHECKSHRINCS (0xd2) is undefined outside tapscript.
-    ("Opcode missing or not understood", "unknown opcode 0xd2"),
     (
         "Invalid SHRINCS signature hash type",
         "SHRINCS_SIG_HASHTYPE",
@@ -73,12 +87,12 @@ const ERRORS: &[(&str, &str)] = &[
     ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
     ("Invalid SHRINCS signature", "SHRINCS_SIG"),
     (
-        "Script failed an OP_CHECKSHRINCSVERIFY operation",
-        "CHECKSHRINCSVERIFY",
-    ),
-    (
         "Too much signature validation relative to witness weight",
         "tapscript validation weight",
+    ),
+    (
+        "Script failed an OP_CHECKSIGVERIFY operation",
+        "CHECKSIGVERIFY empty",
     ),
 ];
 
@@ -100,7 +114,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "NULLDUMMY" => f.null_dummy = true,
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
-            "CHECKSHRINCS" => f.checkshrincs_active = true,
+            "TAPSCRIPT_C2" => f.tapscript_c2_active = true,
             n => panic!("unknown flag {n}"),
         }
     }
@@ -227,7 +241,7 @@ fn pq_script_assets_match_core() {
 }
 
 /// The mempool applies the drafts on every network: rbitcoin relays unknown
-/// witness versions and OP_SUCCESSx, so enforcing them only tightens what
+/// witness versions and leaf versions, so enforcing them only tightens what
 /// it admits, and on regtest, where blocks enforce them, it must. Each
 /// entry with its deployments active gets the same answer there.
 #[test]
@@ -257,13 +271,14 @@ impl PinParts for PinOnce {
 }
 
 /// A sighash that fails on a broken prevout pin is an internal error under a
-/// SHRINCS signature, as under a Schnorr one, not a hash-type reject.
+/// SHRINCS or P-521 signature, as under a Schnorr one, not a hash-type reject.
 #[test]
 fn shrincs_sighash_keeps_internal_errors() {
     let entries = entries();
     for comment in [
         "p2mr/secp: secp256k1 key, valid signature",
         "p2mr/shrincs: SHRINCS key, stateful signature",
+        "p2mr/p521: P-521 key, valid signature",
     ] {
         let entry = entries
             .iter()

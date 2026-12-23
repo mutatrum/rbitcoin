@@ -270,7 +270,7 @@ fn scripthash_head_insert_many_full_without_rehash() {
     assert!(seen >= 1);
     rbitcoin_store::io_handle::arm_fail_flush(h.file.io_handle(), 1);
     assert!(h.flush().is_err(), "flush must surface fail_flush");
-    rbitcoin_store::io_handle::disarm_pwrite(h.file.io_handle());
+    rbitcoin_store::io_handle::disarm_handle(h.file.io_handle());
     drop(h);
     let h2 = ScriptHashHead::open(&path).unwrap().expect("live head");
     let mut key = [0u8; 32];
@@ -560,13 +560,7 @@ fn cache_eviction_leaves_one_wave_in_the_ahead_image() {
             .unwrap();
         h.flush().unwrap();
         let handle = h.file.io_handle();
-        struct Disarm(rbitcoin_store::io_handle::IoHandle);
-        impl Drop for Disarm {
-            fn drop(&mut self) {
-                rbitcoin_store::io_handle::disarm_pwrite(self.0);
-            }
-        }
-        let _disarm = Disarm(handle);
+        let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
         rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
         assert!(
             h.insert_many(&batch).is_err(),

@@ -299,18 +299,21 @@ fn spend_index_off_hides_a_range_that_is_already_stored() {
     let on = q.spend_abs_offs(std::slice::from_ref(&out)).unwrap();
     assert!(on[0].is_some(), "the spend range is stored, got {on:?}");
     q.set_spend_index(false);
-    let off = q.spend_abs_offs(&[out]).unwrap();
+    let off = q.spend_abs_offs(std::slice::from_ref(&out)).unwrap();
     assert_eq!(off, vec![None]);
     let view = q.pin_chain_view().unwrap().unwrap();
-    assert!(q
-        .spends_of_retained_creates(
-            &rbitcoin_store::script_hash(&[0x51]),
-            &[(0, create_fk)],
-            1,
+    let joined = q
+        .join_known_offs(
+            &[out],
+            &off,
+            scripthash::ShJoinNeed {
+                create_identity: false,
+                spender_identity: true,
+            },
             &view,
         )
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!joined[0].spent && joined[0].spenders.is_empty());
     drop(q);
     drop(dir);
 }
@@ -320,7 +323,7 @@ fn spend_index_off_hides_a_range_that_is_already_stored() {
 #[test]
 fn connect_pin_publish_indexes_the_next_height() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("pub-next-height");
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     q.store()
         .confirmed
         .set_raw_for_test(&write, Height(0), 1)
@@ -366,7 +369,7 @@ fn connect_pin_idle_commit_wait_uses_the_timeout() {
 fn connect_pin_try_lock_stays_out_while_flush_runs() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("try-lock-running");
     q.enter_direct_index_mode_sh(false).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     q.store()
         .confirmed
         .set_raw_for_test(&write, Height(0), 1)

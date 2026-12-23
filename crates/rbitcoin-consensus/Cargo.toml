@@ -19,21 +19,24 @@ default = ["corpus"]
 # Lets script-oracle call the Core script assembler. Off for the node.
 corpus = ["dep:serde_json"]
 # Nightly cargo-mutants only. Off for the node build.
-mutants = ["dep:mutants"]
+mutants = []
+# Test-only tx/block/script builders (`testutil` module). Kept off in release builds.
+testutil = []
 
 
 [dependencies]
 rbitcoin-primitives = { workspace = true }
+# P-521 Schnorr (bip-tapscript-c2 draft): libsecp521r1, vendored C.
+rbitcoin-p521 = { workspace = true }
 arc-swap = { workspace = true }
 bitcoin = { workspace = true }
 bitcoin_hashes = { workspace = true }
 # Corpus rows are JSON. The node build leaves this feature off.
 serde_json = { workspace = true, optional = true }
-# Attribute only. cargo-mutants reads it; it does not change compiled code.
-mutants = { version = "0.0.4", optional = true }
 # Parallel script checks use in-crate `script_pool` (std threads) — no rayon.
 
 [dev-dependencies]
+rbitcoin-consensus = { path = ".", features = ["testutil"] }
 serde_json = { workspace = true }
 # Test-only zstd decode for Floresta historical block packs (not on the node graph).
 ruzstd = "0.9"

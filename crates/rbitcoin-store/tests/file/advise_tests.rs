@@ -15,14 +15,8 @@ fn shrink_hwm_persists_the_short_length_after_one_disk_full() {
     let short = f.logical_len();
     f.set_logical_len(short + 64).unwrap();
     let handle = f.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
-    let _disarm = Disarm(handle);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     f.set_logical_len(short)
         .expect("shrink retries the high-water persist");
     drop(_disarm);
@@ -48,15 +42,9 @@ fn shrink_hwm_cut_keeps_the_short_length_when_persist_never_lands() {
     let long = short + 64;
     f.set_logical_len(long).unwrap();
     let handle = f.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     // Four retries, then the persist after the cut.
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 5);
-    let disarm = Disarm(handle);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     f.set_logical_len(short)
         .expect("shrink keeps the short end when the header write never lands");
     drop(disarm);
@@ -67,7 +55,7 @@ fn shrink_hwm_cut_keeps_the_short_length_when_persist_never_lands() {
     assert_eq!(f.logical_len(), short);
     let handle = f.io_handle();
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
-    let disarm = Disarm(handle);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     let err = f
         .set_logical_len(long)
         .expect_err("extend waits until the short header is stored");
@@ -627,28 +615,6 @@ fn sync_data_only_leaves_hwm_and_pending_sync() {
     let mut got2 = [0u8; 7];
     f2.read_at(off2, &mut got2).unwrap();
     assert_eq!(&got2, more);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn arm_fail_sync_after_zero_drops_a_leftover_skip() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("rbitcoin-sync-skip-{id}"));
-    let _ = std::fs::remove_file(&path);
-    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
-    let handle = f.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
-    let _disarm = Disarm(handle);
-    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 2, 1);
-    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 0, 1);
-    let err = f.sync_data_only().unwrap_err();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
     let _ = std::fs::remove_file(&path);
 }
 

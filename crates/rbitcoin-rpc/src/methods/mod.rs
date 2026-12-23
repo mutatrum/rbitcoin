@@ -7,7 +7,7 @@ use rbitcoin_query::Query;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -307,7 +307,7 @@ pub struct RpcActive {
     /// Callers blocked on the API store-read budget. `dispatch` lists a
     /// method only after that permit is held, so this is the earlier signal.
     /// Debug builds only: tests wait on it.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub store_budget_waiters: Arc<AtomicUsize>,
 }
 
@@ -563,6 +563,17 @@ impl RpcParams {
 
     pub fn req_core_int<T: TryFrom<i64>>(&self, index: usize, name: &str) -> Result<T, Value> {
         core_json_int(self.req(index, name)?)
+    }
+
+    pub fn opt_core_int<T: TryFrom<i64>>(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Result<Option<T>, Value> {
+        self.get(index, name)
+            .filter(|v| !v.is_null())
+            .map(core_json_int)
+            .transpose()
     }
 
     pub fn opt_u64(&self, index: usize, name: &str) -> Result<Option<u64>, Value> {
@@ -1181,8 +1192,8 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "getnetworkhashps",
         "getnetworkhashps (nblocks) (height)\n\
          Estimated hashes per second from chainwork delta over the lookup \
-         window (min/max header time). nblocks<=0 uses the difficulty \
-         retarget length. See docs/rpc.md.",
+         window (min/max header time). nblocks -1 counts back to the last \
+         difficulty change. See docs/rpc.md.",
     ),
     (
         "prioritisetransaction",

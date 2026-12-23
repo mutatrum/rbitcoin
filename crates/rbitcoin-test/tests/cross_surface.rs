@@ -1,18 +1,15 @@
 //! One `run_p2p` process: Esplora broadcast is visible on RPC and Electrum.
 
-use bitcoin::absolute::LockTime;
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{Amount, OutPoint, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_electrum::electrum_scripthash_hex;
 use rbitcoin_node::{run_p2p, NodeConfig, Sv2AuthoritySecret};
 use rbitcoin_primitives::{Height, Network};
 
 use rbitcoin_query::Query;
-use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
 use rbitcoin_test::{open_mature_regtest_with_spend, TempDir, TestDatadir};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -45,133 +42,24 @@ fn ephemeral_addr() -> SocketAddr {
 
 // Kernel-assigned port. A bind-then-drop reserve races another test onto the
 // same port, and wait_listeners then talks to that other listener.
-async fn published_listener(datadir: &std::path::Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn wait_listeners(addrs: &[SocketAddr]) {
-    // Reserved ports are not published. Retry until the process accepts.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut missing = None;
-        for addr in addrs {
-            if TcpStream::connect(addr).await.is_err() {
-                missing = Some(*addr);
-                break;
-            }
-        }
-        if missing.is_none() {
-            return;
-        }
-        let addr = missing.expect("missing");
-        if Instant::now() >= deadline {
-            panic!("connect {addr} after publish");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn http_exchange(addr: SocketAddr, req: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("http connect");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, body)
-}
-
-async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("http connect");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let status = buf
-        .split(|&b| b == b'\n')
-        .next()
-        .and_then(|l| std::str::from_utf8(l).ok())
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http headers");
-    (status, buf[sep + 4..].to_vec())
-}
-
-async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
-    )
-    .await
-}
-
-/// TCP accept is not a routed response. Retry until `want` or the deadline.
-async fn http_get_status(addr: SocketAddr, path: &str, want: u16) -> (u16, String) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let got = http_get(addr, path).await;
-        if got.0 == want {
-            return got;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "GET {path} wanted {want}, last status {} body {}",
-                got.0, got.1
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ),
-    )
-    .await
-}
-
-async fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ),
-    )
-    .await
-}
+use rbitcoin_test::electrum::electrum_rpc;
+use rbitcoin_test::http::{http_get, http_get_raw, http_get_status, http_post, http_post_json};
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::{published_listener, wait_listeners};
 
 #[cfg(unix)]
 async fn wait_unix_socket(path: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if tokio::net::UnixStream::connect(path).await.is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("unix socket not up: {}", path.display());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        || async {
+            tokio::net::UnixStream::connect(path)
+                .await
+                .map(|_| ())
+                .map_err(|_| format!("unix socket not up: {}", path.display()))
+        },
+    )
+    .await;
 }
 
 #[cfg(unix)]
@@ -419,23 +307,21 @@ async fn pin_internal_block_txs_and_outspends(esplora_addr: SocketAddr, block_ha
     assert_eq!(st, 404, "TCP POST /internal/txs/outspends/by-txid: {body}");
 }
 
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
-
-/// After the catch-up block, the tip loop purges the pool and turns relay on.
+/// Wait until mempool relay is enabled on `rpc_addr`.
 async fn wait_relay_enabled(rpc_addr: SocketAddr) {
-    let relay_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let info = jsonrpc(rpc_addr, "getmempoolinfo", json!([])).await;
-        if info["result"]["relay_enabled"] == true {
-            break;
-        }
-        if Instant::now() >= relay_deadline {
-            panic!("relay never enabled after the catch-up block: {info}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || async {
+            let info = jsonrpc(rpc_addr, "getmempoolinfo", json!([])).await;
+            if info["result"]["relay_enabled"] == true {
+                Ok(())
+            } else {
+                Err(format!("relay never enabled: {info}"))
+            }
+        },
+    )
+    .await;
 }
 
 /// A9: `waitforblockheight` timeout=0 while behind returns the live tip.
@@ -973,13 +859,22 @@ async fn pin_esplora_script_classes(esplora_addr: SocketAddr, txid: &str) {
     let (st, body) = http_get(esplora_addr, &format!("/address/{addr}")).await;
     assert_eq!(st, 200, "GET /address p2wpkh: {body}");
     let (st, body) = http_get(esplora_addr, "/address/not-an-address").await;
-    assert_eq!(st, 404, "bad address: {body}");
+    // electrs: 400 with the parse error's text.
+    assert_eq!(
+        (st, body.as_str()),
+        (400, "Invalid Bitcoin address"),
+        "bad address"
+    );
     let (st, body) = http_get(
         esplora_addr,
         "/address/bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
     )
     .await;
-    assert_eq!(st, 404, "mainnet address on regtest: {body}");
+    assert_eq!(
+        (st, body.as_str()),
+        (400, "Address on invalid network"),
+        "mainnet address on regtest"
+    );
 }
 
 async fn pin_esplora_tx_json_unknown_coinbase(esplora_addr: SocketAddr, cb_txid: &str) {
@@ -1112,28 +1007,15 @@ fn assert_package_rows(v: &Value, package_msg: &str, txs: &[&Transaction]) {
 fn acs_spend(prev: Txid, input_sat: u64, fee: u64, spk: ScriptBuf) -> Transaction {
     acs_spend_outputs(
         prev,
-        vec![TxOut {
-            value: Amount::from_sat(input_sat - fee),
-            script_pubkey: spk,
-        }],
+        vec![rbitcoin_consensus::testutil::tx_out(input_sat - fee, spk)],
     )
 }
 
 fn acs_spend_outputs(prev: Txid, output: Vec<TxOut>) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(prev, 0)],
         output,
-    }
+    )
 }
 
 /// One anyone-can-spend parent, one vout per Esplora script class.
@@ -1205,9 +1087,11 @@ fn script_class_outputs(input_sat: u64) -> Vec<TxOut> {
     scripts
         .into_iter()
         .enumerate()
-        .map(|(i, raw)| TxOut {
-            value: Amount::from_sat(if i + 1 == n { 0 } else { each }),
-            script_pubkey: ScriptBuf::from_bytes(raw),
+        .map(|(i, raw)| {
+            rbitcoin_consensus::testutil::tx_out(
+                if i + 1 == n { 0 } else { each },
+                ScriptBuf::from_bytes(raw),
+            )
         })
         .collect()
 }
@@ -1525,20 +1409,6 @@ async fn pin_broadcast_reject_matches_sendraw(
     assert_eq!(sent["error"]["message"], reason, "{sent}");
 }
 
-async fn electrum_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
-    let req = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
-    let mut reader = BufReader::new(&mut *stream);
-    let mut resp_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
-        .await
-        .unwrap_or_else(|_| panic!("electrum {method}: read_line timed out"))
-        .unwrap_or_else(|e| panic!("electrum {method}: io {e}"));
-    serde_json::from_str(&resp_line).unwrap()
-}
-
 /// True when `height` is a snapshot row, a snapshot hash, or a journal record.
 ///
 /// Preload rewrites `fee_history` and truncates `fee_history.log` to its
@@ -1582,38 +1452,6 @@ fn fee_history_has_height(dir: &std::path::Path, height: u32) -> bool {
     false
 }
 
-#[test]
-fn shared_mature_regtest_copy_keeps_the_other_tip() {
-    use rbitcoin_test::mine::mine_regtest_block;
-
-    fn tip_hash(q: &Query) -> bitcoin::BlockHash {
-        let h = q.tip_height().unwrap();
-        let (_, rec) = q.header_at_height(h).unwrap().unwrap();
-        bitcoin::BlockHash::from_byte_array(rec.hash)
-    }
-
-    let params = ChainParams::regtest();
-    let a = TestDatadir::new().unwrap();
-    let b = TestDatadir::new().unwrap();
-    let (qa, ca) = open_mature_regtest_with_spend(a.store_path(), &params);
-    let (qb, cb) = open_mature_regtest_with_spend(b.store_path(), &params);
-    assert_eq!(qa.tip_height(), qb.tip_height());
-    assert_eq!(ca.tip_hash(), cb.tip_hash());
-    assert_eq!(tip_hash(&qa), ca.tip_hash());
-    assert_eq!(ca.matured_coinbase_txid, cb.matured_coinbase_txid);
-    assert!(ca.tip_height() > params.coinbase_maturity());
-    let next = ca.tip_height() + 1;
-    let block = mine_regtest_block(
-        ca.tip_hash(),
-        ca.blocks.last().unwrap().header.time + 600,
-        next,
-        vec![],
-    );
-    accept_and_connect_block(&qa, &params, Height(next), &block, Milestone::NONE).unwrap();
-    assert_eq!(tip_hash(&qb), cb.tip_hash());
-    assert_ne!(tip_hash(&qa), tip_hash(&qb));
-}
-
 /// A node that leaves IBD with relay on preloads fee history from the chain
 /// and keeps it in the mempool dir (snapshot plus per-connect journal), and a
 /// restart preloads again on top of that file. With flow cold and too little history for any target,
@@ -1629,26 +1467,11 @@ async fn fee_history_backfills_from_the_chain_when_relay_starts() {
         let (q, _chain) = open_mature_regtest_with_spend(td.store_path(), &params);
         q.flush().unwrap();
     }
-    std::fs::write(td.path().join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            td.path().join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     let mempool_dir = td.path().join("mempool");
     for run in ["first start", "restart"] {
         let rpc_addr = ephemeral_addr();
-        let mut cfg = NodeConfig::default()
-            .with_datadir(td.path())
-            .with_network(Network::Regtest)
-            .with_tiny_heads()
-            .with_p2p_listen("127.0.0.1:0".parse().unwrap());
-        cfg.listen.use_seeds = false;
-        cfg.listen.connect.clear();
+        let mut cfg = rbitcoin_test::node::regtest_node_cfg(&td.path());
         cfg.rpc.listen = Some(rpc_addr);
         cfg.max_run_secs = Some(60);
         let node = tokio::spawn(run_p2p(cfg));
@@ -1665,14 +1488,18 @@ async fn fee_history_backfills_from_the_chain_when_relay_starts() {
                 .unwrap_or_else(|| panic!("{run}: {count}")),
         )
         .unwrap_or_else(|_| panic!("{run}: {count}"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let seen = loop {
-            if fee_history_has_height(&mempool_dir, tip) || Instant::now() > deadline {
-                break fee_history_has_height(&mempool_dir, tip);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        assert!(seen, "{run}: fee history missing height {tip}");
+        rbitcoin_test::poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            || async {
+                if fee_history_has_height(&mempool_dir, tip) {
+                    Ok(())
+                } else {
+                    Err(format!("{run}: fee history missing height {tip}"))
+                }
+            },
+        )
+        .await;
 
         let fee = jsonrpc(rpc_addr, "estimatesmartfee", json!([2])).await;
         assert!(fee["result"].get("feerate").is_none(), "{run}: {fee}");
@@ -1700,44 +1527,33 @@ async fn fee_history_backfills_from_the_chain_when_relay_starts() {
 async fn listing_diff_finds_each_removal_reason_on_esplora() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     let cbs = {
-        let q = Query::open_or_create_tiny(td.store_path()).unwrap();
-        accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-        let (_tip, _time, cbs) = pad_empty_from(
+        let (q, blocks) =
+            rbitcoin_test::open_empty_regtest_snap(td.store_path(), rbitcoin_test::EmptySnap::H101);
+        let tip_blk = blocks.last().unwrap();
+        let (_tip, _time, extra) = rbitcoin_query::pad_empty_from(
             &q,
             &params,
-            genesis.block_hash(),
-            genesis.header.time,
-            1,
+            tip_blk.block_hash(),
+            tip_blk.header.time,
             102,
-            7,
+            102,
+            0,
         );
+        let _ = extra;
         q.flush().unwrap();
-        cbs
+        blocks[1..=7]
+            .iter()
+            .map(|b| b.txdata[0].compute_txid())
+            .collect::<Vec<_>>()
     };
     let unbound: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let mut cfg = NodeConfig::default()
-        .with_datadir(td.path())
-        .with_network(Network::Regtest)
-        .with_tiny_heads()
-        .with_p2p_listen(unbound);
-    cfg.listen.use_seeds = false;
-    cfg.listen.connect.clear();
+    let mut cfg = rbitcoin_test::node::regtest_node_cfg(&td.path());
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(unbound));
     cfg.rpc.listen = Some(unbound);
     cfg.apply_kv("mempool_expiry", "1").unwrap();
     cfg.apply_kv("mempool_size_mb", "1").unwrap();
-    std::fs::write(td.path().join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            td.path().join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     cfg.max_run_secs = Some(60);
     let node = tokio::spawn(run_p2p(cfg));
     let esplora_addr = published_listener(&td.path(), "esplora").await;
@@ -1747,7 +1563,7 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
     assert!(mined["result"].is_array(), "{mined}");
     wait_relay_enabled(rpc_addr).await;
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let coin = 50_0000_0000;
     let child_of = |parent: &Transaction| {
         acs_spend(
@@ -1967,7 +1783,6 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
 async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     let (
         coinbase_txid,
         rpc_cb,
@@ -1980,18 +1795,23 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         fail_cb,
         cap_cb,
     ) = {
-        let q = Query::open_or_create_tiny(td.store_path()).unwrap();
-        accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-        let (_tip, _time, cbs) = pad_empty_from(
+        let (q, blocks) =
+            rbitcoin_test::open_empty_regtest_snap(td.store_path(), rbitcoin_test::EmptySnap::H101);
+        let tip_blk = blocks.last().unwrap();
+        let _ = rbitcoin_query::pad_empty_from(
             &q,
             &params,
-            genesis.block_hash(),
-            genesis.header.time,
-            1,
+            tip_blk.block_hash(),
+            tip_blk.header.time,
+            102,
             106,
-            10,
+            0,
         );
         q.flush().unwrap();
+        let cbs: Vec<_> = blocks[1..=10]
+            .iter()
+            .map(|b| b.txdata[0].compute_txid())
+            .collect();
         (
             cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7], cbs[8], cbs[9],
         )
@@ -1999,13 +1819,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
 
     let unbound: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-    let mut cfg = NodeConfig::default()
-        .with_datadir(td.path())
-        .with_network(Network::Regtest)
-        .with_tiny_heads()
-        .with_p2p_listen("127.0.0.1:0".parse().unwrap());
-    cfg.listen.use_seeds = false;
-    cfg.listen.connect.clear();
+    let mut cfg = rbitcoin_test::node::regtest_node_cfg(&td.path());
     cfg.shindex = true;
     cfg.block_filter_index = true;
     cfg.listen.electrum = Some(unbound);
@@ -2019,16 +1833,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let rpc_sock = sock_dir.path().join("run").join("rpc.sock");
     cfg.apply_kv("rpc_socket", rpc_sock.to_str().unwrap())
         .unwrap();
-    std::fs::write(td.path().join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            td.path().join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     cfg.max_run_secs = Some(90);
 
     let node = tokio::spawn(run_p2p(cfg));
@@ -2181,23 +1986,13 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         mempool_has(&mem, &rpc_txid),
         "getrawmempool missing sendraw {rpc_txid}: {mem}"
     );
-    let miss = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x11; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let miss = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_byte_array([0x11; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let mut miss_raw = Vec::new();
     miss.consensus_encode(&mut miss_raw).unwrap();
     let miss_hex = rbitcoin_primitives::hex_encode(&miss_raw);
@@ -2538,7 +2333,12 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let mut prev = chain_cb;
     let mut val = 50_0000_0000u64;
     for _ in 0..25u32 {
-        let tx = acs_spend(prev, val, 1_000, ScriptBuf::from_bytes(vec![0x51]));
+        let tx = acs_spend(
+            prev,
+            val,
+            1_000,
+            rbitcoin_consensus::testutil::op_true_script(),
+        );
         prev = tx.compute_txid();
         val -= 1_000;
         chain_txs.push(tx);
@@ -2584,7 +2384,12 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         "over-weight HTTP package: {body}"
     );
 
-    let cheap_parent = acs_spend(cpfp_cb, 50_0000_0000, 1, ScriptBuf::from_bytes(vec![0x51]));
+    let cheap_parent = acs_spend(
+        cpfp_cb,
+        50_0000_0000,
+        1,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let cheap_tma = jsonrpc(
         rpc_addr,
         "testmempoolaccept",
@@ -2835,7 +2640,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     pin_esplora_tx_status(esplora_addr, new_hash, &cb_txid, 108).await;
     pin_esplora_tx_json_unknown_coinbase(esplora_addr, &cb_txid).await;
     pin_esplora_script_classes(esplora_addr, &script_txid).await;
-    let genesis_id = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+    let genesis_id = rbitcoin_consensus::testutil::regtest_genesis()
         .block_hash()
         .to_string();
     let (st, body) = http_get(esplora_addr, &format!("/block/{genesis_id}")).await;
@@ -2846,23 +2651,15 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     assert_eq!(st, 404, "unknown block: {body}");
     pin_esplora_scripthash_pages(esplora_addr).await;
     let cb_val = (txs[0]["vout"][0]["value"].as_f64().unwrap() * 100_000_000.0).round() as u64;
-    let immature = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_str(&cb_txid).expect("coinbase txid"),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(cb_val.saturating_sub(1_000)),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let immature = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_str(&cb_txid).expect("coinbase txid"),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            cb_val.saturating_sub(1_000),
+        )],
+    );
     let mut imm_raw = Vec::new();
     immature.consensus_encode(&mut imm_raw).unwrap();
     let imm = jsonrpc(
@@ -2877,17 +2674,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         "{imm}"
     );
 
-    let relay_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let info = jsonrpc(rpc_addr, "getmempoolinfo", json!([])).await;
-        if info["result"]["relay_enabled"] == true {
-            break;
-        }
-        if Instant::now() >= relay_deadline {
-            panic!("relay never enabled after generate: {info}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_relay_enabled(rpc_addr).await;
 
     // `fail_cb` matures with the block above. mempool/electrs relays bitcoind
     // `submitpackage`: a child that fails scripts is a 200 whose rows say the
@@ -2902,7 +2689,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         script_parent.compute_txid(),
         50_0000_0000 - 1_000,
         1_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let fail_body = json!([encode_tx(&script_parent), encode_tx(&script_child)]).to_string();
     let (st, body) = http_post(esplora_addr, "/txs/package", &fail_body).await;
@@ -3036,7 +2823,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         rpc_cpfp_cb,
         50_0000_0000,
         1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let rpc_cpfp_child = acs_spend(
         rpc_cpfp_parent.compute_txid(),
@@ -3206,14 +2993,18 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     )
     .expect("block count fits u32");
     let mempool_dir = td.path().join("mempool");
-    let history_deadline = Instant::now() + Duration::from_secs(5);
-    let history = loop {
-        if fee_history_has_height(&mempool_dir, tip) || Instant::now() > history_deadline {
-            break fee_history_has_height(&mempool_dir, tip);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert!(history, "fee history missing connected height {tip}");
+    rbitcoin_test::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || async {
+            if fee_history_has_height(&mempool_dir, tip) {
+                Ok(())
+            } else {
+                Err(format!("fee history missing connected height {tip}"))
+            }
+        },
+    )
+    .await;
 
     let stale_hash = pin_esplora_stale_block(rpc_addr, esplora_addr).await;
 
@@ -3241,15 +3032,20 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     // `maxfeerate` is BTC/kvB at satoshi precision, as bitcoind reads it:
     // 0.000015 caps at 1500 sat/kvB, so a transaction paying 1800 sat/kvB is
     // refused, and the same transaction passes under 0.00002 (2000 sat/kvB).
-    let vsize =
-        acs_spend(cap_cb, 50_0000_0000, 0, ScriptBuf::from_bytes(vec![0x51])).vsize() as u64;
+    let vsize = acs_spend(
+        cap_cb,
+        50_0000_0000,
+        0,
+        rbitcoin_consensus::testutil::op_true_script(),
+    )
+    .vsize() as u64;
     let cap_fee = vsize * 18 / 10;
     assert!(cap_fee * 1000 > 1500 * vsize && cap_fee * 1000 <= 2000 * vsize);
     let capped = acs_spend(
         cap_cb,
         50_0000_0000,
         cap_fee,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let capped_txid = capped.compute_txid().to_string();
     let capped_body = json!([encode_tx(&capped)]).to_string();
@@ -3339,15 +3135,12 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
 /// Nothing listens here. A pinned `--connect` at genesis still enters tip mode.
 const DEAD_CONNECT: &str = "127.0.0.1:1";
 
+use rbitcoin_test::node::{spawn_run_p2p, spawn_run_p2p_logs, stop_run_p2p, stop_run_p2p_logs};
+
 /// `run_p2p` on regtest with an ephemeral P2P bind, no seeds, the one
 /// `--connect` down, and `--max-run-secs 0`: exit once tip entry ends.
 fn listen_and_exit_cfg(datadir: &std::path::Path) -> NodeConfig {
-    let mut cfg = NodeConfig::default()
-        .with_datadir(datadir)
-        .with_network(Network::Regtest)
-        .with_tiny_heads()
-        .with_p2p_listen("127.0.0.1:0".parse().unwrap());
-    cfg.listen.use_seeds = false;
+    let mut cfg = rbitcoin_test::node::regtest_node_cfg(datadir);
     cfg.listen.connect = vec![DEAD_CONNECT.parse().unwrap()];
     cfg.max_run_secs = Some(0);
     cfg
@@ -3357,28 +3150,6 @@ async fn start_and_exit(cfg: NodeConfig) -> Result<(), rbitcoin_node::NodeError>
     tokio::time::timeout(Duration::from_secs(30), run_p2p(cfg))
         .await
         .expect("run_p2p did not exit")
-}
-
-/// `run_p2p` off the runtime workers, as `cli_main` blocks on it: an empty
-/// datadir connects genesis through tip-accept, which refuses a worker.
-fn spawn_run_p2p(cfg: NodeConfig) -> tokio::task::JoinHandle<Result<(), rbitcoin_node::NodeError>> {
-    tokio::task::spawn_blocking(move || {
-        let _block = rbitcoin_net::BlockingRegion::enter();
-        tokio::runtime::Handle::current().block_on(run_p2p(cfg))
-    })
-}
-
-async fn stop_run_p2p(
-    rpc_addr: SocketAddr,
-    node: tokio::task::JoinHandle<Result<(), rbitcoin_node::NodeError>>,
-) {
-    let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
-    match tokio::time::timeout(Duration::from_secs(15), node).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => panic!("run_p2p error after stop: {e}"),
-        Ok(Err(e)) => panic!("run_p2p join: {e}"),
-        Err(_) => panic!("run_p2p did not exit after stop"),
-    }
 }
 
 /// One operator datadir restarted through the startup arms `run_p2p` owns
@@ -3445,16 +3216,7 @@ async fn node_listen_and_exit() {
     // The asmap is in place now, the saved book loads, and the wallet servers
     // answer until the operator stops the node.
     std::fs::write(dir.join("ip_asn.dat"), rbitcoin_net::TWO_PREFIX_ASMAP).unwrap();
-    std::fs::write(dir.join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&dir);
     let (electrum_addr, esplora_addr, rpc_addr, health_addr) = (
         ephemeral_addr(),
         ephemeral_addr(),
@@ -3505,22 +3267,26 @@ async fn node_listen_and_exit() {
     })
     .await;
     assert!(closed.is_ok(), "the quiet Electrum connection stayed open");
-    let ready_deadline = Instant::now() + Duration::from_secs(20);
-    let ready = loop {
-        let got = http_get(health_addr, "/readyz").await;
-        if got.0 == 200 || Instant::now() >= ready_deadline {
-            break got;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let ready = rbitcoin_test::poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        || async {
+            let got = http_get(health_addr, "/readyz").await;
+            if got.0 == 200 {
+                Ok(got)
+            } else {
+                Err(format!("a fresh tip is not ready: {got:?}"))
+            }
+        },
+    )
+    .await;
     assert_eq!(ready, (200, "ok".into()), "a fresh tip is ready");
     pin_health_scrape(health_addr, true, 1.0).await;
     stop_run_p2p(rpc_addr, node).await;
 
     // Another process holds a listener the operator asked for. The start
     // stops, as it does for the health port.
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let taken = held.local_addr().unwrap();
+    let (held, taken) = rbitcoin_net::testutil::bind_std_loopback();
     type Ask = fn(&mut NodeConfig, SocketAddr);
     let asks: [(&str, Ask); 3] = [
         ("electrum start", |cfg, addr| {
@@ -3625,8 +3391,7 @@ struct FakeTor {
 /// A control port that accepts, reads nothing, and writes `talk` again and
 /// again, or nothing at all.
 async fn wedged_tor(talk: Option<&'static [u8]>) -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((mut s, _)) = listener.accept().await {
@@ -3957,8 +3722,7 @@ impl IncomingSam {
     async fn start() -> Self {
         use rbitcoin_net::i2p_sam::{write_line, SamControl};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let commands = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&commands);
         let (send, accepts) = tokio::sync::mpsc::unbounded_channel();
@@ -5205,13 +4969,7 @@ async fn native_i2p_ingress_without_tcp_reports_advertises_and_recovers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn external_onions_report_public_ports_with_an_onion_only_listener() {
     let td = TestDatadir::new().unwrap();
-    let token = td.path().join("rpc.token");
-    std::fs::write(&token, "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     let tor = FakeTor::start().await;
     *tor.methods.lock().unwrap() = "HASHEDPASSWORD";
     let rpc = ephemeral_addr();
@@ -5244,13 +5002,7 @@ async fn onion_listener_separates_source_ip_grants() {
     use rbitcoin_net::peer::{connect_and_handshake, HandshakePolicy};
 
     let td = TestDatadir::new().unwrap();
-    let token = td.path().join("rpc.token");
-    std::fs::write(&token, "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     let tor = FakeTor::start().await;
     *tor.methods.lock().unwrap() = "HASHEDPASSWORD";
     let (direct, onion, rpc) = (ephemeral_addr(), ephemeral_addr(), ephemeral_addr());
@@ -5698,16 +5450,7 @@ async fn tor_control_onion_lifecycle() {
 
     // Password auth. Each service gets a fresh onion key, saved 0600 under
     // the datadir, and an I2P destination; getnetworkinfo lists them all.
-    std::fs::write(dir.join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&dir);
     let (p2p, electrum, esplora, rpc) = (
         ephemeral_addr(),
         ephemeral_addr(),
@@ -5989,53 +5732,27 @@ async fn history_closed(electrum_addr: SocketAddr, scripthash: &str) {
 }
 
 /// The `sp_tweaks:` lines of one run, for assert messages.
-fn sp_tweaks_lines(logs: &crate::end_of_ibd::StartupLogs) -> Vec<&str> {
+fn sp_tweaks_lines(logs: &rbitcoin_test::node::RunLogs) -> Vec<&str> {
     logs.iter()
         .map(|(_, line)| line.as_str())
         .filter(|line| line.starts_with("sp_tweaks:"))
         .collect()
 }
 
-async fn stop_run_p2p_logs(
-    rpc_addr: SocketAddr,
-    node: tokio::task::JoinHandle<(
-        Result<(), rbitcoin_node::NodeError>,
-        crate::end_of_ibd::StartupLogs,
-    )>,
-) -> crate::end_of_ibd::StartupLogs {
-    let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
-    match tokio::time::timeout(Duration::from_secs(15), node).await {
-        Ok(Ok((Ok(()), logs))) => logs,
-        Ok(Ok((Err(e), _))) => panic!("run_p2p error after stop: {e}"),
-        Ok(Err(e)) => panic!("run_p2p join: {e}"),
-        Err(_) => panic!("run_p2p did not exit after stop"),
-    }
-}
-
 /// Heights `blockchain.tweaks.subscribe [0, count, false]` streams before
 /// `done`. An error reply panics with it.
 async fn tweak_heights(electrum_addr: SocketAddr, count: u32) -> Vec<u32> {
-    let stream = TcpStream::connect(electrum_addr).await.unwrap();
-    let mut reader = BufReader::new(stream);
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "blockchain.tweaks.subscribe",
-        "params": [0, count, false],
-    });
-    reader
-        .get_mut()
-        .write_all(format!("{req}\n").as_bytes())
-        .await
-        .unwrap();
+    let mut stream = TcpStream::connect(electrum_addr).await.unwrap();
+    rbitcoin_test::electrum::send_rpc(
+        &mut stream,
+        1,
+        "blockchain.tweaks.subscribe",
+        json!([0, count, false]),
+    )
+    .await;
     let mut heights = Vec::new();
     loop {
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .expect("tweaks stream stalled")
-            .unwrap();
-        let msg: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        let msg = rbitcoin_test::electrum::read_json_line(&mut stream, "tweaks stream").await;
         let body = if msg["id"] == 1 {
             &msg["result"]
         } else {
@@ -6052,10 +5769,8 @@ async fn tweak_heights(electrum_addr: SocketAddr, count: u32) -> Vec<u32> {
 }
 
 async fn history_len(electrum_addr: SocketAddr, scripthash: &str) -> usize {
-    let mut el = TcpStream::connect(electrum_addr).await.unwrap();
-    let hist = electrum_rpc(
-        &mut el,
-        1,
+    let hist = rbitcoin_test::electrum::electrum_rpc_once(
+        electrum_addr,
         "blockchain.scripthash.get_history",
         json!([scripthash]),
     )
@@ -6080,34 +5795,15 @@ async fn enter_tip_mode_indexes() {
     let td = TestDatadir::new().unwrap();
     let dir = td.path();
     let store = td.store_path();
-    std::fs::write(dir.join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&dir);
     let (electrum_addr, rpc_addr) = (ephemeral_addr(), ephemeral_addr());
     let config = |shindex: bool| {
-        let mut cfg = NodeConfig::default()
-            .with_datadir(&dir)
-            .with_network(Network::Regtest)
-            .with_tiny_heads()
-            .with_p2p_listen("127.0.0.1:0".parse().unwrap());
-        cfg.listen.use_seeds = false;
-        cfg.listen.connect.clear();
+        let mut cfg = rbitcoin_test::node::regtest_node_cfg(&dir);
         cfg.shindex = shindex;
         cfg.listen.electrum = Some(electrum_addr);
         cfg.rpc.listen = Some(rpc_addr);
         // Coverage instrumentation blows the uninstrumented 60s backstop.
-        cfg.max_run_secs = Some(if std::env::var_os("CARGO_LLVM_COV").is_some() {
-            180
-        } else {
-            60
-        });
+        cfg.max_run_secs = Some(rbitcoin_test::llvm_cov_wall(60, 180).as_secs());
         cfg
     };
     let start = |shindex: bool| spawn_run_p2p(config(shindex));
@@ -6157,14 +5853,18 @@ async fn enter_tip_mode_indexes() {
     );
     let mined = jsonrpc(rpc_addr, "generateblock", json!(["raw(51)", []])).await;
     assert!(mined["result"]["hash"].is_string(), "{mined}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while history_len(electrum_addr, &op_true).await < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "write-behind did not reach the tip"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || async {
+            if history_len(electrum_addr, &op_true).await >= 4 {
+                Ok(())
+            } else {
+                Err("write-behind did not reach the tip")
+            }
+        },
+    )
+    .await;
     stop_run_p2p(rpc_addr, node).await;
 
     // The same datadir turns on silent payment tweaks. `--sp-tweaks` alone
@@ -6190,7 +5890,7 @@ async fn enter_tip_mode_indexes() {
     let meta = store.join("sp_tweaks.idx").join("meta");
     let good_meta = std::fs::read(&meta).unwrap();
     std::fs::write(&meta, [0u8; 4]).unwrap();
-    let node = crate::end_of_ibd::spawn_run_p2p_logs(tweaks(true, false));
+    let node = spawn_run_p2p_logs(tweaks(true, false));
     wait_listeners(&[electrum_addr, rpc_addr]).await;
     let logs = stop_run_p2p_logs(rpc_addr, node).await;
     let said = sp_tweaks_lines(&logs);
@@ -6218,7 +5918,7 @@ async fn enter_tip_mode_indexes() {
     // before the index cannot come back. A caught-up index has the whole
     // keep window.
     let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
-    let node = crate::end_of_ibd::spawn_run_p2p_logs(tweaks(false, true));
+    let node = spawn_run_p2p_logs(tweaks(false, true));
     wait_listeners(&[electrum_addr, rpc_addr]).await;
     let logs = stop_run_p2p_logs(rpc_addr, node).await;
     let left = format!(" {keep} more blocks ");
@@ -6236,7 +5936,7 @@ async fn enter_tip_mode_indexes() {
         let run: Vec<_> = (tip + 1..=tip + keep + 1)
             .map(|h| {
                 time += 1;
-                let op_true = ScriptBuf::from_bytes(vec![0x51]);
+                let op_true = rbitcoin_consensus::testutil::op_true_script();
                 let b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true, Vec::new());
                 prev = b.block_hash();
                 (Height(h), b)
@@ -6248,7 +5948,7 @@ async fn enter_tip_mode_indexes() {
 
     // Those blocks dropped that height. The next prune start says the
     // index cannot come back.
-    let node = crate::end_of_ibd::spawn_run_p2p_logs(tweaks(false, true));
+    let node = spawn_run_p2p_logs(tweaks(false, true));
     wait_listeners(&[electrum_addr, rpc_addr]).await;
     let logs = stop_run_p2p_logs(rpc_addr, node).await;
     let said = sp_tweaks_lines(&logs);
@@ -6361,13 +6061,7 @@ async fn sv2_tp_bootstrap() {
 
     let rpc_addr = ephemeral_addr();
     let sv2_addr = ephemeral_addr();
-    let mut cfg = NodeConfig::default()
-        .with_datadir(td.path())
-        .with_network(Network::Regtest)
-        .with_tiny_heads()
-        .with_p2p_listen("127.0.0.1:0".parse().unwrap());
-    cfg.listen.use_seeds = false;
-    cfg.listen.connect.clear();
+    let mut cfg = rbitcoin_test::node::regtest_node_cfg(&td.path());
     cfg.rpc.listen = Some(rpc_addr);
     cfg.sv2_tp_listen = Some(sv2_addr);
     cfg.sv2_tp_authority_sec = Some(Sv2AuthoritySecret(SV2_AUTHORITY_SEC));
@@ -6379,16 +6073,7 @@ async fn sv2_tp_bootstrap() {
     let health_addr = ephemeral_addr();
     cfg.listen.health = Some(health_addr);
     cfg.metrics = true;
-    std::fs::write(td.path().join("rpc.token"), "pass").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            td.path().join("rpc.token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
     cfg.max_run_secs = Some(60);
     let node = tokio::spawn(run_p2p(cfg));
     wait_listeners(&[rpc_addr, sv2_addr, health_addr]).await;
@@ -6438,7 +6123,7 @@ async fn sv2_tp_bootstrap() {
         coinbase,
         50_0000_0000,
         fee,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([encode_tx(&tx)])).await;
     assert_eq!(sent["result"], tx.compute_txid().to_string(), "{sent}");
@@ -6594,13 +6279,13 @@ async fn sv2_tp_bootstrap() {
         tx.compute_txid(),
         50_0000_0000 - fee,
         2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let grandchild = acs_spend(
         child.compute_txid(),
         50_0000_0000 - fee - 2_000,
         9_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([encode_tx(&child)])).await;
     assert_eq!(sent["result"], child.compute_txid().to_string(), "{sent}");

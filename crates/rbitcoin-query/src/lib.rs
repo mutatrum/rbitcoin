@@ -44,6 +44,8 @@ pub mod sp_tweaks;
 pub mod spend_sync;
 #[doc(hidden)]
 pub mod stamp;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
 pub mod wave_prevout;
@@ -93,29 +95,29 @@ pub use index_writebehind::{
 
 /// Count `{height}.bin` reads on this thread. Debug tests use this to pin
 /// one read per height. A release build does not record.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn arm_spill_read_trace() {
     SPILL_READ_TRACE.with(|on| on.set(true));
     SPILL_READS.with(|n| n.set(0));
 }
 
-/// Stop recording and return the file reads since [`arm_spill_read_trace`].
-#[cfg(debug_assertions)]
+/// Stop recording and return the file reads since `arm_spill_read_trace`.
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn take_spill_reads() -> u32 {
     SPILL_READ_TRACE.with(|on| on.set(false));
     SPILL_READS.with(|n| n.replace(0))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SPILL_READ_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SPILL_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn note_spill_file_read() {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     SPILL_READ_TRACE.with(|on| {
         if on.get() {
             SPILL_READS.with(|n| n.set(n.get().saturating_add(1)));
@@ -125,7 +127,7 @@ fn note_spill_file_read() {
 
 /// One-shot hook in [`Query::take_disconnect`] after it reads the disconnect
 /// record, on this thread. Tests note another disconnect in that window.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
     TAKE_DISCONNECT_HOOK.with(|slot| slot.set(hook));
@@ -133,7 +135,7 @@ pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
 
 /// One-shot hook after a spill read has decided the height is retained and
 /// before it opens the keep file, on this thread. Tests unpin in that window.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_seqsigwit_spill_read_hook_for_test(hook: Option<fn(&Query)>) {
     SEQSIGWIT_SPILL_READ_HOOK.with(|slot| slot.set(hook));
@@ -141,13 +143,13 @@ pub fn set_seqsigwit_spill_read_hook_for_test(hook: Option<fn(&Query)>) {
 
 /// One-shot hook after an unpin unlink fails and before the sidecar rollback,
 /// on this thread. Tests make that rollback write fail.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_seqsigwit_pin_rollback_hook_for_test(hook: Option<fn(&Query)>) {
     SEQSIGWIT_PIN_ROLLBACK_HOOK.with(|slot| slot.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
@@ -157,24 +159,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_seqsigwit_spill_read_hook(q: &Query) {
     if let Some(hook) = SEQSIGWIT_SPILL_READ_HOOK.with(std::cell::Cell::take) {
         hook(q);
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_seqsigwit_spill_read_hook(_q: &Query) {}
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_seqsigwit_pin_rollback_hook(q: &Query) {
     if let Some(hook) = SEQSIGWIT_PIN_ROLLBACK_HOOK.with(std::cell::Cell::take) {
         hook(q);
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_seqsigwit_pin_rollback_hook(_q: &Query) {}
 
 pub use rbitcoin_consensus::{
@@ -209,7 +211,7 @@ use bitcoin::{
 use rbitcoin_primitives::{DisjointBits, Fk, Height};
 
 use rbitcoin_store::durability::Durable as _;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub use seqsigwit_keep::{
     arm_retained_read_trace, take_retained_body_preads, take_retained_loc_alloc_bytes,
@@ -266,7 +268,7 @@ pub struct PublishedTip {
 
 /// Electrum JSON-RPC error / Esplora 503 body when `--sh-index` is off.
 pub const SCRIPTHASH_INDEX_DISABLED: &str = "scripthash index disabled";
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub use sh_degraded::set_sh_rebuild_hook_for_test;
 pub use sh_degraded::{
@@ -751,10 +753,10 @@ pub struct Query {
     /// `--trust-peer`: consensus faults warn and the plan's apply-class still connects.
     pub trust_peer: std::sync::atomic::AtomicBool,
     /// One header read returns [`StoreError::Cancelled`]. Tests only.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub header_read_cancel: std::sync::atomic::AtomicBool,
     /// Opt-in: the next [`Self::lookup_tx_fk`] fails. Debug builds only.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     txid_lookup_fail: std::sync::Mutex<Option<[u8; 32]>>,
     /// Confirmed best-chain `hash → height` (kept for process life; ~74 MiB at a ~962k tip).
     ///
@@ -770,9 +772,8 @@ pub struct Query {
     /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
-    /// Most outputs one scripthash create decode held at once: the join
-    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
-    /// newest-first page. Debug builds only.
+    /// Most outputs one scripthash create decode held at once
+    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
@@ -803,9 +804,6 @@ pub struct Query {
     /// tests wait on it.
     #[cfg(debug_assertions)]
     pub heavy_turn_refusals: AtomicU64,
-    /// Unpaged SH join overlap by kind. Tests only.
-    #[cfg(debug_assertions)]
-    pub sh_join_probe: crate::scripthash::ShJoinProbe,
     /// Packed `tx.body` bytes read by [`Self::load_thin_tweaks`]. Debug builds only.
     #[cfg(debug_assertions)]
     pub thin_tweak_body_bytes: AtomicU64,
@@ -837,11 +835,17 @@ pub struct Query {
     /// Long-lived IBD Class C barrier thread. Absent in tip mode.
     pub tip_flush_worker: connect::TipFlushWorker,
     /// Test hook: IBD tip flush threads wait before writing while this is set.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub tip_flush_hold: Arc<rbitcoin_store::TipFlushHold>,
     /// Test hook: the next IBD tip flush thread fails to start.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub tip_flush_spawn_fail: std::sync::atomic::AtomicBool,
+    /// Debug check behind `Query::assert_tip_move_reads_held`, registered by
+    /// the mempool: true when no block connect hold is out or API reads are
+    /// held.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub tip_move_reads_held: Mutex<Option<connect::TipMoveReadsHeld>>,
     /// Confirm / archive / load window meters (`ibd: perf`). One instance per Query.
     pub confirm_stats: Arc<ConfirmStats>,
     /// Tip height of last in-process io_uring recover (`u32::MAX` = none).
@@ -1082,12 +1086,12 @@ pub struct HeightByHashIndex {
 }
 
 // Debug tests fail `header_at_height` of this height on this thread only.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static HEADER_READ_FAIL_HEIGHT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub(crate) fn header_read_failed_height(height: u32) -> bool {
     HEADER_READ_FAIL_HEIGHT.with(|slot| slot.get() == height)
 }
@@ -1205,9 +1209,9 @@ impl Query {
             index_mode_cell: std::sync::atomic::AtomicU8::new(IndexMode::Tip as u8),
             confirm_cancel: std::sync::atomic::AtomicBool::new(false),
             trust_peer: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             header_read_cancel: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             txid_lookup_fail: std::sync::Mutex::new(None),
             height_by_hash: std::sync::RwLock::new(HeightByHashIndex::default()),
             #[cfg(debug_assertions)]
@@ -1232,8 +1236,6 @@ impl Query {
             #[cfg(debug_assertions)]
             heavy_turn_refusals: AtomicU64::new(0),
             #[cfg(debug_assertions)]
-            sh_join_probe: crate::scripthash::ShJoinProbe::default(),
-            #[cfg(debug_assertions)]
             thin_tweak_body_bytes: AtomicU64::new(0),
             head_drain_fk: AtomicU64::new(head_drained),
             disconnect_gen: AtomicU64::new(0),
@@ -1245,10 +1247,12 @@ impl Query {
             confirm_write: Mutex::new(None),
             tip_flush: Mutex::new(connect::TipFlush::Idle),
             tip_flush_worker: connect::TipFlushWorker::default(),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             tip_flush_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             tip_flush_spawn_fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            tip_move_reads_held: Mutex::new(None),
             confirm_stats: Arc::new(ConfirmStats::default()),
             uring_recover_tip: AtomicU32::new(u32::MAX),
             pruneheight: AtomicU32::new(ph),
@@ -3065,7 +3069,7 @@ impl Query {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(*seen_gen)?;
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if let Some(hook) = TAKE_DISCONNECT_HOOK.with(std::cell::Cell::take) {
             hook(self);
         }
@@ -3102,7 +3106,7 @@ impl Query {
 
     /// The next [`Self::header_at_height`] or [`Self::slots_around`] returns
     /// [`StoreError::Cancelled`].
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn fail_next_header_read_cancelled(&self) {
         self.header_read_cancel
@@ -3112,7 +3116,7 @@ impl Query {
     /// Every [`Self::header_at_height`] of `height` on this thread returns
     /// an I/O error until cleared with `None`. Other threads are not
     /// affected. Open reconcile must fail instead of dropping that pin.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn fail_header_reads_at_height(height: Option<u32>) {
         HEADER_READ_FAIL_HEIGHT.with(|slot| slot.set(height.unwrap_or(u32::MAX)));
@@ -3120,7 +3124,7 @@ impl Query {
 
     /// The next [`Self::lookup_tx_fk`] of `txid` returns
     /// [`StoreError::Corrupt`]; lookups of other txids are untouched.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn fail_next_txid_lookup(&self, txid: [u8; 32]) {
         *self
@@ -3173,7 +3177,7 @@ impl Query {
     /// IBD thin edges carry stamped create_fk; cold/soft paths use durable head.
     #[doc(hidden)]
     pub fn lookup_tx_fk(&self, txid: &[u8; 32]) -> Result<Option<Fk>, QueryError> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         {
             let mut armed = self
                 .txid_lookup_fail
@@ -4964,14 +4968,14 @@ pub fn wire_header(rec: &HeaderRecord, prev_blockhash: BlockHash) -> BlockHeader
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 std::thread_local! {
     static KEEP_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static KEEP_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static KEEP_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn arm_keep_io_trace() {
     KEEP_TRACE.with(|on| on.set(true));
@@ -4979,14 +4983,14 @@ pub fn arm_keep_io_trace() {
     KEEP_WRITES.with(|n| n.set(0));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn take_keep_reads() -> u64 {
     KEEP_TRACE.with(|on| on.set(false));
     KEEP_READS.with(|n| n.replace(0))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn take_keep_writes() -> u64 {
     KEEP_TRACE.with(|on| on.set(false));
@@ -5011,7 +5015,7 @@ fn fmt_byte_size(n: u64) -> String {
 }
 
 fn note_keep_read() {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     KEEP_TRACE.with(|on| {
         if on.get() {
             KEEP_READS.with(|n| n.set(n.get().saturating_add(1)));
@@ -5020,7 +5024,7 @@ fn note_keep_read() {
 }
 
 fn note_keep_write() {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     KEEP_TRACE.with(|on| {
         if on.get() {
             KEEP_WRITES.with(|n| n.set(n.get().saturating_add(1)));

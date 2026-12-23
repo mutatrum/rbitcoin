@@ -41,10 +41,7 @@ fn chain_utxo(value: u64) -> (OutPoint, TxOut, MapUtxoProvider) {
         txid: Txid::from_byte_array([0xab; 32]),
         vout: 0,
     };
-    let txout = TxOut {
-        value: Amount::from_sat(value),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    let txout = rbitcoin_consensus::testutil::op_true_out(value);
     let mut map = HashMap::new();
     map.insert(op, coin(txout.clone()));
     (op, txout, MapUtxoProvider { map })
@@ -60,195 +57,175 @@ fn chain_coins(values: &[u64]) -> (Vec<OutPoint>, MapUtxoProvider) {
             txid: Txid::from_byte_array([0xab; 32]),
             vout: i as u32,
         };
-        let txout = TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        };
+        let txout = rbitcoin_consensus::testutil::op_true_out(value);
         map.insert(op, coin(txout));
         ops.push(op);
     }
     (ops, MapUtxoProvider { map })
 }
 
-/// Finding 011: absolute nLockTime height form not final at tip+1.
+fn custom_coin(value: u64, create_height: u32, create_mtp: u32, is_coinbase: bool) -> Coin {
+    Coin {
+        txout: rbitcoin_consensus::testutil::op_true_out(value),
+        create_height,
+        create_mtp,
+        is_coinbase,
+        create_fk: None,
+    }
+}
+
+fn prepare_opts(report_orphans: bool) -> PrepareOpts {
+    PrepareOpts {
+        fee_delta: 0,
+        report_orphans,
+        min_relay: None,
+        waive: false,
+        sibling_eviction: SiblingEviction::Off,
+        tested: None,
+    }
+}
+
+/// Finding 011: absolute nLockTime finality (checked before parent lookup),
+/// coinbase maturity, and Core's ordering of BIP68 before coinbase maturity.
 #[test]
-fn reject_non_final_locktime_height() {
+fn finality_coinbase_maturity_and_bip68_ordering() {
     let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    // Non-final height lock: need block_height > 500; tip 100 -> next 101 fails, tip 500 -> 501 ok.
     let (op, _, utxos) = chain_utxo(100_000);
     let mut tx = spend_tx(op, 99_000);
-    // Height lock: need block_height > 500; tip.height+1 = 101 → not final.
     tx.lock_time = LockTime::from_height(500).unwrap();
-    // Non-final sequence so locktime is enforced.
     tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let tip = ChainTipCtx {
-        height: 100,
-        mtp: u32::MAX,
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
-    assert!(matches!(err, AcceptError::NotFinal), "got {err}");
-    // At tip 500, next height 501 > 500 → final.
-    let tip2 = ChainTipCtx {
-        height: 500,
-        mtp: u32::MAX,
-    };
-    mp.accept_tx(&tx, &utxos, tip2).expect("final at tip 500");
-}
-
-/// Finding 011: immature coinbase spend rejected.
-#[test]
-fn reject_immature_coinbase() {
-    let dir = tmp_dir();
-    let op = OutPoint {
-        txid: Txid::from_byte_array([0x11; 32]),
-        vout: 0,
-    };
-    let mut map = HashMap::new();
-    map.insert(
-        op,
-        Coin {
-            txout: TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            create_height: 50,
-            create_mtp: 0,
-            is_coinbase: true,
-            create_fk: None,
-        },
-    );
-    let utxos = MapUtxoProvider { map };
-    let tx = spend_tx(op, 49_0000_0000);
-    // tip 100 → next 101; need create+100 = 150.
-    let tip = ChainTipCtx {
-        height: 100,
-        mtp: u32::MAX,
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
-    assert!(matches!(err, AcceptError::ImmatureCoinbase), "got {err}");
-    let tip2 = ChainTipCtx {
-        height: 149,
-        mtp: u32::MAX,
-    };
-    mp.accept_tx(&tx, &utxos, tip2)
-        .expect("mature at tip 149 (next=150)");
-}
-
-/// Finality needs only the tip, so a non-final tx is refused before its
-/// inputs resolve: one with an unknown parent is not an orphan (Core
-/// `PreChecks`).
-#[test]
-fn non_final_tx_is_refused_before_its_parent_is_looked_up() {
-    let dir = tmp_dir();
-    let unknown = OutPoint {
-        txid: Txid::from_byte_array([0x33; 32]),
-        vout: 0,
-    };
-    let mut tx = spend_tx(unknown, 49_000);
-    tx.lock_time = LockTime::from_height(1_000).unwrap();
-    let utxos = MapUtxoProvider {
-        map: HashMap::new(),
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let tip = ChainTipCtx {
-        height: 20,
-        mtp: 1_000_000,
-    };
-    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
-    assert!(matches!(err, AcceptError::NotFinal), "got {err}");
-}
-
-/// Core asks BIP68 before coinbase maturity, so a spend that fails both is
-/// `non-BIP68-final`.
-#[test]
-fn bip68_comes_before_coinbase_maturity() {
-    let dir = tmp_dir();
-    let op = OutPoint {
-        txid: Txid::from_byte_array([0x44; 32]),
-        vout: 0,
-    };
-    let mut map = HashMap::new();
-    map.insert(
-        op,
-        Coin {
-            txout: TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            create_height: 10,
-            create_mtp: 1_000_000,
-            is_coinbase: true,
-            create_fk: None,
-        },
-    );
-    let utxos = MapUtxoProvider { map };
-    let mut tx = spend_tx(op, 49_000);
-    // A 50-block relative lock and a coinbase 11 blocks deep: both unmet.
-    tx.input[0].sequence = Sequence::from_consensus(50);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let tip = ChainTipCtx {
-        height: 20,
-        mtp: 1_000_000,
-    };
-    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
-    assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
-}
-
-#[test]
-fn bip68_time_lock_uses_coin_create_mtp() {
-    let dir = tmp_dir();
-    let op = OutPoint {
-        txid: Txid::from_byte_array([0x22; 32]),
-        vout: 0,
-    };
-    let mut map = HashMap::new();
-    map.insert(
-        op,
-        Coin {
-            txout: TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            create_height: 10,
-            create_mtp: 1_000_000,
-            is_coinbase: false,
-            create_fk: None,
-        },
-    );
-    let utxos = MapUtxoProvider { map };
-    let mut tx = spend_tx(op, 49_000);
-    tx.version = Version::TWO;
-    // Time-type relative lock of 2 units (2 << 9 = 1024 seconds).
-    tx.input[0].sequence = Sequence::from_consensus((1 << 22) | 2);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    // prev MTP 1_000_000 + 1024 - 1 = 1_001_023; tip MTP 1_001_000 → not final.
     let err = mp
         .accept_tx(
             &tx,
             &utxos,
             ChainTipCtx {
-                height: 20,
-                mtp: 1_001_000,
+                height: 100,
+                mtp: u32::MAX,
             },
         )
         .unwrap_err();
-    assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
+    assert!(matches!(err, AcceptError::NotFinal), "got {err}");
     mp.accept_tx(
         &tx,
         &utxos,
         ChainTipCtx {
-            height: 20,
-            mtp: 1_002_000,
+            height: 500,
+            mtp: u32::MAX,
         },
     )
-    .expect("time lock satisfied");
+    .expect("final at tip 500");
+
+    // Non-final tx with unknown parent is refused as NotFinal before input lookup (not orphan).
+    let unknown = OutPoint {
+        txid: Txid::from_byte_array([0x33; 32]),
+        vout: 0,
+    };
+    let mut non_final_unknown = spend_tx(unknown, 49_000);
+    non_final_unknown.lock_time = LockTime::from_height(1_000).unwrap();
+    let empty_utxos = MapUtxoProvider {
+        map: HashMap::new(),
+    };
+    let err = mp
+        .accept_tx(
+            &non_final_unknown,
+            &empty_utxos,
+            ChainTipCtx {
+                height: 20,
+                mtp: 1_000_000,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::NotFinal), "got {err}");
+
+    // Immature coinbase rejected at tip 100 (create 50, need 150), mature at tip 149 (next 150).
+    let cb_op = OutPoint {
+        txid: Txid::from_byte_array([0x11; 32]),
+        vout: 0,
+    };
+    let cb_utxos = MapUtxoProvider {
+        map: HashMap::from([(cb_op, custom_coin(50_0000_0000, 50, 0, true))]),
+    };
+    let cb_tx = spend_tx(cb_op, 49_0000_0000);
+    let err = mp
+        .accept_tx(
+            &cb_tx,
+            &cb_utxos,
+            ChainTipCtx {
+                height: 100,
+                mtp: u32::MAX,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::ImmatureCoinbase), "got {err}");
+    mp.accept_tx(
+        &cb_tx,
+        &cb_utxos,
+        ChainTipCtx {
+            height: 149,
+            mtp: u32::MAX,
+        },
+    )
+    .expect("mature at tip 149 (next=150)");
+
+    // Core asks BIP68 before coinbase maturity: failing both reports NonBip68Final.
+    let both_op = OutPoint {
+        txid: Txid::from_byte_array([0x44; 32]),
+        vout: 0,
+    };
+    let both_utxos = MapUtxoProvider {
+        map: HashMap::from([(both_op, custom_coin(50_000, 10, 1_000_000, true))]),
+    };
+    let mut both_tx = spend_tx(both_op, 49_000);
+    both_tx.input[0].sequence = Sequence::from_consensus(50);
+    let err = mp
+        .accept_tx(
+            &both_tx,
+            &both_utxos,
+            ChainTipCtx {
+                height: 20,
+                mtp: 1_000_000,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
 }
 
-/// A disabled sequence on one input does not skip a relative lock on another.
+/// BIP68 time-lock uses `create_mtp`, a disabled sequence on one input does not
+/// skip a relative lock on another, and a lowered `-minrelaytxfee` sets the
+/// advertised floor until eviction raises the rolling floor above it.
 #[test]
-fn bip68_one_disabled_sequence_does_not_skip_a_locking_input() {
+fn bip68_time_lock_and_min_relay_floor() {
     let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let tip_early = ChainTipCtx {
+        height: 20,
+        mtp: 1_001_000,
+    };
+    let tip_late = ChainTipCtx {
+        height: 20,
+        mtp: 1_002_000,
+    };
+
+    // Single-input time-type relative lock of 2 units (2 << 9 = 1024s).
+    let op = OutPoint {
+        txid: Txid::from_byte_array([0x22; 32]),
+        vout: 0,
+    };
+    let utxos = MapUtxoProvider {
+        map: HashMap::from([(op, custom_coin(50_000, 10, 1_000_000, false))]),
+    };
+    let mut tx = spend_tx(op, 49_000);
+    tx.version = Version::TWO;
+    tx.input[0].sequence = Sequence::from_consensus((1 << 22) | 2);
+    let err = mp.accept_tx(&tx, &utxos, tip_early).unwrap_err();
+    assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
+    mp.accept_tx(&tx, &utxos, tip_late)
+        .expect("time lock satisfied");
+
+    // Disabled sequence on input 0 does not skip relative lock on input 1.
     let open = OutPoint {
         txid: Txid::from_byte_array([0x31; 32]),
         vout: 0,
@@ -257,64 +234,25 @@ fn bip68_one_disabled_sequence_does_not_skip_a_locking_input() {
         txid: Txid::from_byte_array([0x32; 32]),
         vout: 0,
     };
-    let coin = |op: OutPoint, map: &mut HashMap<OutPoint, Coin>| {
-        map.insert(
-            op,
-            Coin {
-                txout: TxOut {
-                    value: Amount::from_sat(50_000),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                },
-                create_height: 10,
-                create_mtp: 1_000_000,
-                is_coinbase: false,
-                create_fk: None,
-            },
-        );
+    let utxos2 = MapUtxoProvider {
+        map: HashMap::from([
+            (open, custom_coin(50_000, 10, 1_000_000, false)),
+            (locked, custom_coin(50_000, 10, 1_000_000, false)),
+        ]),
     };
-    let mut map = HashMap::new();
-    coin(open, &mut map);
-    coin(locked, &mut map);
-    let utxos = MapUtxoProvider { map };
-    let mut tx = spend_tx(open, 90_000);
-    tx.version = Version::TWO;
-    tx.input[0].sequence = Sequence::MAX;
-    tx.input.push(TxIn {
-        previous_output: locked,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::from_consensus((1 << 22) | 2),
-        witness: Witness::new(),
-    });
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let err = mp
-        .accept_tx(
-            &tx,
-            &utxos,
-            ChainTipCtx {
-                height: 20,
-                mtp: 1_001_000,
-            },
-        )
-        .unwrap_err();
+    let mut multi = spend_tx(open, 90_000);
+    multi.version = Version::TWO;
+    multi.input[0].sequence = Sequence::MAX;
+    multi.input.push(rbitcoin_consensus::testutil::tx_in_out(
+        locked,
+        Sequence::from_consensus((1 << 22) | 2),
+    ));
+    let err = mp.accept_tx(&multi, &utxos2, tip_early).unwrap_err();
     assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
-    mp.accept_tx(
-        &tx,
-        &utxos,
-        ChainTipCtx {
-            height: 20,
-            mtp: 1_002_000,
-        },
-    )
-    .expect("the locking input is final at this median");
-}
+    mp.accept_tx(&multi, &utxos2, tip_late)
+        .expect("the locking input is final at this median");
 
-/// The rolling floor starts at the configured minimum. A lower
-/// `-minrelaytxfee` is the advertised floor. An eviction that already
-/// raised the rolling floor stays above that new minimum.
-#[test]
-fn lowered_min_relay_is_the_fee_floor_until_eviction() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    // Rolling floor starts at configured minimum, lowers with minrelay, stays raised after eviction.
     assert_eq!(
         mp.mempool_min_fee_sat_kvb(),
         policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB
@@ -365,10 +303,7 @@ fn mempool_under_pressure() {
         let mut map = HashMap::new();
         map.insert(
             spend,
-            coin(TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }),
+            coin(rbitcoin_consensus::testutil::op_true_out(100_000)),
         );
         let out = 99_000u64 - u64::from(i) * 100;
         mp.accept_tx(&spend_tx(spend, out), &MapUtxoProvider { map }, TIP_OK)
@@ -390,10 +325,7 @@ fn mempool_under_pressure() {
     let mut map = HashMap::new();
     map.insert(
         probe_op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }),
+        coin(rbitcoin_consensus::testutil::op_true_out(100_000)),
     );
     let err = mp
         .accept_tx(&tx, &MapUtxoProvider { map }, TIP_OK)
@@ -422,20 +354,13 @@ fn mempool_under_pressure() {
     mp.max_weight = policy::MAX_STANDARD_TX_WEIGHT.saturating_mul(64);
     // 4001 legacy CHECKSIG × witness scale 4 = 16004, over Core's 16000
     // standard cap. The tx fits the mempool's block-template sigop budget.
-    let sigops = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0xac; 4_001]),
-        }],
-    };
+    let sigops = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_000,
+            ScriptBuf::from_bytes(vec![0xac; 4_001]),
+        )],
+    );
     mp.accept_tx(&sigops, &utxos, TIP_OK)
         .expect("16004 sigop cost fits a block");
     assert_eq!(
@@ -477,201 +402,113 @@ fn mempool_under_pressure() {
 }
 
 fn spend_tx(op: OutPoint, out_value: u64) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(out_value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![rbitcoin_consensus::testutil::op_true_out(out_value)],
+    )
 }
 
 #[test]
-fn prepare_admit_negative_output_is_check_transaction_not_panic() {
+fn prepare_admit_rejects_bad_outputs_fees_vouts_and_dry_run_conflicts() {
     let dir = tmp_dir();
     let (op, _, utxos) = chain_utxo(100_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    // Overflowing output sum reports CheckTransaction, not panic.
     let half = (u64::MAX / 2) + 2;
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(half),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(half),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+    let overflow_tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![
+            rbitcoin_consensus::testutil::op_true_out(half),
+            rbitcoin_consensus::testutil::op_true_out(half),
         ],
-    };
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let err = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: false,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .expect_err("overflowing output sum");
-    assert!(
-        err == AcceptError::CheckTransaction("bad-txns-vout-negative".into()),
-        "got {err}"
     );
-}
-
-#[test]
-fn prepare_admit_rejects_negative_fee() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 100_001);
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
     let err = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: false,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
+        .prepare_admit(&overflow_tx, &utxos, TIP_OK, prepare_opts(false))
+        .expect_err("overflowing output sum");
+    assert_eq!(
+        err,
+        AcceptError::CheckTransaction("bad-txns-vout-negative".into())
+    );
+
+    // Negative fee rejected.
+    let err = mp
+        .prepare_admit(&spend_tx(op, 100_001), &utxos, TIP_OK, prepare_opts(false))
         .expect_err("outputs exceed inputs");
     assert!(matches!(err, AcceptError::Policy("negative fee")));
-}
 
-/// A vout past a tested member's outputs is a missing input, not an orphan
-/// waiting on a parent the walk already holds.
-#[test]
-fn prepare_admit_refuses_a_vout_past_a_tested_member() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
+    // Vout past a tested member's outputs is MissingPrevout, not an orphan.
     let parent = spend_tx(op, 99_000);
     let mut tested = TestedMembers::default();
     tested.push(Arc::new(parent.clone()));
     let past = OutPoint::new(parent.compute_txid(), 1);
-    let child = spend_tx(past, 98_000);
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
     let err = mp
         .prepare_admit(
-            &child,
+            &spend_tx(past, 98_000),
             &utxos,
             TIP_OK,
             PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
                 tested: Some(Arc::new(tested)),
+                ..prepare_opts(true)
             },
         )
         .expect_err("no such output");
-    assert!(err == AcceptError::MissingPrevout(past), "got {err}");
-}
+    assert_eq!(err, AcceptError::MissingPrevout(past));
 
-/// A package dry-run member may not replace. A conflict that enters the
-/// pool while the member's scripts run is refused after scripts too, not
-/// reported as a replacement.
-#[test]
-fn package_dry_run_member_refuses_a_conflict_that_arrives_during_scripts() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let low = spend_tx(op, 99_000);
+    // A package dry-run member refuses a conflict that enters the pool during scripts.
     let high = spend_tx(op, 50_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let prep = mp
         .prepare_admit(
             &high,
             &utxos,
             TIP_OK,
             PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
                 tested: Some(Arc::new(TestedMembers::default())),
+                ..prepare_opts(true)
             },
         )
         .expect("no conflict yet");
-    mp.accept_tx(&low, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
     let err = mp
         .evaluate_after_script(&high, prep)
         .expect_err("a dry-run member may not replace");
-    assert!(
-        err == AcceptError::Policy("bip125-replacement-disallowed"),
-        "got {err}"
-    );
+    assert_eq!(err, AcceptError::Policy("bip125-replacement-disallowed"));
 }
 
-/// Consensus script check must reject spends of real templates with empty witness.
-/// (Regression: accept used to skip verify and only apply Libre policy.)
+/// Consensus script check rejects empty-witness P2WPKH while Libre admits ACS
+/// and non-standard nVersion outside 1/2.
 #[test]
-fn reject_invalid_p2wpkh_script() {
+fn script_validation_and_nonstandard_version() {
     use bitcoin::WPubkeyHash;
 
     let dir = tmp_dir();
-    // Standard P2WPKH spk — not anyone-can-spend; empty witness fails.
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let wpkh = WPubkeyHash::from_byte_array([0x11; 20]);
-    let spk = ScriptBuf::new_p2wpkh(&wpkh);
     let op = OutPoint {
         txid: Txid::from_byte_array([0xab; 32]),
         vout: 0,
     };
-    let txout = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: spk,
+    let utxos = MapUtxoProvider {
+        map: HashMap::from([(
+            op,
+            coin(rbitcoin_consensus::testutil::tx_out(
+                100_000,
+                ScriptBuf::new_p2wpkh(&wpkh),
+            )),
+        )]),
     };
-    let mut map = HashMap::new();
-    map.insert(op, coin(txout));
-    let utxos = MapUtxoProvider { map };
-    let tx = spend_tx(op, 99_000); // empty scriptSig + empty witness
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let err = mp.accept_tx(&tx, &utxos, TIP_OK).unwrap_err();
-    assert!(
-        matches!(err, AcceptError::Script(_)),
-        "expected Script reject, got {err}"
-    );
+    let err = mp
+        .accept_tx(&spend_tx(op, 99_000), &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Script(_)), "got {err}");
     assert_eq!(mp.live_count(), 0);
-    // Sanity: ACS still accepted (Libre + consensus anyone-can-spend).
-    let (op2, _, utxos2) = chain_utxo(50_000);
-    let ok = spend_tx(op2, 49_000);
-    mp.accept_tx(&ok, &utxos2, TIP_OK).expect("ACS still ok");
-}
 
-#[test]
-fn accept_tx_nonstandard_version_is_ok() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 50_000);
-    tx.version = Version::non_standard(0xffff_ffffu32 as i32);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    mp.accept_tx(&tx, &utxos, TIP_OK)
+    let (ops, utxos2) = chain_coins(&[50_000, 100_000]);
+    mp.accept_tx(&spend_tx(ops[0], 49_000), &utxos2, TIP_OK)
+        .expect("ACS still ok");
+    let mut nonstd = spend_tx(ops[1], 50_000);
+    nonstd.version = Version::non_standard(0xffff_ffffu32 as i32);
+    mp.accept_tx(&nonstd, &utxos2, TIP_OK)
         .expect("Libre P2P admits nVersion outside 1/2");
 }
 
@@ -711,22 +548,14 @@ fn ver_tx(inputs: &[OutPoint], version: i32, outputs: Vec<TxOut>) -> Transaction
         lock_time: LockTime::ZERO,
         input: inputs
             .iter()
-            .map(|&previous_output| TxIn {
-                previous_output,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            })
+            .map(|&previous_output| rbitcoin_consensus::testutil::tx_in_out_rbf(previous_output))
             .collect(),
         output: outputs,
     }
 }
 
 fn pay(value: u64) -> TxOut {
-    TxOut {
-        value: Amount::from_sat(value),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    }
+    rbitcoin_consensus::testutil::op_true_out(value)
 }
 
 fn out_of(tx: &Transaction, vout: u32) -> OutPoint {
@@ -906,93 +735,91 @@ fn truc_sibling_eviction() {
     );
 }
 
-/// A sibling eviction must pay Core's absolute replacement fee. Libre's
-/// replace-by-feerate does not apply: a smaller sibling at a higher feerate
-/// but a lower fee would cut the pool's fee (Core `PaysForRBF`).
+/// Sibling eviction requires Core's absolute replacement fee (not RBFR), and a
+/// failed package put-back must not re-evict the restored sibling.
 #[test]
-fn truc_sibling_eviction_pays_the_absolute_fee() {
+fn truc_sibling_eviction_fee_and_failed_package_putback() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(500_000);
+    let (ops, mut utxos) = chain_coins(&[500_000, 500_000, 500_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = ver_tx(&[op], 3, vec![pay(200_000), pay(200_000)]);
-    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    // About 200 vB at 1,000 sat.
-    let first = ver_tx(
-        &[out_of(&parent, 0)],
+
+    // Smaller sibling at >1.25x feerate but lower absolute fee is rejected.
+    let parent1 = ver_tx(&[ops[0]], 3, vec![pay(200_000), pay(200_000)]);
+    mp.accept_tx(&parent1, &utxos, TIP_OK).unwrap();
+    let first1 = ver_tx(
+        &[out_of(&parent1, 0)],
         3,
         vec![pay(199_000), return_pad(130)],
     );
-    mp.accept_tx(&first, &utxos, TIP_OK).unwrap();
-    // About 61 vB at 600 sat: over 1.25x the feerate, less absolute fee.
-    let smaller = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(199_400)]);
+    mp.accept_tx(&first1, &utxos, TIP_OK).unwrap();
+    let smaller = ver_tx(&[out_of(&parent1, 1)], 3, vec![pay(199_400)]);
     let err = mp.accept_tx(&smaller, &utxos, TIP_OK).unwrap_err();
     assert!(matches!(err, AcceptError::RbfInsufficientSibling), "{err}");
-    assert!(mp.graph.contains(&first.compute_txid()));
-}
+    assert!(mp.graph.contains(&first1.compute_txid()));
 
-/// A package that fails puts back what it replaced. Re-admitting a lifted
-/// member afterwards must not evict that put-back child again while the
-/// caller is told the package failed.
-#[test]
-fn failed_package_putback_does_not_evict_a_sibling() {
-    let dir = tmp_dir();
-    let (ops, mut utxos) = chain_coins(&[500_000, 500_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = ver_tx(&[ops[0]], 3, vec![pay(200_000), pay(200_000)]);
-    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    let first = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(199_000)]);
-    mp.accept_tx(&first, &utxos, TIP_OK).unwrap();
-
-    // A paying sibling parked on a coin this node has not seen yet.
+    // Failed package puts back its replaced sibling without re-evicting it.
+    let parent2 = ver_tx(&[ops[1]], 3, vec![pay(200_000), pay(200_000)]);
+    mp.accept_tx(&parent2, &utxos, TIP_OK).unwrap();
+    let first2 = ver_tx(&[out_of(&parent2, 0)], 3, vec![pay(199_000)]);
+    mp.accept_tx(&first2, &utxos, TIP_OK).unwrap();
     let late = OutPoint {
         txid: Txid::from_byte_array([0xcd; 32]),
         vout: 0,
     };
-    let sibling = ver_tx(&[out_of(&parent, 1), late], 3, vec![pay(250_000)]);
+    let sibling = ver_tx(&[out_of(&parent2, 1), late], 3, vec![pay(250_000)]);
     let _ = mp.park_orphan_from(&sibling, BTreeSet::from([late.txid]), None);
     utxos.map.insert(late, coin(pay(100_000)));
-
-    // Two 0-value outputs: `dust`, after the sibling has committed.
-    let bad = ver_tx(&[ops[1]], 2, vec![pay(0), pay(0)]);
+    let bad = ver_tx(&[ops[2]], 2, vec![pay(0), pay(0)]);
     assert!(mp
         .accept_package(&[sibling.clone(), bad], &utxos, TIP_OK)
         .is_err());
-    assert!(mp.graph.contains(&first.compute_txid()));
+    assert!(mp.graph.contains(&first2.compute_txid()));
     assert!(!mp.graph.contains(&sibling.compute_txid()));
 }
 
-/// A single accept already met the fee floor at prepare. A floor that rises
-/// before its commit does not turn its sibling eviction into
-/// `TRUC-violation`.
+/// Staged TRUC commits: sibling eviction survives a floor rise between prepare
+/// and commit, and two staged children still obey the one-child limit.
 #[test]
-fn truc_sibling_eviction_survives_a_floor_rise_before_commit() {
+fn truc_staged_sibling_eviction_and_child_limit() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(500_000);
+    let (ops, utxos) = chain_coins(&[500_000, 500_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = ver_tx(&[op], 3, vec![pay(200_000), pay(200_000)]);
-    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    let first = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(199_000)]);
+
+    // Two staged children before either commits: the second sees the first.
+    let p_limit = ver_tx(&[ops[0]], 3, vec![pay(200_000), pay(200_000)]);
+    mp.accept_tx(&p_limit, &utxos, TIP_OK).unwrap();
+    let a = ver_tx(&[out_of(&p_limit, 0)], 3, vec![pay(150_000)]);
+    let b = ver_tx(&[out_of(&p_limit, 1)], 3, vec![pay(150_000)]);
+    let prep_a = mp
+        .prepare_admit(&a, &utxos, TIP_OK, prepare_opts(false))
+        .unwrap();
+    let prep_b = mp
+        .prepare_admit(&b, &utxos, TIP_OK, prepare_opts(false))
+        .unwrap();
+    mp.commit_after_script(Arc::new(a), prep_a).unwrap();
+    assert_truc_violation(mp.commit_after_script(Arc::new(b.clone()), prep_b));
+    assert!(!mp.graph.contains(&b.compute_txid()));
+
+    // A prepared sibling eviction still commits after the rolling floor rises.
+    let p_evict = ver_tx(&[ops[1]], 3, vec![pay(200_000), pay(200_000)]);
+    mp.accept_tx(&p_evict, &utxos, TIP_OK).unwrap();
+    let first = ver_tx(&[out_of(&p_evict, 0)], 3, vec![pay(199_000)]);
     mp.accept_tx(&first, &utxos, TIP_OK).unwrap();
-    // 10,000 sat on ~60 vB: well above min relay, below the raised floor.
-    let paying = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(190_000)]);
+    let paying = ver_tx(&[out_of(&p_evict, 1)], 3, vec![pay(190_000)]);
     let prep = mp
         .prepare_admit(
             &paying,
             &utxos,
             TIP_OK,
             PrepareOpts {
-                fee_delta: 0,
-                report_orphans: false,
-                min_relay: None,
-                waive: false,
                 sibling_eviction: SiblingEviction::On,
-                tested: None,
+                ..prepare_opts(false)
             },
         )
         .unwrap();
     mp.note_evicted_feerate(1_000_000);
     let r = mp
-        .commit_after_script(std::sync::Arc::new(paying.clone()), prep)
+        .commit_after_script(Arc::new(paying), prep)
         .expect("the sibling eviction still commits");
     assert!(
         r.replaced.contains(&first.compute_txid()),
@@ -1001,37 +828,10 @@ fn truc_sibling_eviction_survives_a_floor_rise_before_commit() {
     );
 }
 
-/// Two children staged before either commits: the second commit still sees
-/// the first, so a version-3 parent never ends up with two children.
-#[test]
-fn truc_child_limit_holds_across_staged_admits() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(500_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = ver_tx(&[op], 3, vec![pay(200_000), pay(200_000)]);
-    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    let a = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(150_000)]);
-    let b = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(150_000)]);
-    let opts = || PrepareOpts {
-        fee_delta: 0,
-        report_orphans: false,
-        min_relay: None,
-        waive: false,
-        sibling_eviction: SiblingEviction::Off,
-        tested: None,
-    };
-    let prep_a = mp.prepare_admit(&a, &utxos, TIP_OK, opts()).unwrap();
-    let prep_b = mp.prepare_admit(&b, &utxos, TIP_OK, opts()).unwrap();
-    mp.commit_after_script(std::sync::Arc::new(a.clone()), prep_a)
-        .unwrap();
-    assert_truc_violation(mp.commit_after_script(std::sync::Arc::new(b.clone()), prep_b));
-    assert!(!mp.graph.contains(&b.compute_txid()));
-}
-
 fn anchor_out() -> TxOut {
     TxOut {
         value: Amount::ZERO,
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
     }
 }
 
@@ -1099,13 +899,7 @@ fn zero_value_anchor_enters_with_the_child_that_spends_it() {
 /// `n` bare `OP_CHECKMULTISIG` outputs: legacy cost `n × 20 × 4`.
 fn multisig_outputs_tx(op: OutPoint, n: usize) -> Transaction {
     let mut tx = spend_tx(op, 1);
-    tx.output = vec![
-        TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0xae]),
-        };
-        n
-    ];
+    tx.output = vec![rbitcoin_consensus::testutil::tx_out(1, ScriptBuf::from_bytes(vec![0xae])); n];
     tx
 }
 
@@ -1136,13 +930,7 @@ fn p2sh_p2wsh_multisig_spends() -> (MapUtxoProvider, Transaction, Transaction) {
         (p2sh_op, ScriptBuf::new_p2sh(&redeem.script_hash())),
         (p2wsh_op, ScriptBuf::new_p2wsh(&redeem.wscript_hash())),
     ] {
-        map.insert(
-            op,
-            coin(TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: spk,
-            }),
-        );
+        map.insert(op, coin(rbitcoin_consensus::testutil::tx_out(100_000, spk)));
     }
     let mut p2sh = spend_tx(p2sh_op, 90_000);
     p2sh.input[0].script_sig = bitcoin::script::Builder::new()
@@ -1164,10 +952,10 @@ fn package_and_single_admits_record_sigop_cost() {
     let (utxos, parent, _) = p2sh_p2wsh_multisig_spends();
     let pid = parent.compute_txid();
     let mut child = spend_tx(OutPoint { txid: pid, vout: 0 }, 80_000);
-    child.output.push(TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0xae]),
-    });
+    child.output.push(rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes(vec![0xae]),
+    ));
     let pkg = [parent.clone(), child.clone()];
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     mp.accept_package(&pkg, &utxos, TIP_OK).expect("package");
@@ -1197,10 +985,10 @@ fn schema2_pool_recomputes_sigops_after_open() {
         },
         80_000,
     );
-    child.output.push(TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0xae]),
-    });
+    child.output.push(rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes(vec![0xae]),
+    ));
     let (gone_op, _, extra) = chain_utxo(100_000);
     utxos.map.extend(extra.map);
     let gone = spend_tx(gone_op, 90_000);
@@ -1253,33 +1041,49 @@ fn schema2_pool_recomputes_sigops_after_open() {
 }
 
 #[test]
-fn evaluate_after_script_rbf_leaves_conflict() {
+fn prepare_evaluate_and_commit_after_script_contracts() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let low = spend_tx(op, 99_000);
-    let high = spend_tx(op, 50_000);
-    let low_id = low.compute_txid();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    // prepare_admit stashes txid/wtxid and commit_after_script uses prep.chain_coins.
+    let tx = spend_tx(ops[0], 99_000);
+    let prep = mp
+        .prepare_admit(&tx, &utxos, TIP_OK, prepare_opts(true))
+        .unwrap();
+    assert_eq!(prep.txid, tx.compute_txid());
+    assert_eq!(prep.wtxid, tx.compute_wtxid());
+    mp.commit_after_script(Arc::new(tx.clone()), prep)
+        .expect("commit uses prep.chain_coins");
+    assert!(mp.graph.contains(&tx.compute_txid()));
+
+    // evaluate_after_script RBF preview leaves the conflict in place.
+    let low = spend_tx(ops[1], 99_000);
+    let high = spend_tx(ops[1], 50_000);
+    let low_id = low.compute_txid();
     mp.accept_tx(&low, &utxos, TIP_OK).unwrap();
     let prep = mp
-        .prepare_admit(
-            &high,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
+        .prepare_admit(&high, &utxos, TIP_OK, prepare_opts(true))
         .unwrap();
     let r = mp.evaluate_after_script(&high, prep).expect("preview");
     assert!(r.replaced.contains(&low_id));
     assert!(mp.graph.contains(&low_id));
     assert!(!mp.graph.contains(&high.compute_txid()));
+
+    // commit_after_script reports Durable("parent body missing") if parent body vanished.
+    let parent = spend_tx(ops[2], 90_000);
+    let pid = parent.compute_txid();
+    let child = spend_tx(OutPoint { txid: pid, vout: 0 }, 80_000);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    let prep = mp
+        .prepare_admit(&child, &utxos, TIP_OK, prepare_opts(true))
+        .unwrap();
+    mp.bodies.remove(&pid);
+    let err = mp.commit_after_script(Arc::new(child), prep).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Durable(ref s) if s == "parent body missing"),
+        "got {err}"
+    );
 }
 
 /// testmempoolaccept preview enforces cluster count and raw-weight vsize
@@ -1312,21 +1116,7 @@ fn prepare_and_preview_enforce_cluster_limits() {
         let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
         mp.set_cluster_limits(Some(count), Some(1)); // 1 kvB = 4_000 WU
         mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-        // Prepare alone refuses an over-limit child; one it admits also
-        // passes the same plan after scripts.
-        let prep = mp.prepare_admit(
-            child,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )?;
+        let prep = mp.prepare_admit(child, &utxos, TIP_OK, prepare_opts(true))?;
         let r = mp
             .evaluate_after_script(child, prep)
             .expect("prepare ran the same plan");
@@ -1352,105 +1142,15 @@ fn prepare_and_preview_enforce_cluster_limits() {
 }
 
 #[test]
-fn commit_after_script_does_not_take_utxo_provider() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 99_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let prep = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .unwrap();
-    mp.commit_after_script(std::sync::Arc::new(tx.clone()), prep)
-        .expect("commit uses prep.chain_coins");
-    assert!(mp.graph.contains(&tx.compute_txid()));
-}
-
-#[test]
-fn prepare_admit_stashes_txid() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 99_000);
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let prep = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(prep.txid, tx.compute_txid());
-    assert_eq!(prep.wtxid, tx.compute_wtxid());
-}
-
-#[test]
-fn commit_after_script_parent_body_missing_is_durable() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let parent = spend_tx(op, 90_000);
-    let pid = parent.compute_txid();
-    let child = spend_tx(OutPoint { txid: pid, vout: 0 }, 80_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    let prep = mp
-        .prepare_admit(
-            &child,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .unwrap();
-    mp.bodies.remove(&pid);
-    let err = mp
-        .commit_after_script(std::sync::Arc::new(child.clone()), prep)
-        .unwrap_err();
-    assert!(
-        matches!(err, AcceptError::Durable(ref s) if s == "parent body missing"),
-        "got {err}"
-    );
-}
-
-#[test]
-fn rbf_pays_helper() {
+fn rbf_and_pure_rbfr_fee_rules() {
     assert!(rbf_pays_for_replacement(10_000, 4000, 1000, 4000));
     assert!(!rbf_pays_for_replacement(1000, 4000, 10_000, 4000));
     assert!(!rbf_pays_for_replacement(1000, 4000, 1000, 4000));
-    // 1000 vB at 100000 sat vs 1001 vB at 100101 sat: true feerate is
-    // higher and the incremental ceiling is exact, but both truncated
-    // sat/kvB rates are 100000.
+    // Exact incremental ceiling even when truncated sat/kvB rates tie.
     assert!(rbf_pays_for_replacement(100_101, 4004, 100_000, 4000));
-    // One sat short of the incremental ceiling at the same vsize.
     assert!(!rbf_pays_for_replacement(100_099, 4000, 100_000, 4000));
     assert!(!rbf_pays_for_replacement(1, 0, 0, 4000));
-    // vsize 101_000 makes `fee * vsize` exceed u64::MAX for a fee still
-    // under MAX_MONEY. Same vsize, so the higher fee is a higher rate.
-    // The incremental ceiling at this vsize is 10_100 sat.
+    // Large fee * vsize exceeding u64::MAX under MAX_MONEY (ceiling 10_100 sat).
     let old_fee = 200_000_000_000_000u64;
     let weight = 404_000u64;
     assert!(rbf_pays_for_replacement(
@@ -1465,66 +1165,26 @@ fn rbf_pays_helper() {
         old_fee,
         weight
     ));
-}
 
-#[test]
-fn pure_rbfr_1_25x_ratio() {
-    // Same weight: new fee ≥ 1.25× old fee.
-    // old fee 1000 @ 4000 WU → need new ≥ 1250 same weight.
+    // Pure RBFR 1.25x ratio, zero/overflow edge cases, and fat conflict set bypass.
     assert!(pure_rbfr_pays(1_250, 4000, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_249, 4000, 1_000, 4000));
-    // Equal non-zero fees are not 1.25×. Two 0-fee parents are not either:
-    // `0 >= 0` must not count as paying.
     assert!(!pure_rbfr_pays(0, 4000, 0, 4000));
     assert!(!pure_rbfr_pays(0, 4000, 0, 8000));
     assert!(!rbf_allows_replacement(0, 4000, 0, 4000, 0, 4000));
     assert!(!pure_rbfr_pays(1_250, 0, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_250, 4000, 1_000, 0));
-    // Higher rate, lower absolute fee vs a fat conflict set still passes pure RBFR
-    // (BIP125 would fail): direct 1000@4000, conflict set pretends 50k@40k.
     assert!(!rbf_pays_for_replacement(2_000, 4000, 50_000, 40_000));
     assert!(pure_rbfr_pays(2_000, 4000, 1_000, 4000));
     assert!(rbf_allows_replacement(
         2_000, 4000, 50_000, 40_000, 1_000, 4000
     ));
-    // TESTING.md True journeys: pure arithmetic. A session cannot reach
-    // this product without a near-supply fee. Equal fees are not 1.25×.
-    // Saturating `u64` products both become `u64::MAX` and would pass.
     let near = u64::MAX / 4 + 1;
     assert!(!pure_rbfr_pays(near, 4000, near, 4000));
 }
 
 #[test]
-fn compact_reclaims_dead_and_preserves_live() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 90_000);
-    let txid = tx.compute_txid();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
-    let body_before = mp.store.body_logical_len().unwrap();
-    // Confirm-remove leaves a DEAD slot (body still holds the old payload).
-    mp.remove_for_block(&[txid]).unwrap();
-    // Re-accept so we have live + dead history in the body file.
-    mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
-    let (_f, live, dead) = mp.store.slot_stats();
-    assert_eq!(live, 1);
-    // remove_for_block may already have auto-compacted; either way compact is safe.
-    let _ = dead;
-    let (live_after, body_after) = mp.compact().unwrap();
-    assert_eq!(live_after, 1);
-    assert!(body_after <= body_before + 256);
-    assert_eq!(body_after, mp.store.body_logical_len().unwrap());
-    assert_eq!(mp.live_count(), 1);
-    mp.flush().unwrap();
-    let mp2 = ActiveMempool::open_or_create(&dir).unwrap();
-    assert_eq!(mp2.live_count(), 1);
-}
-
-/// `mempool_cluster.py` cleanup mines the mempool empty and `maybe_compact`
-/// rebuilds the graph. Overlay limits must survive that rebuild.
-#[test]
-fn compact_preserves_cluster_size_overlay() {
+fn compact_reclaims_dead_and_preserves_live_and_cluster_overlay() {
     let dir = tmp_dir();
     let (op, _, utxos) = chain_utxo(100_000);
     let tx = spend_tx(op, 90_000);
@@ -1533,10 +1193,27 @@ fn compact_preserves_cluster_size_overlay() {
     mp.set_cluster_limits(None, Some(10));
     assert_eq!(mp.graph.cluster_vsize_limit(), 10_000);
     mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
+    let body_before = mp.store.body_logical_len().unwrap();
+    // Confirm-remove leaves a DEAD slot, then re-accept produces live + dead body history.
     mp.remove_for_block(&[txid]).unwrap();
-    let _ = mp.maybe_compact().unwrap();
+    mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
+    let (_f, live, _dead) = mp.store.slot_stats();
+    assert_eq!(live, 1);
+    let (live_after, body_after) = mp.compact().unwrap();
+    assert_eq!(live_after, 1);
+    assert!(body_after <= body_before + 256);
+    assert_eq!(body_after, mp.store.body_logical_len().unwrap());
+    assert_eq!(mp.live_count(), 1);
+    assert_eq!(mp.graph.cluster_vsize_limit(), 10_000);
+    mp.flush().unwrap();
+    let mut mp2 = ActiveMempool::open_or_create(&dir).unwrap();
+    assert_eq!(mp2.live_count(), 1);
+    // Mining the pool empty and running maybe_compact preserves the cluster size overlay.
+    mp2.set_cluster_limits(None, Some(10));
+    mp2.remove_for_block(&[txid]).unwrap();
+    let _ = mp2.maybe_compact().unwrap();
     assert_eq!(
-        mp.graph.cluster_vsize_limit(),
+        mp2.graph.cluster_vsize_limit(),
         10_000,
         "compact must keep -limitclustersize overlay"
     );
@@ -1596,10 +1273,7 @@ fn accept_error_display_and_reject_paths() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50)],
     };
     assert!(matches!(
         mp.accept_tx(&cb, &utxos, TIP_OK),
@@ -1699,23 +1373,13 @@ fn accept_error_display_and_reject_paths() {
 
 #[test]
 fn witness_unexpected_script_is_not_txid_invalid() {
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([9; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_byte_array([9; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let stripped =
         AcceptError::Script("script verification failed: p2tr empty witness txid=00 vin=0".into());
     assert!(
@@ -1729,21 +1393,6 @@ fn witness_unexpected_script_is_not_txid_invalid() {
             Some(AcceptFailureRecord::Invalid(_))
         ),
         "non-witness script fail still poisons txid"
-    );
-}
-
-#[test]
-fn remove_txid_notes_extra_compact() {
-    let dir = tmp_dir();
-    let (op, txout, utxos) = chain_utxo(100_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let tx = spend_tx(op, txout.value.to_sat() - 1_000);
-    let txid = tx.compute_txid();
-    mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
-    mp.remove_txid(&txid, BLOCK).unwrap();
-    assert!(
-        mp.extra_compact_txs().any(|t| t.compute_txid() == txid),
-        "confirm/evict strip must keep the body for compact fill"
     );
 }
 
@@ -1778,106 +1427,40 @@ fn remove_txid_reports_a_failed_death_publication() {
 }
 
 #[test]
-fn remove_live_txids_deaths_survive_reopen() {
+fn removals_note_extra_compact_and_deaths_survive_reopen() {
     let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[50_000; 7]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let mut txs = Vec::new();
-    let mut map = HashMap::new();
-    for i in 0..6u8 {
-        let op = OutPoint {
-            txid: Txid::from_byte_array([i.saturating_add(1); 32]),
-            vout: 0,
-        };
-        let txout = TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        };
-        map.insert(op, coin(txout));
-        txs.push(spend_tx(op, 40_000));
-    }
-    let utxos = MapUtxoProvider { map };
+    let txs: Vec<Transaction> = ops.iter().map(|&op| spend_tx(op, 40_000)).collect();
     let ids: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
     for tx in &txs {
         mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
     }
     mp.flush().unwrap();
-    let n = mp.remove_live_txids(&ids[..2], BLOCK).unwrap();
-    assert_eq!(n, 2);
+
+    // remove_txid notes extra_compact for compact block fill.
+    mp.remove_txid(&ids[0], BLOCK).unwrap();
+    assert!(mp.extra_compact_txs().any(|t| t.compute_txid() == ids[0]));
+
+    // remove_live_txids deaths survive reopen.
+    assert_eq!(mp.remove_live_txids(&ids[1..3], BLOCK).unwrap(), 2);
     assert_eq!(mp.live_count(), 4);
     drop(mp);
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
-    assert_eq!(mp.live_count(), 4, "flushed strip must not resurrect");
-}
-
-#[test]
-fn remove_block_txids_confirmed_stay_gone_after_reopen() {
-    let dir = tmp_dir();
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let mut map = HashMap::new();
-    let mut ids = Vec::new();
-    for i in 0..6u8 {
-        let op = OutPoint {
-            txid: Txid::from_byte_array([i.saturating_add(1); 32]),
-            vout: 0,
-        };
-        let txout = TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        };
-        map.insert(op, coin(txout));
-        let tx = spend_tx(op, 40_000);
-        ids.push(tx.compute_txid());
-        mp.accept_tx(&tx, &MapUtxoProvider { map: map.clone() }, TIP_OK)
-            .unwrap();
-    }
-    mp.flush().unwrap();
-    let (n, conflicts) = mp.remove_block_txids(&ids[..2], &[]).unwrap();
+    assert_eq!(mp.live_count(), 4, "flushed strip must not resurrect");
+
+    // remove_block_txids deaths survive reopen.
+    let (n, conflicts) = mp.remove_block_txids(&ids[3..5], &[]).unwrap();
     assert_eq!(n, 2);
     assert!(conflicts.is_empty());
-    assert_eq!(mp.live_count(), 4);
+    assert_eq!(mp.live_count(), 2);
     drop(mp);
     let mp = ActiveMempool::open_or_create(&dir).unwrap();
     assert_eq!(
         mp.live_count(),
-        4,
-        "a mined tx must not come back after a restart"
+        2,
+        "mined txs must not resurrect on restart"
     );
-}
-
-#[test]
-fn remember_extra_compact_skips_coinbase() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let cb = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(vec![0x01, 0x01]),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert!(cb.is_coinbase());
-    mp.remember_extra_compact(&cb);
-    assert_eq!(
-        mp.extra_compact_txs().count(),
-        0,
-        "coinbase prefill must not consume extra_compact"
-    );
-    let spend = spend_tx(
-        OutPoint {
-            txid: Txid::from_byte_array([0x11; 32]),
-            vout: 0,
-        },
-        1_000,
-    );
-    mp.remember_extra_compact(&spend);
-    assert_eq!(mp.extra_compact_txs().count(), 1);
 }
 
 fn padded_spend(tag: u8, script_len: usize) -> Transaction {
@@ -1896,44 +1479,6 @@ fn serialized_len(tx: &Transaction) -> usize {
     bitcoin::consensus::encode::serialize(tx).len()
 }
 
-/// The extra pool keeps at most [`EXTRA_COMPACT_BYTES`] of serialized
-/// transactions. A body larger than the cap is skipped and the pool stays.
-#[test]
-fn extra_compact_bounds_total_bytes() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let first = padded_spend(0x21, 2_000_000);
-    let second = padded_spend(0x22, 2_000_000);
-    let huge = padded_spend(0x23, EXTRA_COMPACT_BYTES);
-    mp.remember_extra_compact(&first);
-    mp.remember_extra_compact(&second);
-    let held: usize = mp.extra_compact_txs().map(serialized_len).sum();
-    assert!(
-        held <= EXTRA_COMPACT_BYTES,
-        "two bodies over the cap must evict the oldest"
-    );
-    assert!(mp.extra_by_txid(second.compute_txid()).is_some());
-    assert!(
-        mp.extra_by_txid(first.compute_txid()).is_none(),
-        "the older body is the one evicted"
-    );
-    let kept = mp.extra_compact_txs().count();
-    mp.remember_extra_compact(&huge);
-    assert!(mp.extra_by_txid(huge.compute_txid()).is_none());
-    assert_eq!(
-        mp.extra_compact_txs().count(),
-        kept,
-        "an oversized body must not empty the pool"
-    );
-    assert_eq!(
-        mp.extra_compact_bytes,
-        mp.extra_compact_txs().map(serialized_len).sum::<usize>()
-    );
-    mp.remember_extra_compact(&second);
-    assert_eq!(mp.extra_compact_txs().count(), 1);
-    assert_eq!(mp.extra_compact_bytes, serialized_len(&second));
-}
-
 fn spend_with_serialized_len(tag: u8, len: usize) -> Transaction {
     // 70_000 keeps the script-length varint in the same width as a
     // multi-megabyte body, so the overhead stays fixed.
@@ -1944,12 +1489,58 @@ fn spend_with_serialized_len(tag: u8, len: usize) -> Transaction {
     tx
 }
 
-/// A body of exactly the byte cap is kept. One byte over is not. Two bodies
-/// that sum to the cap are both kept.
+fn witness_body(tag: u8, witness_len: usize) -> Transaction {
+    let mut tx = padded_spend(tag, 0);
+    tx.input[0].witness = Witness::from_slice(&[vec![0u8; witness_len]]);
+    tx
+}
+
+/// Extra compact pool skips coinbase, enforces `EXTRA_COMPACT_BYTES` (evicting
+/// oldest, ignoring oversized, deduplicating re-remember), and accepts exact cap
+/// and exact sum-to-cap pairs.
 #[test]
-fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
+fn extra_compact_coinbase_skip_and_byte_cap_bounds() {
     let dir = tmp_dir();
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let cb = Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::from_bytes(vec![0x01, 0x01]),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
+    };
+    assert!(cb.is_coinbase());
+    mp.remember_extra_compact(&cb);
+    assert_eq!(mp.extra_compact_txs().count(), 0);
+    mp.remember_extra_compact(&padded_spend(0x11, 0));
+    assert_eq!(mp.extra_compact_txs().count(), 1);
+
+    let first = padded_spend(0x21, 2_000_000);
+    let second = padded_spend(0x22, 2_000_000);
+    let huge = padded_spend(0x23, EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&first);
+    mp.remember_extra_compact(&second);
+    let held: usize = mp.extra_compact_txs().map(serialized_len).sum();
+    assert!(held <= EXTRA_COMPACT_BYTES);
+    assert!(mp.extra_by_txid(second.compute_txid()).is_some());
+    assert!(mp.extra_by_txid(first.compute_txid()).is_none());
+    let kept = mp.extra_compact_txs().count();
+    mp.remember_extra_compact(&huge);
+    assert!(mp.extra_by_txid(huge.compute_txid()).is_none());
+    assert_eq!(mp.extra_compact_txs().count(), kept);
+    assert_eq!(
+        mp.extra_compact_bytes,
+        mp.extra_compact_txs().map(serialized_len).sum::<usize>()
+    );
+    mp.remember_extra_compact(&second);
+    assert_eq!(mp.extra_compact_txs().count(), 1);
+    assert_eq!(mp.extra_compact_bytes, serialized_len(&second));
+
+    // Exact byte cap kept, cap+1 rejected, and two bodies summing to cap both kept.
     let exact = spend_with_serialized_len(0x31, EXTRA_COMPACT_BYTES);
     mp.remember_extra_compact(&exact);
     assert!(mp.extra_by_txid(exact.compute_txid()).is_some());
@@ -1958,10 +1549,7 @@ fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
     mp.remember_extra_compact(&over);
     assert!(mp.extra_by_txid(over.compute_txid()).is_none());
     assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let left = spend_with_serialized_len(0x41, 1_500_000);
     let right = spend_with_serialized_len(0x42, EXTRA_COMPACT_BYTES - 1_500_000);
     mp.remember_extra_compact(&left);
@@ -1970,35 +1558,10 @@ fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
     assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
 }
 
-/// The count cap evicts the oldest body once the pool already holds
-/// [`EXTRA_COMPACT_CAP`] entries. Byte size is not what forces that eviction.
+/// Extra compact pool evicts oldest at `EXTRA_COMPACT_CAP` and counts witness
+/// bytes (`total_size`, not `base_size`) toward the byte cap.
 #[test]
-fn extra_compact_keeps_at_most_the_count_cap() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let txs: Vec<Transaction> = (0..EXTRA_COMPACT_CAP + 1)
-        .map(|i| padded_spend(i as u8, 0))
-        .collect();
-    for tx in &txs {
-        mp.remember_extra_compact(tx);
-    }
-    assert_eq!(mp.extra_compact_txs().count(), EXTRA_COMPACT_CAP);
-    assert!(mp.extra_by_txid(txs[0].compute_txid()).is_none());
-    assert!(mp.extra_by_txid(txs[1].compute_txid()).is_some());
-    assert!(mp
-        .extra_by_txid(txs[EXTRA_COMPACT_CAP].compute_txid())
-        .is_some());
-}
-
-fn witness_body(tag: u8, witness_len: usize) -> Transaction {
-    let mut tx = padded_spend(tag, 0);
-    tx.input[0].witness = Witness::from_slice(&[vec![0u8; witness_len]]);
-    tx
-}
-
-/// Witness bytes count toward the cap. `base_size` does not.
-#[test]
-fn extra_compact_counts_witness_bytes() {
+fn extra_compact_count_cap_and_witness_bytes() {
     let dir = tmp_dir();
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let over = witness_body(0x71, EXTRA_COMPACT_BYTES);
@@ -2015,6 +1578,21 @@ fn extra_compact_counts_witness_bytes() {
     assert!(kept.total_size() <= EXTRA_COMPACT_BYTES);
     mp.remember_extra_compact(&kept);
     assert_eq!(mp.extra_compact_bytes, kept.total_size());
+
+    let dir2 = tmp_dir();
+    let mut mp2 = ActiveMempool::open_or_create(&dir2).unwrap();
+    let txs: Vec<Transaction> = (0..EXTRA_COMPACT_CAP + 1)
+        .map(|i| padded_spend(i as u8, 0))
+        .collect();
+    for tx in &txs {
+        mp2.remember_extra_compact(tx);
+    }
+    assert_eq!(mp2.extra_compact_txs().count(), EXTRA_COMPACT_CAP);
+    assert!(mp2.extra_by_txid(txs[0].compute_txid()).is_none());
+    assert!(mp2.extra_by_txid(txs[1].compute_txid()).is_some());
+    assert!(mp2
+        .extra_by_txid(txs[EXTRA_COMPACT_CAP].compute_txid())
+        .is_some());
 }
 
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
@@ -2054,13 +1632,7 @@ fn accept_grows_legacy_tiny_slot_table() {
             vout: 0,
         };
         let mut map = HashMap::new();
-        map.insert(
-            op,
-            coin(TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }),
-        );
+        map.insert(op, coin(rbitcoin_consensus::testutil::op_true_out(100_000)));
         let utxos = MapUtxoProvider { map };
         let tx = spend_tx(op, 99_000);
         mp.accept_tx(&tx, &utxos, TIP_OK)
@@ -2073,13 +1645,7 @@ fn accept_grows_legacy_tiny_slot_table() {
         vout: 0,
     };
     let mut map = HashMap::new();
-    map.insert(
-        op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }),
-    );
+    map.insert(op, coin(rbitcoin_consensus::testutil::op_true_out(100_000)));
     let utxos = MapUtxoProvider { map };
     let tx = spend_tx(op, 99_000);
     let r = mp.accept_tx(&tx, &utxos, TIP_OK);
@@ -2123,10 +1689,7 @@ fn witness_sigops_spend(n: usize, pad: usize) -> (MapUtxoProvider, Transaction) 
     let spk = ScriptBuf::new_p2wsh(&ws.wscript_hash());
     let map = HashMap::from([(
         op,
-        coin(TxOut {
-            value: Amount::from_sat(1_000_000),
-            script_pubkey: spk,
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(1_000_000, spk)),
     )]);
     let mut tx = spend_tx(op, 0);
     tx.input[0].witness = Witness::from_slice(&[ws.as_bytes()]);
@@ -2165,26 +1728,13 @@ fn package_admits_its_parked_child() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000, 100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: ops[0],
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(40_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(40_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+    let parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(ops[0])],
+        vec![
+            rbitcoin_consensus::testutil::op_true_out(40_000),
+            rbitcoin_consensus::testutil::op_true_out(40_000),
         ],
-    };
+    );
     let parent_id = parent.compute_txid();
     let child = spend_tx(
         OutPoint {
@@ -2259,34 +1809,13 @@ fn promote_keeps_orphan_that_still_misses_a_parent() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent_a = spend_tx(ops[0], 99_000);
     let parent_b = spend_tx(ops[1], 99_000);
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_a.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_b.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_a.compute_txid(), 0),
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_b.compute_txid(), 0),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(197_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(197_000)],
+    );
     let child_id = child.compute_txid();
     let err = mp.accept_tx(&child, &utxos, TIP_OK).unwrap_err();
     assert!(
@@ -2525,13 +2054,7 @@ fn coins(specs: &[(u8, u64)]) -> MapUtxoProvider {
             txid: Txid::from_byte_array([tag; 32]),
             vout: 0,
         };
-        map.insert(
-            op,
-            coin(TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }),
-        );
+        map.insert(op, coin(rbitcoin_consensus::testutil::op_true_out(value)));
     }
     MapUtxoProvider { map }
 }
@@ -2572,34 +2095,16 @@ fn child_evicted_with_anchor(
     let input_value = replacement.output[0].value.to_sat() + anchor.output[0].value.to_sat();
     let mut n = 1usize;
     loop {
-        let tx = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![
-                TxIn {
-                    previous_output: OutPoint {
-                        txid: replacement.compute_txid(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                },
-                TxIn {
-                    previous_output: OutPoint {
-                        txid: anchor.compute_txid(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                },
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![
+                rbitcoin_consensus::testutil::tx_in_rbf(replacement.compute_txid(), 0),
+                rbitcoin_consensus::testutil::tx_in_rbf(anchor.compute_txid(), 0),
             ],
-            output: vec![TxOut {
-                value: Amount::from_sat(input_value - fee),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51; n]),
-            }],
-        };
+            vec![rbitcoin_consensus::testutil::tx_out(
+                input_value - fee,
+                ScriptBuf::from_bytes(vec![0x51; n]),
+            )],
+        );
         if tx.weight().to_wu() > over_wu {
             return tx;
         }
@@ -2743,6 +2248,33 @@ fn maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains() {
     );
 }
 
+/// The slot table is full and the pool is at its weight limit. A new tx
+/// that pays less than every resident would take a resident's slot and then
+/// be dropped by the weight trim. It is refused before the resident leaves.
+#[test]
+fn slot_cap_keeps_the_resident_when_the_trim_would_drop_the_new_tx() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let residents = [
+        spend_tx(ops[0], 90_000),
+        spend_tx(ops[1], 80_000),
+        spend_tx(ops[2], 70_000),
+    ];
+    for tx in &residents {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.store.testing_pin_full_slot_table();
+    mp.max_weight = mp.graph.total_weight();
+    let cheap = ver_tx(&[ops[3]], 2, vec![pay(49_500), pay(49_500)]);
+    assert!(cheap.weight().to_wu() > residents[0].weight().to_wu());
+    let err = mp.accept_tx(&cheap, &utxos, TIP_OK).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    for tx in &residents {
+        assert!(mp.graph.contains(&tx.compute_txid()), "resident stays");
+    }
+}
+
 /// A pool pinned at its slot cap reuses the slot each admit evicts, so the
 /// dead payload that slot named stays in the body while the new admit appends.
 /// Dead slot counts stay at zero after every append, so a body that only
@@ -2828,114 +2360,64 @@ fn restored_victims_keep_their_trust_across_a_compaction() {
     }
 }
 
-/// Prepare/commit gap. A second `sendrawtransaction` takes `accept_tx`,
-/// not a `PreparedAdmit` another thread already committed. The hub hits
-/// this when the tx lands between prepare and commit.
+/// Prepare/commit duplicate gap, Core `IsChildWithParentsTree`, and recent-reject/extra caps.
 #[test]
-fn duplicate_commit_after_prepare_is_duplicate() {
+fn duplicate_commit_package_tree_and_recent_reject_caps() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 90_000);
+    let (ops, utxos) = chain_coins(&[100_000, 50_000, 40_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    // Duplicate commit after prepare returns Duplicate.
+    let tx = spend_tx(ops[0], 90_000);
     let prep = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: false,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
+        .prepare_admit(&tx, &utxos, TIP_OK, prepare_opts(false))
         .unwrap();
     mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
     let err = mp
-        .commit_after_script(std::sync::Arc::new(tx.clone()), prep)
+        .commit_after_script(Arc::new(tx.clone()), prep)
         .unwrap_err();
     assert!(matches!(err, AcceptError::Duplicate(_)), "got {err}");
-}
 
-/// Core `IsChildWithParentsTree` for `submitpackage` when
-/// `RpcContext::package_dialect` is on (the node's
-/// `RBITCOIN_RPC_PACKAGE_DIALECT`). A session with the flag rejects a package
-/// whose last tx does not spend every other member, or whose parents spend
-/// each other.
-#[test]
-fn package_tree_requires_the_child_to_spend_each_member() {
-    let (op, _, _) = chain_utxo(100_000);
-    let parent = spend_tx(op, 90_000);
-    let child = spend_tx(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        80_000,
-    );
+    // Core `IsChildWithParentsTree` shape checks.
+    let child = spend_tx(OutPoint::new(tx.compute_txid(), 0), 80_000);
     assert!(!ActiveMempool::package_is_child_with_parents_tree(
-        std::slice::from_ref(&parent)
+        std::slice::from_ref(&tx)
     ));
     assert!(ActiveMempool::package_is_child_with_parents_tree(&[
-        parent.clone(),
+        tx.clone(),
         child.clone()
     ]));
     assert!(!ActiveMempool::package_is_child_with_parents_tree(&[
         child.clone(),
-        parent.clone()
+        tx.clone()
     ]));
-    // The grandchild spends both, but `child` spends `parent`.
     let mut grandchild = child.clone();
     grandchild.input.push(TxIn {
-        previous_output: OutPoint {
-            txid: child.compute_txid(),
-            vout: 0,
-        },
+        previous_output: OutPoint::new(child.compute_txid(), 0),
         ..child.input[0].clone()
     });
     assert!(!ActiveMempool::package_is_child_with_parents_tree(&[
-        parent, child, grandchild
+        tx, child, grandchild
     ]));
-}
 
-/// Recent-reject and extra-txn maps. No RPC returns them. A later peer
-/// announcement of the same invalid txid consults the map instead of
-/// re-running script.
-#[test]
-fn recent_rejects_keep_every_id_under_the_cap() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let a = Txid::from_byte_array([0x11; 32]);
-    let b = Txid::from_byte_array([0x22; 32]);
-    mp.note_invalid(a);
-    mp.note_invalid(b);
-    assert!(mp.recent_invalid.contains(&a));
-    assert!(mp.recent_invalid.contains(&b));
-    let (op, _, _) = chain_utxo(50_000);
-    let t1 = spend_tx(op, 40_000);
-    let (op2, _, _) = chain_utxo(40_000);
-    let t2 = spend_tx(op2, 30_000);
+    // Extra-txn map + recent_invalid cap keeps oldest and ignores past-cap ids.
+    let t1 = spend_tx(ops[1], 40_000);
+    let t2 = spend_tx(ops[2], 30_000);
     mp.note_extra(&t1);
     mp.note_extra(&t2);
     assert!(mp.extra_by_txid(t1.compute_txid()).is_some());
     assert!(mp.extra_by_txid(t2.compute_txid()).is_some());
-}
 
-/// Filling the invalid set must not erase the oldest id. A new id past
-/// the cap is not stored.
-#[test]
-fn recent_invalid_keeps_the_oldest() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let first = Txid::from_byte_array({
         let mut b = [0u8; 32];
         b[0] = 1;
         b
     });
+    let second = Txid::from_byte_array([0x22; 32]);
     mp.note_invalid(first);
-    // 2..4097 is 4095 ids and does not collide with `first`.
+    mp.note_invalid(second);
+    assert!(mp.recent_invalid.contains(&first));
+    assert!(mp.recent_invalid.contains(&second));
     for i in 2..4_097u32 {
         let mut b = [0u8; 32];
         b[0..4].copy_from_slice(&i.to_le_bytes());
@@ -3026,13 +2508,7 @@ fn trust_kept_survives_failed_replacement_and_restart() {
         vout: 0,
     };
     let mut map = HashMap::new();
-    map.insert(
-        op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }),
-    );
+    map.insert(op, coin(rbitcoin_consensus::testutil::op_true_out(100_000)));
     let utxos = MapUtxoProvider { map };
     let mut victim = spend_tx(op, 99_000);
     victim.lock_time = LockTime::from_height(500).unwrap();
@@ -3088,10 +2564,10 @@ fn review_trust_flag_off_does_not_restore_bad_script() {
     let mut map = HashMap::new();
     map.insert(
         op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::new_p2wpkh(&wpkh),
+        )),
     );
     let utxos = MapUtxoProvider { map };
     let mut bad = spend_tx(op, 99_000);
@@ -3149,10 +2625,10 @@ fn review_trust_flag_off_unlink_failure_keeps_the_mark() {
     let mut map = HashMap::new();
     map.insert(
         op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::new_p2wpkh(&wpkh),
+        )),
     );
     let utxos = MapUtxoProvider { map };
     let mut bad = spend_tx(op, 99_000);
@@ -3194,10 +2670,10 @@ fn review_trust_flag_off_child_unlink_keeps_the_mark() {
     let mut map = HashMap::new();
     map.insert(
         op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::new_p2wpkh(&wpkh),
+        )),
     );
     let utxos = MapUtxoProvider { map };
     let mut bad = spend_tx(op, 99_000);
@@ -3247,10 +2723,10 @@ fn review_trust_flag_off_duplicate_live_slot_is_not_ordinary() {
     let mut map = HashMap::new();
     map.insert(
         op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::new_p2wpkh(&wpkh),
+        )),
     );
     let utxos = MapUtxoProvider { map };
     let mut bad = spend_tx(op, 99_000);
@@ -3300,151 +2776,113 @@ fn duplicate_live_trust_slot(mp: &mut ActiveMempool) {
     mp.store.set_live_count(mp.store.live_count + 1);
 }
 
-/// A waived admit that does not warn is not marked, and a restart does not
-/// bring the mark back.
+/// Clean waived admits are never marked; a warned tx put back while valid keeps
+/// its trust mark across flush and restart.
 #[test]
-fn review_trust_clean_admit_is_not_marked() {
+fn review_trust_clean_admit_and_restored_mark_survive_restart() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 99_000);
-    tx.lock_time = LockTime::from_height(500).unwrap();
-    tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let lock_tx = |op| {
+        let mut tx = spend_tx(op, 99_000);
+        tx.lock_time = LockTime::from_height(500).unwrap();
+        tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+        tx
+    };
+    let low = ChainTipCtx {
+        height: 100,
+        mtp: u32::MAX,
+    };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let id = admit_waived(&mut mp, &tx, &utxos, TIP_OK)
+
+    let clean_id = admit_waived(&mut mp, &lock_tx(ops[0]), &utxos, TIP_OK)
         .expect("final at TIP_OK")
         .txid;
-    assert!(!mp.trust_kept.contains(&id), "a clean admit was marked");
-    mp.flush().unwrap();
-    drop(mp);
-    let again = ActiveMempool::open_or_create(&dir).unwrap();
-    assert!(again.graph.contains(&id));
-    assert!(!again.trust_kept.contains(&id));
-}
+    assert!(!mp.trust_kept.contains(&clean_id));
 
-/// A warned tx put back while it is currently valid keeps the slot byte.
-#[test]
-fn review_trust_restored_mark_survives_restart() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 99_000);
-    tx.lock_time = LockTime::from_height(500).unwrap();
-    tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let low = ChainTipCtx {
-        height: 100,
-        mtp: u32::MAX,
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let id = admit_waived(&mut mp, &tx, &utxos, low)
+    let warned_id = admit_waived(&mut mp, &lock_tx(ops[1]), &utxos, low)
         .expect("nonfinal")
         .txid;
-    assert!(mp.trust_kept.contains(&id));
+    assert!(mp.trust_kept.contains(&warned_id));
     mp.store.fail_next_append = true;
     let err = mp
-        .accept_tx(&spend_tx(op, 90_000), &utxos, TIP_OK)
+        .accept_tx(&spend_tx(ops[1], 90_000), &utxos, TIP_OK)
         .expect_err("replacement insert fails");
     assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
-    assert!(mp.graph.contains(&id));
-    assert!(mp.trust_kept.contains(&id));
+    assert!(mp.graph.contains(&warned_id));
+    assert!(mp.trust_kept.contains(&warned_id));
+
     mp.flush().unwrap();
     drop(mp);
     let again = ActiveMempool::open_or_create(&dir).unwrap();
-    assert!(again.graph.contains(&id), "restart dropped the warned tx");
-    assert!(again.trust_kept.contains(&id), "restart dropped the mark");
+    assert!(again.graph.contains(&clean_id));
+    assert!(!again.trust_kept.contains(&clean_id));
+    assert!(again.graph.contains(&warned_id));
+    assert!(again.trust_kept.contains(&warned_id));
 }
 
-/// A package that fails after replacing a warned tx puts that tx back marked.
+/// Package rollback preserves a warned victim's mark, a failed restore drops
+/// it, and a failed victim re-accept restores the pool tx it replaced.
 #[test]
-fn review_trust_package_rollback_keeps_warned_victim() {
+fn review_trust_rollback_failed_restore_and_victim_reaccept() {
     let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 99_000);
-    tx.lock_time = LockTime::from_height(500).unwrap();
-    tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000]);
+    let lock_tx = |op, val| {
+        let mut tx = spend_tx(op, val);
+        tx.lock_time = LockTime::from_height(500).unwrap();
+        tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+        tx
+    };
     let low = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let id = admit_waived(&mut mp, &tx, &utxos, low)
+
+    // Failed package puts back warned victim with mark intact.
+    let id1 = admit_waived(&mut mp, &lock_tx(ops[0], 99_000), &utxos, low)
         .expect("nonfinal")
         .txid;
-    let replacement = spend_tx(op, 90_000);
-    let mut child = spend_tx(
-        OutPoint {
-            txid: replacement.compute_txid(),
-            vout: 0,
-        },
-        80_000,
-    );
-    child.lock_time = LockTime::from_height(500).unwrap();
-    child.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    let repl1 = spend_tx(ops[0], 90_000);
+    let child = lock_tx(OutPoint::new(repl1.compute_txid(), 0), 80_000);
     let err = mp
-        .accept_package(&[replacement.clone(), child], &utxos, low)
+        .accept_package(&[repl1.clone(), child], &utxos, low)
         .unwrap_err();
     assert!(matches!(err, AcceptError::NotFinal), "{err}");
-    assert!(!mp.graph.contains(&replacement.compute_txid()));
-    assert!(
-        mp.graph.contains(&id),
-        "failed package lost the warned victim"
-    );
-    assert!(mp.trust_kept.contains(&id));
-}
+    assert!(!mp.graph.contains(&repl1.compute_txid()));
+    assert!(mp.graph.contains(&id1));
+    assert!(mp.trust_kept.contains(&id1));
 
-/// A victim that cannot be put back does not keep its mark.
-#[test]
-fn review_trust_failed_restore_drops_mark() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 99_000);
-    tx.lock_time = LockTime::from_height(500).unwrap();
-    tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let low = ChainTipCtx {
-        height: 100,
-        mtp: u32::MAX,
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let id = admit_waived(&mut mp, &tx, &utxos, low)
+    // Victim that cannot be restored drops its mark.
+    let id2 = admit_waived(&mut mp, &lock_tx(ops[1], 99_000), &utxos, low)
         .expect("nonfinal")
         .txid;
-    let replacement = spend_tx(op, 90_000);
+    let repl2 = spend_tx(ops[1], 90_000);
     let prep = mp
         .prepare_admit(
-            &replacement,
+            &repl2,
             &utxos,
             TIP_OK,
             PrepareOpts {
-                fee_delta: 0,
-                report_orphans: false,
                 min_relay: Some(0),
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
+                ..prepare_opts(false)
             },
         )
         .expect("replacement prepares");
     mp.store.fail_next_append = true;
-    assert!(mp
-        .commit_after_script(std::sync::Arc::new(replacement.clone()), prep)
-        .is_err());
+    assert!(mp.commit_after_script(Arc::new(repl2), prep).is_err());
     let empty = MapUtxoProvider {
         map: HashMap::new(),
     };
     mp.restore_undone(&empty, low);
-    assert!(!mp.graph.contains(&id));
-    assert!(!mp.trust_kept.contains(&id), "absent tx still marked");
-}
+    assert!(!mp.graph.contains(&id2));
+    assert!(!mp.trust_kept.contains(&id2), "absent tx still marked");
 
-/// A reorg victim whose re-accept replaces a pool tx and then fails its
-/// append put that pool tx back: `restore_victims` restores the commit's
-/// undone replacement before it moves to the next victim.
-#[test]
-fn failed_victim_reaccept_restores_the_pool_tx_it_replaced() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let pool_tx = spend_tx(op, 90_000);
-    let pool_id = mp.accept_tx(&pool_tx, &utxos, TIP_OK).unwrap().txid;
-    let victim = spend_tx(op, 50_000);
+    // Failed victim re-accept restores the pool tx it replaced.
+    let pool_id = mp
+        .accept_tx(&spend_tx(ops[2], 90_000), &utxos, TIP_OK)
+        .unwrap()
+        .txid;
+    let victim = spend_tx(ops[2], 50_000);
     let victim_id = victim.compute_txid();
     mp.store.fail_next_append = true;
     let noted = mp.restore_victims(
@@ -3454,11 +2892,8 @@ fn failed_victim_reaccept_restores_the_pool_tx_it_replaced() {
         TIP_OK,
         RestoreOrphans::Defer,
     );
-    assert!(!mp.graph.contains(&victim_id), "the append failed");
-    assert!(
-        mp.graph.contains(&pool_id),
-        "the replaced pool tx is back after the failed commit"
-    );
+    assert!(!mp.graph.contains(&victim_id));
+    assert!(mp.graph.contains(&pool_id));
     assert_eq!(noted, vec![pool_id]);
     assert!(mp.undone_replacements.is_empty());
 }
@@ -3518,15 +2953,12 @@ fn trust_peer_admit_keeps_fee_and_marks() {
         txid: Txid::from_byte_array([0xab; 32]),
         vout: 0,
     };
-    let txout = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: spk,
-    };
+    let txout = rbitcoin_consensus::testutil::tx_out(100_000, spk);
     let mut map = HashMap::new();
     map.insert(op, coin(txout));
     let utxos = MapUtxoProvider { map };
     let mut parent = spend_tx(op, 99_000);
-    parent.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+    parent.output[0].script_pubkey = rbitcoin_consensus::testutil::op_true_script();
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
 
     rbitcoin_log::capture_logs(false);
@@ -3577,7 +3009,7 @@ fn trust_peer_admit_keeps_fee_and_marks() {
     let mut dusty = spend_tx(op, 0);
     dusty.lock_time = LockTime::from_height(500).unwrap();
     dusty.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    dusty.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+    dusty.output[0].script_pubkey = rbitcoin_consensus::testutil::op_true_script();
     rbitcoin_log::capture_logs(true);
     let policy = mp.accept_tx(&dusty, &utxos, TIP_OK).unwrap_err();
     assert!(matches!(policy, AcceptError::Policy("dust")), "{policy}");
@@ -3598,10 +3030,7 @@ fn waived_lock_faults_are_marked(mp: &mut ActiveMempool) -> (OutPoint, MapUtxoPr
     let mut nmap = HashMap::new();
     nmap.insert(
         op_n,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }),
+        coin(rbitcoin_consensus::testutil::op_true_out(100_000)),
     );
     let nutxos = MapUtxoProvider { map: nmap };
     let mut nonfinal = spend_tx(op_n, 99_000);
@@ -3632,10 +3061,7 @@ fn waived_lock_faults_are_marked(mp: &mut ActiveMempool) -> (OutPoint, MapUtxoPr
     imap.insert(
         op_i,
         Coin {
-            txout: TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            txout: rbitcoin_consensus::testutil::op_true_out(50_0000_0000),
             create_height: 50,
             create_mtp: 0,
             is_coinbase: true,
@@ -3657,10 +3083,7 @@ fn waived_lock_faults_are_marked(mp: &mut ActiveMempool) -> (OutPoint, MapUtxoPr
     bmap.insert(
         op_b,
         Coin {
-            txout: TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            txout: rbitcoin_consensus::testutil::op_true_out(50_000),
             create_height: 10,
             create_mtp: 1_000_000,
             is_coinbase: false,
@@ -3723,13 +3146,7 @@ fn review_trust_applied_tx_logs_after_commit() {
         vout: 0,
     };
     let mut map = HashMap::new();
-    map.insert(
-        op,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: spk,
-        }),
-    );
+    map.insert(op, coin(rbitcoin_consensus::testutil::tx_out(100_000, spk)));
     let utxos = MapUtxoProvider { map };
     let mut bad = spend_tx(op, 99_000);
     bad.input[0].witness = Witness::from_slice(&[vec![0x01]]);
@@ -3760,10 +3177,10 @@ fn review_trust_applied_tx_logs_after_commit() {
     let mut map2 = HashMap::new();
     map2.insert(
         op2,
-        coin(TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-        }),
+        coin(rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::new_p2wpkh(&wpkh),
+        )),
     );
     let utxos2 = MapUtxoProvider { map: map2 };
     let mut crowded = spend_tx(op2, 99_000);
@@ -3801,22 +3218,14 @@ fn replacement_of_more_than_100_clusters_is_refused() {
             }
         })
         .collect();
-    let txout = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    let txout = rbitcoin_consensus::testutil::op_true_out(100_000);
     let utxos = MapUtxoProvider {
         map: coins.iter().map(|op| (*op, coin(txout.clone()))).collect(),
     };
     let mut replacement = spend_tx(coins[0], 101 * 100_000 - 500_000);
     replacement.input = coins
         .iter()
-        .map(|op| TxIn {
-            previous_output: *op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        })
+        .map(|op| rbitcoin_consensus::testutil::tx_in_out_rbf(*op))
         .collect();
     for victims in [100usize, 101] {
         let dir = tmp_dir();
@@ -3855,30 +3264,16 @@ fn replacement_of_many_conflicts_in_few_clusters_is_allowed() {
         }
     };
     let coins: Vec<OutPoint> = (0..102u32).map(coin_at).collect();
-    let txout = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    let txout = rbitcoin_consensus::testutil::op_true_out(100_000);
     let utxos = MapUtxoProvider {
         map: coins.iter().map(|op| (*op, coin(txout.clone()))).collect(),
     };
-    let input = |op: OutPoint| TxIn {
-        previous_output: op,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-        witness: Witness::new(),
-    };
+    let input = |op: OutPoint| rbitcoin_consensus::testutil::tx_in_out_rbf(op);
     let dir = tmp_dir();
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     for cluster in coins.chunks(51) {
         let mut root = spend_tx(cluster[0], 1_000);
-        root.output = vec![
-            TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            };
-            50
-        ];
+        root.output = vec![rbitcoin_consensus::testutil::op_true_out(1_000); 50];
         mp.accept_tx(&root, &utxos, TIP_OK).expect("root");
         for (k, op) in cluster[1..].iter().enumerate() {
             let mut child = spend_tx(*op, 100_000);
@@ -3907,34 +3302,13 @@ fn promote_keeps_the_announcer_of_a_multi_parent_orphan() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent_a = spend_tx(ops[0], 99_000);
     let parent_b = spend_tx(ops[1], 99_000);
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_a.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_b.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_a.compute_txid(), 0),
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_b.compute_txid(), 0),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(197_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(197_000)],
+    );
     let child_id = child.compute_txid();
     let mut missing = BTreeSet::new();
     missing.insert(parent_a.compute_txid());
@@ -3961,336 +3335,129 @@ fn disconnect_while_the_orphan_is_out_is_not_reparked() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent_a = spend_tx(ops[0], 99_000);
     let parent_b = spend_tx(ops[1], 99_000);
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_a.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_b.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_a.compute_txid(), 0),
+            rbitcoin_consensus::testutil::tx_in_rbf(parent_b.compute_txid(), 0),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(197_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(197_000)],
+    );
     let child_id = child.compute_txid();
     let mut missing = BTreeSet::new();
     missing.insert(parent_a.compute_txid());
     missing.insert(parent_b.compute_txid());
     mp.park_orphan_from(&child, missing.clone(), Some(4));
     mp.orphanage.add_announcer(&child.compute_wtxid(), 8);
-    let taken = mp.take_orphan_children(parent_a.compute_txid());
+    let claimed = mp.claim_orphan_children(parent_a.compute_txid());
+    assert_eq!(claimed.len(), 1);
     mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing.clone(), taken[0].taken_gen);
+    assert!(mp
+        .finish_promote_orphan(
+            &child.compute_wtxid(),
+            claimed[0].claim,
+            rbitcoin_mempool::PromoteOutcome::StillMissing(BTreeSet::from([
+                parent_b.compute_txid()
+            ])),
+        )
+        .is_none());
     assert_eq!(
         mp.orphanage.announcers_of(&child.compute_wtxid()),
         vec![8],
-        "only the peer that is still connected is restored"
+        "only the peer that is still connected remains"
     );
-    let taken = mp.take_orphan_children(parent_b.compute_txid());
+    let claimed = mp.claim_orphan_children(parent_b.compute_txid());
+    assert_eq!(claimed.len(), 1);
     mp.orphanage.erase_for_peer(8);
-    let _ = mp.park_announced(&child, missing, taken[0].taken_gen);
+    assert!(mp
+        .finish_promote_orphan(
+            &child.compute_wtxid(),
+            claimed[0].claim,
+            rbitcoin_mempool::PromoteOutcome::StillMissing(missing),
+        )
+        .is_none());
     assert!(
         !mp.orphanage.contains(&child_id),
-        "the last live announcer disconnecting while the orphan is out drops it on repark"
+        "the last live announcer disconnecting while in flight drops it"
     );
     let _ = utxos;
 }
 
+/// Package admit, rollback, and script-reject all leave parked members under
+/// their peer with no lingering in-flight record.
 #[test]
-fn older_promote_forget_does_not_clear_a_newer_take() {
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent_a = spend_tx(ops[0], 99_000);
-    let parent_b = spend_tx(ops[1], 99_000);
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_a.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_b.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-        ],
-        output: vec![TxOut {
-            value: Amount::from_sat(197_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent_a.compute_txid());
-    missing.insert(parent_b.compute_txid());
-    mp.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp.take_orphan_children(parent_a.compute_txid());
-    let old_gen = first[0].taken_gen;
-    let _ = mp.park_announced(&child, missing.clone(), old_gen);
-    let second = mp.take_orphan_children(parent_b.compute_txid());
-    assert_eq!(
-        second.len(),
-        1,
-        "the second promote took the reparked child"
-    );
-    mp.orphanage.forget_taken_gen(old_gen);
-    assert!(
-        mp.orphanage.has_announcer(4),
-        "the second take's record outlives the first promote's forget"
-    );
-    mp.orphanage.erase_for_peer(4);
-    let _ = mp.park_announced(&child, missing, second[0].taken_gen);
-    assert!(
-        !mp.orphanage.contains(&child_id),
-        "a forget from the first promote must not drop the second promote's disconnect"
-    );
-    let _ = utxos;
-}
-
-/// A peer sends a taken orphan again, and a second promote takes that
-/// copy. Each take parks under its own announcers. The second take's peer
-/// disconnects after the first repark, so the second repark must not park
-/// the orphan under it. The first take's peer is connected and keeps it.
-#[test]
-fn second_repark_does_not_restore_a_disconnected_announcer() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = |tag: u8| OutPoint {
-        txid: Txid::from_byte_array([tag; 32]),
-        vout: 0,
-    };
-    let (a, b) = (parent(0xa0), parent(0xa1));
-    let child = ver_tx(&[a, b], 2, vec![pay(1_000)]);
-    let missing = BTreeSet::from([a.txid, b.txid]);
-    mp.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp.take_orphan_children(a.txid);
-    mp.park_orphan_from(&child, missing.clone(), Some(8));
-    let second = mp.take_orphan_children(b.txid);
-    assert_eq!((first.len(), second.len()), (1, 1));
-    let _ = mp.park_announced(&child, missing.clone(), first[0].taken_gen);
-    mp.orphanage.erase_for_peer(8);
-    let _ = mp.park_announced(&child, missing, second[0].taken_gen);
-    assert_eq!(
-        mp.orphanage.announcers_of(&child.compute_wtxid()),
-        vec![4],
-        "peer 8 disconnected before the second repark, peer 4 did not"
-    );
-}
-
-/// Two promotes hold the same orphan. The newer one ends without a repark
-/// and forgets its take. The older one still parks the orphan under its
-/// own announcer.
-#[test]
-fn repark_survives_the_forget_of_another_take() {
-    let dir = tmp_dir();
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = |tag: u8| OutPoint {
-        txid: Txid::from_byte_array([tag; 32]),
-        vout: 0,
-    };
-    let (a, b) = (parent(0xa0), parent(0xa1));
-    let child = ver_tx(&[a, b], 2, vec![pay(1_000)]);
-    let wtxid = child.compute_wtxid();
-    let missing = BTreeSet::from([a.txid, b.txid]);
-    mp.park_orphan_from(&child, missing.clone(), Some(4));
-    let first = mp.take_orphan_children(a.txid);
-    mp.park_orphan_from(&child, missing.clone(), Some(8));
-    let second = mp.take_orphan_children(b.txid);
-    assert_eq!((first.len(), second.len()), (1, 1));
-    mp.orphanage.forget_taken_gen(second[0].taken_gen);
-    let _ = mp.park_announced(&child, missing, first[0].taken_gen);
-    assert_eq!(mp.orphanage.announcers_of(&wtxid), vec![4]);
-}
-
-#[test]
-fn package_admit_drops_the_inflight_row() {
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = spend_tx(ops[0], 99_000);
-    let child = spend_tx(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        98_000,
-    );
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent.compute_txid());
-    mp.park_orphan_from(&child, missing, Some(4));
-    mp.accept_package(&[parent, child.clone()], &utxos, TIP_OK)
-        .expect("package admits the parked child");
-    assert!(mp.graph.contains(&child_id));
-    assert_eq!(
-        mp.orphanage.announcers_of(&child.compute_wtxid()),
-        vec![4],
-        "the admitted child stays parked under its peer"
-    );
-    mp.orphanage.remove_wtxid(&child.compute_wtxid());
-    assert!(
-        !mp.orphanage.has_announcer(4),
-        "the package must not leave the peer in the in-flight map"
-    );
-}
-
-/// A failed package leaves its parked member parked, under its peer, with
-/// no in-flight record: the package never takes it out.
-#[test]
-fn package_rollback_leaves_the_parked_member() {
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000, 50_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let parent = spend_tx(ops[0], 99_000);
-    mp.accept_tx(&parent, &utxos, TIP_OK).expect("parent");
-    let child = spend_tx(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        98_000,
-    );
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent.compute_txid());
-    mp.park_orphan_from(&child, missing, Some(4));
-    let bad = spend_tx(ops[1], 60_000);
-    let err = mp
-        .accept_package(&[child.clone(), bad], &utxos, TIP_OK)
-        .expect_err("the overspend fails the package");
-    assert!(
-        !mp.graph.contains(&child_id),
-        "the rollback removes the child, got {err}"
-    );
-    assert_eq!(mp.orphanage.announcers_of(&child.compute_wtxid()), vec![4]);
-    mp.orphanage.remove_wtxid(&child.compute_wtxid());
-    assert!(
-        !mp.orphanage.has_announcer(4),
-        "the package must not leave the peer in the in-flight map"
-    );
-}
-
-#[test]
-fn package_reject_leaves_the_parked_member() {
+fn package_outcomes_leave_orphan_parked_without_inflight_row() {
     use bitcoin::WPubkeyHash;
 
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20]));
-    let parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: ops[0],
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(99_000),
-            script_pubkey: spk,
-        }],
+    let check_parked_no_inflight = |mp: &mut ActiveMempool, child: &Transaction| {
+        let wtxid = child.compute_wtxid();
+        assert_eq!(mp.orphanage.announcers_of(&wtxid), vec![4]);
+        mp.orphanage.remove_wtxid(&wtxid);
+        assert!(!mp.orphanage.has_announcer(4));
     };
-    mp.accept_tx(&parent, &utxos, TIP_OK).expect("parent");
-    let child = spend_tx(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        98_000,
+
+    // Admit drops in-flight row while leaving parked child under peer 4.
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 50_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let p_ok = spend_tx(ops[0], 99_000);
+    let c_ok = spend_tx(OutPoint::new(p_ok.compute_txid(), 0), 98_000);
+    mp.park_orphan_from(&c_ok, BTreeSet::from([p_ok.compute_txid()]), Some(4));
+    mp.accept_package(&[p_ok, c_ok.clone()], &utxos, TIP_OK)
+        .expect("package admits the parked child");
+    assert!(mp.graph.contains(&c_ok.compute_txid()));
+    check_parked_no_inflight(&mut mp, &c_ok);
+
+    // Rollback after overspend removes child from graph and leaves it parked.
+    let p_rb = spend_tx(ops[1], 99_000);
+    mp.accept_tx(&p_rb, &utxos, TIP_OK).unwrap();
+    let c_rb = spend_tx(OutPoint::new(p_rb.compute_txid(), 0), 98_000);
+    mp.park_orphan_from(&c_rb, BTreeSet::from([p_rb.compute_txid()]), Some(4));
+    let bad = spend_tx(ops[2], 60_000);
+    mp.accept_package(&[c_rb.clone(), bad], &utxos, TIP_OK)
+        .expect_err("the overspend fails the package");
+    assert!(!mp.graph.contains(&c_rb.compute_txid()));
+    check_parked_no_inflight(&mut mp, &c_rb);
+
+    // Script reject leaves orphanage untouched and peer not in flight.
+    let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20]));
+    let p_rej = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(ops[3])],
+        vec![rbitcoin_consensus::testutil::tx_out(99_000, spk)],
     );
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent.compute_txid());
-    mp.park_orphan_from(&child, missing, Some(4));
+    mp.accept_tx(&p_rej, &utxos, TIP_OK).unwrap();
+    let c_rej = spend_tx(OutPoint::new(p_rej.compute_txid(), 0), 98_000);
+    mp.park_orphan_from(&c_rej, BTreeSet::from([p_rej.compute_txid()]), Some(4));
     let err = mp
-        .accept_package(std::slice::from_ref(&child), &utxos, TIP_OK)
+        .accept_package(std::slice::from_ref(&c_rej), &utxos, TIP_OK)
         .expect_err("empty witness cannot spend the parent");
-    assert!(
-        matches!(err, AcceptError::Script(_)),
-        "script failure, got {err}"
-    );
-    assert!(!mp.graph.contains(&child_id));
-    assert_eq!(
-        mp.orphanage.announcers_of(&child.compute_wtxid()),
-        vec![4],
-        "a failed package leaves the orphanage alone"
-    );
-    mp.orphanage.remove_wtxid(&child.compute_wtxid());
-    assert!(
-        !mp.orphanage.has_announcer(4),
-        "a rejected package must not keep its peer in flight"
-    );
+    assert!(matches!(err, AcceptError::Script(_)), "got {err}");
+    assert!(!mp.graph.contains(&c_rej.compute_txid()));
+    check_parked_no_inflight(&mut mp, &c_rej);
 }
 
 #[cfg(test)]
 mod accept_mutant_pins {
     use super::*;
-    use bitcoin::absolute::LockTime;
-    use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-    use std::collections::HashMap;
 
     fn tx_spending(parent: Txid, seed: u8) -> Transaction {
-        Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: parent,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51, seed]),
-            }],
-        }
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::new(
+                parent, 0,
+            ))],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                1_000,
+                ScriptBuf::from_bytes(vec![0x51, seed]),
+            )],
+        )
     }
 
     fn padded(script_len: usize, value: u64) -> Transaction {
-        let external = Txid::from_byte_array([0x44; 32]);
-        let mut tx = tx_spending(external, 1);
+        let mut tx = tx_spending(Txid::from_byte_array([0x44; 32]), 1);
         tx.output[0].value = Amount::from_sat(value);
         tx.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; script_len.max(1)]);
         tx
     }
 
-    /// Non-segwit weight steps by 4. The package cap is a multiple of 4.
     fn tx_at_weight(target: u64) -> Transaction {
         let mut lo = 1usize;
         let mut hi = target as usize;
@@ -4307,30 +3474,25 @@ mod accept_mutant_pins {
         tx
     }
 
-    /// Package admit uses this order so a restored child sees its parent.
+    /// Package ordering, sibling eviction mode, weight cap, trust structural
+    /// classification, map stamp, failure record, and 2p1c min-relay.
     #[test]
-    fn grandchild_follows_its_parent() {
+    fn package_and_policy_helper_invariants() {
         let external = Txid::from_byte_array([0x11; 32]);
         let parent = tx_spending(external, 1);
         let child = tx_spending(parent.compute_txid(), 2);
         let grand = tx_spending(child.compute_txid(), 3);
-        let order = ActiveMempool::ancestor_first_order(&[parent, grand, child]);
-        assert_eq!(order, vec![0, 2, 1], "{order:?}");
-    }
+        assert_eq!(
+            ActiveMempool::ancestor_first_order(&[parent, grand, child]),
+            vec![0, 2, 1]
+        );
 
-    /// Package admit asks for this before it submits the package.
-    #[test]
-    fn one_tx_package_may_evict_a_sibling() {
         assert_eq!(SiblingEviction::for_package(1), SiblingEviction::On);
         assert_eq!(
             SiblingEviction::for_package(2),
             SiblingEviction::IfPaysFloor
         );
-    }
 
-    /// `accept_package` rejects a package whose weight is past this cap.
-    #[test]
-    fn package_at_the_weight_cap_keeps_its_shape() {
         let at = tx_at_weight(MAX_PACKAGE_WEIGHT);
         assert!(ActiveMempool::check_package_shape(&[at]).is_ok());
         let over = tx_at_weight(MAX_PACKAGE_WEIGHT + 4);
@@ -4338,12 +3500,7 @@ mod accept_mutant_pins {
             ActiveMempool::check_package_shape(&[over]),
             Err(AcceptError::PackageTooLarge { .. })
         ));
-    }
 
-    /// Reorg eviction keeps a marked non-final, immature, or BIP68 tx and
-    /// drops a policy string that only shares the warn class.
-    #[test]
-    fn a_warn_string_on_a_policy_error_is_not_a_structural_keep() {
         assert!(trust_keeps_structural(true, &AcceptError::NotFinal));
         assert!(trust_keeps_structural(true, &AcceptError::ImmatureCoinbase));
         assert!(trust_keeps_structural(true, &AcceptError::NonBip68Final));
@@ -4352,21 +3509,12 @@ mod accept_mutant_pins {
             true,
             &AcceptError::Policy("not final")
         ));
-    }
 
-    /// Accept aborts when this stamp changes. Map providers publish 0.
-    #[test]
-    fn a_map_provider_stamp_stays_zero() {
-        let utxos = MapUtxoProvider {
+        let empty = MapUtxoProvider {
             map: HashMap::new(),
         };
-        assert_eq!(utxos.utxo_view_stamp(), Some(0));
-    }
+        assert_eq!(empty.utxo_view_stamp(), Some(0));
 
-    /// A tx under the rolling floor is reconsiderable, with or without a
-    /// dust anchor: its body stays for 1p1c. Any other reason keeps no body.
-    #[test]
-    fn min_fee_failure_keeps_the_body_for_1p1c() {
         let dust = padded(1, 0);
         let paid = padded(1, 1_000);
         let err = AcceptError::Policy("mempool min fee");
@@ -4382,199 +3530,192 @@ mod accept_mutant_pins {
             ActiveMempool::accept_failure_record(&paid, &AcceptError::Policy("mempool full")),
             None
         );
-    }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "rbtc-mp-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+        // Two parents + one child meets package min relay.
+        let dir = tmp_dir();
+        let mp = ActiveMempool::open_or_create(&dir).unwrap();
+        let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+        let pa = spend_tx(ops[0], 99_000);
+        let pb = spend_tx(ops[1], 99_000);
+        let mut c2 = spend_tx(OutPoint::new(pa.compute_txid(), 0), 150_000);
+        c2.input.push(TxIn {
+            previous_output: OutPoint::new(pb.compute_txid(), 0),
+            ..c2.input[0].clone()
+        });
+        let pkg = [pa, pb, c2];
+        assert!(ActiveMempool::package_is_child_with_parents(&pkg));
+        assert!(mp.package_meets_min_relay(
+            &pkg,
+            &utxos,
+            policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
+            0
         ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
     }
 
-    fn v3(seed: u8) -> Transaction {
-        let mut tx = tx_spending(Txid::from_byte_array([seed; 32]), seed);
-        tx.version = Version::non_standard(3);
-        tx
-    }
-
-    /// `commit_rechecked` publishes this list after a failed commit.
+    /// Failed-commit take helpers, IO-error sidecar preservation, failed-restore
+    /// trust cleanup, empty-conflict no-compact, slot-count compaction, and
+    /// two-missing-parent 1p1c exclusion.
     #[test]
-    fn a_failed_commit_returns_the_evicted_ids() {
-        let dir = scratch("evict");
+    fn mempool_recovery_compaction_and_pair_child_invariants() {
+        let dir = tmp_dir();
         let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
         let id = Txid::from_byte_array([0x91; 32]);
         mp.last_evicted = vec![id];
         assert_eq!(mp.take_failed_evictions(), vec![id]);
         assert!(mp.last_evicted.is_empty());
-    }
 
-    /// The same failed commit returns the bodies it already unlinked.
-    #[test]
-    fn a_failed_commit_returns_the_replaced_bodies() {
-        let dir = scratch("undone");
-        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-        let tx = tx_spending(Txid::from_byte_array([0x92; 32]), 2);
-        mp.undone_replacements = vec![tx.clone()];
-        mp.undone_accept_secs.insert(tx.compute_txid(), 4);
-        assert_eq!(mp.take_undone_replacements(), vec![tx]);
+        let tx2 = tx_spending(Txid::from_byte_array([0x92; 32]), 2);
+        mp.undone_replacements = vec![tx2.clone()];
+        mp.undone_accept_secs.insert(tx2.compute_txid(), 4);
+        assert_eq!(mp.take_undone_replacements(), vec![tx2]);
         assert!(mp.undone_replacements.is_empty());
         assert!(mp.undone_accept_secs.is_empty());
-    }
 
-    /// Only a torn sidecar is moved aside. An IO failure stays put.
-    #[test]
-    fn an_io_error_leaves_the_sidecar_in_place() {
-        let dir = scratch("io");
-        std::fs::create_dir(dir.join("meta")).unwrap();
-        assert!(ActiveMempool::open_with_limit_persist(&dir, 400_000, true).is_err());
-        assert!(dir.join("meta").is_dir());
-    }
+        // Only a torn sidecar is moved aside; an IO error leaves meta in place.
+        let io_dir = tmp_dir();
+        std::fs::create_dir(io_dir.join("meta")).unwrap();
+        assert!(ActiveMempool::open_with_limit_persist(&io_dir, 400_000, true).is_err());
+        assert!(io_dir.join("meta").is_dir());
 
-    /// A victim that does not re-enter the graph loses its trust mark.
-    #[test]
-    fn a_failed_restore_drops_the_trust_mark() {
-        let dir = scratch("trust");
-        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-        let tx = tx_spending(Txid::from_byte_array([0x93; 32]), 3);
-        let id = tx.compute_txid();
-        mp.trust_kept.insert(id);
-        let utxos = MapUtxoProvider {
+        // Failed restore drops the trust mark.
+        let tx3 = tx_spending(Txid::from_byte_array([0x93; 32]), 3);
+        let id3 = tx3.compute_txid();
+        mp.trust_kept.insert(id3);
+        let empty = MapUtxoProvider {
             map: HashMap::new(),
         };
         mp.restore_victims(
-            &[tx],
+            &[tx3],
             &HashMap::new(),
-            &utxos,
+            &empty,
             ChainTipCtx::default(),
             RestoreOrphans::Defer,
         );
-        assert!(!mp.graph.contains(&id));
-        assert!(!mp.trust_kept.contains(&id));
-    }
+        assert!(!mp.graph.contains(&id3));
+        assert!(!mp.trust_kept.contains(&id3));
 
-    /// Compaction runs for a real removal. An empty call leaves dead slots.
-    #[test]
-    fn an_empty_conflict_list_does_not_compact() {
-        let dir = scratch("compact");
-        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-        let tx = tx_spending(Txid::from_byte_array([0x94; 32]), 4);
-        let txid = tx.compute_txid();
-        let wtxid = tx.compute_wtxid();
+        // Empty conflict list / empty block removal does not compact dead slots.
+        let tx4 = tx_spending(Txid::from_byte_array([0x94; 32]), 4);
         let slot = mp
             .store
-            .append_live_tx(&tx, &txid, &wtxid, 0, tx.weight().to_wu(), 0, 0, &[])
+            .append_live_tx(
+                &tx4,
+                &tx4.compute_txid(),
+                &tx4.compute_wtxid(),
+                0,
+                tx4.weight().to_wu(),
+                0,
+                0,
+                &[],
+            )
             .unwrap();
         mp.store.mark_slot_dead(slot).unwrap();
-        let (_, _, dead) = mp.store.slot_stats();
+        let dead = mp.store.slot_stats().2;
         assert!(dead >= 1);
         assert!(mp.evict_conflicts_with(&[]).is_empty());
         assert_eq!(mp.store.slot_stats().2, dead);
         mp.remove_block_txids(&[], &[]).unwrap();
         assert_eq!(mp.store.slot_stats().2, dead);
-    }
 
-    /// 1p1c looks only at an orphan that waits on this parent alone.
-    ///
-    /// This child spends the parent's dust and has not been tried, but its
-    /// second input names a parent nobody has, so admission parks it
-    /// missing both.
-    #[test]
-    fn an_orphan_missing_two_parents_is_not_the_pair_child() {
-        let dir = scratch("dust");
-        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-        let mut parent = v3(8);
+        // Orphan missing two parents is not a 1p1c pair_child.
+        let mut parent = tx_spending(Txid::from_byte_array([8; 32]), 8);
+        parent.version = Version::non_standard(3);
         parent.output[0].value = Amount::ZERO;
-        parent.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+        parent.output[0].script_pubkey = rbitcoin_consensus::testutil::op_true_script();
         let unknown = Txid::from_byte_array([0xcd; 32]);
         let mut child = tx_spending(parent.compute_txid(), 9);
         child.version = Version::non_standard(3);
         child.input.push(TxIn {
-            previous_output: OutPoint {
-                txid: unknown,
-                vout: 0,
-            },
+            previous_output: OutPoint::new(unknown, 0),
             ..child.input[0].clone()
         });
-        let utxos = MapUtxoProvider {
-            map: HashMap::new(),
-        };
-        let err = mp.accept_tx(&child, &utxos, TIP_OK).unwrap_err();
-        let both = std::collections::BTreeSet::from([parent.compute_txid(), unknown]);
+        let err = mp.accept_tx(&child, &empty, TIP_OK).unwrap_err();
+        let both = BTreeSet::from([parent.compute_txid(), unknown]);
         assert!(
             matches!(&err, AcceptError::Orphaned { missing, fresh: true, .. } if *missing == both),
             "{err}"
         );
-        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
-    }
-}
+        assert!(mp.pair_child(&parent, 1, |_, _| false).is_none());
+        assert_pair_child_and_floor_checks(&mut mp);
 
-/// Two parents and one child that spends both is a child-with-parents
-/// package. The min-relay check that package relay runs takes it: every
-/// test package so far had at most two members.
-#[test]
-fn two_parents_and_a_child_meet_package_min_relay() {
-    let dir = tmp_dir();
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
-    let pa = spend_tx(ops[0], 99_000);
-    let pb = spend_tx(ops[1], 99_000);
-    let mut child = spend_tx(
-        OutPoint {
-            txid: pa.compute_txid(),
-            vout: 0,
-        },
-        150_000,
-    );
-    child.input.push(TxIn {
-        previous_output: OutPoint {
-            txid: pb.compute_txid(),
-            vout: 0,
-        },
-        ..child.input[0].clone()
-    });
-    let pkg = [pa, pb, child];
-    assert!(ActiveMempool::package_is_child_with_parents(&pkg));
-    assert!(mp.package_meets_min_relay(&pkg, &utxos, policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB, 0));
-}
-
-/// One dead slot against one live slot compacts on the slot count alone.
-/// The dead payload is smaller than the live one, so the body-bytes trigger
-/// (`body_compaction_due`) does not decide it, unlike the equal-size pair in
-/// `maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains`.
-#[test]
-fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000, 80_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let mut big = spend_tx(ops[0], 75_000);
-    for _ in 0..20 {
-        big.output.push(TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        });
+        // One dead slot vs one live slot compacts on slot count even when dead bytes < live bytes.
+        let slot_dir = tmp_dir();
+        let (ops, utxos) = chain_coins(&[100_000, 80_000]);
+        let mut mp_slot = ActiveMempool::open_or_create(&slot_dir).unwrap();
+        let mut big = spend_tx(ops[0], 75_000);
+        for _ in 0..20 {
+            big.output
+                .push(rbitcoin_consensus::testutil::op_true_out(1_000));
+        }
+        mp_slot.accept_tx(&big, &utxos, TIP_OK).unwrap();
+        let small = mp_slot
+            .accept_tx(&spend_tx(ops[1], 70_000), &utxos, TIP_OK)
+            .unwrap();
+        mp_slot.store.mark_slot_dead(small.slot).unwrap();
+        let (_f, live, dead) = mp_slot.store.slot_stats();
+        assert_eq!((live, dead), (1, 1));
+        assert!(mp_slot.store.meta().slot_cap >= 8);
+        assert!(!mp_slot.store.body_compaction_due().unwrap());
+        assert!(mp_slot.maybe_compact().unwrap().is_some());
     }
-    mp.accept_tx(&big, &utxos, TIP_OK).unwrap();
-    let small = mp
-        .accept_tx(&spend_tx(ops[1], 70_000), &utxos, TIP_OK)
-        .unwrap();
-    mp.store.mark_slot_dead(small.slot).unwrap();
-    let (_f, live, dead) = mp.store.slot_stats();
-    assert_eq!((live, dead), (1, 1));
-    assert!(
-        mp.store.meta().slot_cap >= 8,
-        "dead * 4 >= cap must not decide"
-    );
-    assert!(!mp.store.body_compaction_due().unwrap());
-    assert!(
-        mp.maybe_compact().unwrap().is_some(),
-        "dead slots caught up with live slots"
-    );
+
+    fn assert_pair_child_and_floor_checks(mp: &mut ActiveMempool) {
+        let (p_ops, p_utxos) = chain_coins(&[100_000, 100_000]);
+        let gp = spend_tx(p_ops[0], 90_000);
+        mp.accept_tx(&gp, &p_utxos, TIP_OK).unwrap();
+        let lp = spend_tx(OutPoint::new(gp.compute_txid(), 0), 90_000);
+        let lpid = lp.compute_txid();
+        let c_old = spend_tx(OutPoint::new(lpid, 0), 80_000);
+        let c_new = spend_tx(OutPoint::new(lpid, 0), 70_000);
+        let c_other_peer = spend_tx(OutPoint::new(lpid, 0), 60_000);
+        mp.park_orphan_from(&c_old, BTreeSet::from([lpid]), Some(7));
+        mp.park_orphan_from(&c_new, BTreeSet::from([lpid]), Some(7));
+        mp.park_orphan_from(&c_other_peer, BTreeSet::from([lpid]), Some(8));
+        assert_eq!(
+            mp.pair_child(&lp, 7, |_, _| false)
+                .map(|t| t.compute_txid()),
+            Some(c_new.compute_txid())
+        );
+        assert_eq!(
+            mp.pair_child(&lp, 7, |w, _| *w == c_new.compute_wtxid())
+                .map(|t| t.compute_txid()),
+            Some(c_old.compute_txid())
+        );
+        assert!(mp.pair_child(&lp, 9, |_, _| false).is_none());
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::Clears
+        );
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, i64::MAX)),
+            rbitcoin_mempool::PackageFloorCheck::Clears
+        );
+        assert_eq!(
+            mp.package_clears_floor(&lp, &c_new, &p_utxos, (0, -100_000)),
+            rbitcoin_mempool::PackageFloorCheck::BelowFloor
+        );
+        let neg_child = spend_tx(OutPoint::new(lpid, 0), 95_000);
+        assert_eq!(
+            mp.package_clears_floor(&lp, &neg_child, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::NegativeFee
+        );
+        let oob_child = spend_tx(OutPoint::new(lpid, 5), 50_000);
+        assert_eq!(
+            mp.package_clears_floor(&lp, &oob_child, &p_utxos, (0, 0)),
+            rbitcoin_mempool::PackageFloorCheck::MissingPrevout(OutPoint::new(lpid, 5))
+        );
+        assert!(!mp.parent_clears_floor(&lp, &p_utxos, 0));
+        assert!(mp.parent_clears_floor(&lp, &p_utxos, 10_000));
+        let mut dust_p = spend_tx(p_ops[1], 100_000);
+        dust_p
+            .output
+            .push(rbitcoin_consensus::testutil::op_true_out(0));
+        assert!(!mp.parent_clears_floor(&dust_p, &p_utxos, 50_000));
+        let claimed = mp.orphanage.claim_children_of(&lpid, |_| false);
+        assert_eq!(claimed.len(), 3);
+        assert!(mp.pair_child(&lp, 7, |_, _| false).is_none());
+    }
 }
 
 /// An admit reads the slot table from the lowest slot that can be free, not
@@ -4593,13 +3734,7 @@ fn admit_takes_the_lowest_free_slot_without_rescanning() {
             txid: Txid::from_byte_array([0x70; 32]),
             vout: i,
         };
-        map.insert(
-            op,
-            coin(TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }),
-        );
+        map.insert(op, coin(rbitcoin_consensus::testutil::op_true_out(50_000)));
         // Slot 12 pays the lowest fee, so it is the worst chunk.
         let out = if i == 12 { 45_000 } else { 40_000 };
         spends.push(spend_tx(op, out));
@@ -4624,7 +3759,7 @@ fn admit_takes_the_lowest_free_slot_without_rescanning() {
     let mined = spends[30].compute_txid();
     let (n, _) = mp.remove_block_txids(&[mined], &[]).unwrap();
     assert_eq!(n, 1);
-    let evicted = mp.evict_worst_chunk_once(None);
+    let evicted = mp.evict_worst_chunk_once();
     assert_eq!(evicted, vec![spends[12].compute_txid()]);
 
     let mut taken = Vec::new();
@@ -4633,4 +3768,203 @@ fn admit_takes_the_lowest_free_slot_without_rescanning() {
         taken.push(slot_of(&mp, tx));
     }
     assert_eq!(taken, vec![12, 30, N], "evicted, mined, then a new slot");
+}
+
+#[test]
+fn rbf_uses_prioritised_conflict_modified_fees() {
+    let (ops, utxos) = chain_coins(&[
+        500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000,
+    ]);
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut deltas: HashMap<Txid, i64> = HashMap::new();
+    let opts = || PrepareOpts {
+        fee_delta: 0,
+        report_orphans: false,
+        min_relay: None,
+        waive: false,
+        sibling_eviction: SiblingEviction::On,
+        tested: None,
+    };
+    let admit_with = |mp: &mut ActiveMempool,
+                      tx: &Transaction,
+                      incoming: IncomingDelta,
+                      deltas: &HashMap<Txid, i64>|
+     -> Result<AcceptResult, AcceptError> {
+        let prep = mp.prepare_admit_with_deltas(tx, &utxos, TIP_OK, opts(), incoming, deltas)?;
+        mp.commit_after_script_with_deltas(Arc::new(tx.clone()), prep, deltas)
+    };
+
+    // 1. Positive fee delta on the live conflict blocks a higher base-fee replacement.
+    let a_pos = spend_tx(ops[0], 499_000);
+    mp.accept_tx(&a_pos, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_pos.compute_txid(), 1_000_000);
+    let b_pos = spend_tx(ops[0], 495_000);
+    let err = admit_with(&mut mp, &b_pos, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+    assert!(mp.graph.contains(&a_pos.compute_txid()));
+
+    // 2. Negative fee delta lowers the conflict's modified fee and allows replacement.
+    let a_neg = spend_tx(ops[1], 400_000);
+    mp.accept_tx(&a_neg, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_neg.compute_txid(), -99_000);
+    let b_neg = spend_tx(ops[1], 495_000);
+    let r = admit_with(&mut mp, &b_neg, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_neg.compute_txid()));
+    assert!(!mp.graph.contains(&a_neg.compute_txid()));
+
+    // 3. Descendant positive delta adds to the full conflict set modified fee
+    // (direct conflict alone is not enough to win via pure RBFR).
+    let parent = ver_tx(&[ops[2]], 2, vec![pay(490_000)]);
+    let child = ver_tx(&[out_of(&parent, 0)], 2, vec![pay(489_000)]);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&child, &utxos, TIP_OK).unwrap();
+    deltas.insert(child.compute_txid(), 5_000);
+    let rep_desc = ver_tx(&[ops[2]], 2, vec![pay(488_000), return_pad(20)]);
+    let err = admit_with(&mut mp, &rep_desc, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    // 4. Negative modified fee below zero clamps to 0 instead of underflowing.
+    let a_clamp = spend_tx(ops[3], 499_000);
+    mp.accept_tx(&a_clamp, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_clamp.compute_txid(), -50_000);
+    let b_clamp = spend_tx(ops[3], 499_500);
+    let r = admit_with(&mut mp, &b_clamp, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_clamp.compute_txid()));
+
+    // 5. TRUC sibling eviction pays against the prioritised sibling's modified fee.
+    let truc_parent = ver_tx(&[ops[4]], 3, vec![pay(200_000), pay(200_000)]);
+    let truc_first = ver_tx(&[out_of(&truc_parent, 0)], 3, vec![pay(199_000)]);
+    mp.accept_tx(&truc_parent, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&truc_first, &utxos, TIP_OK).unwrap();
+    deltas.insert(truc_first.compute_txid(), 50_000);
+    let truc_second = ver_tx(&[out_of(&truc_parent, 1)], 3, vec![pay(195_000)]);
+    let err = admit_with(&mut mp, &truc_second, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::RbfInsufficientSibling),
+        "got {err}"
+    );
+
+    // 6. Incoming FromSnapshot reads the same snapshot for the incoming tx.
+    deltas.insert(b_pos.compute_txid(), 1_000_000);
+    let r = admit_with(&mut mp, &b_pos, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_pos.compute_txid()));
+    assert_eq!(r.modified_fee_sat, 1_005_000);
+
+    // 7. i64::MAX / multi-tx sum above i64::MAX must not clamp conflict fees below incoming u64 modified fee.
+    let hi_a = spend_tx(ops[5], 490_000);
+    mp.accept_tx(&hi_a, &utxos, TIP_OK).unwrap();
+    deltas.insert(hi_a.compute_txid(), i64::MAX);
+    let hi_b = spend_tx(ops[5], 499_000);
+    deltas.insert(hi_b.compute_txid(), i64::MAX);
+    let err = admit_with(&mut mp, &hi_b, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    let hi_p = ver_tx(&[ops[6]], 2, vec![pay(490_000)]);
+    let hi_c = ver_tx(&[out_of(&hi_p, 0)], 2, vec![pay(480_000)]);
+    mp.accept_tx(&hi_p, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&hi_c, &utxos, TIP_OK).unwrap();
+    deltas.insert(hi_p.compute_txid(), 6_000_000_000_000_000_000);
+    deltas.insert(hi_c.compute_txid(), 6_000_000_000_000_000_000);
+    let hi_b2 = ver_tx(&[ops[6]], 2, vec![pay(499_000), return_pad(40)]);
+    deltas.insert(hi_b2.compute_txid(), i64::MAX);
+    let err = admit_with(&mut mp, &hi_b2, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    assert_rbf_snapshot_consistency(&mut mp, &ops[7..10], &utxos);
+}
+
+fn assert_rbf_snapshot_consistency(
+    mp: &mut ActiveMempool,
+    ops: &[OutPoint],
+    utxos: &MapUtxoProvider,
+) {
+    let opts = || PrepareOpts {
+        fee_delta: 0,
+        report_orphans: false,
+        min_relay: None,
+        waive: false,
+        sibling_eviction: SiblingEviction::On,
+        tested: None,
+    };
+
+    // 8. Mixed-snapshot race: incoming boost withdrawn and conflict lowered between
+    // prepare and final check; final check uses the single t1 snapshot for both sides.
+    let race_b = spend_tx(ops[0], 499_000);
+    let mut deltas_t0 = HashMap::new();
+    deltas_t0.insert(race_b.compute_txid(), 20_000);
+    let prep_race = mp
+        .prepare_admit_with_deltas(
+            &race_b,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::FromSnapshot,
+            &deltas_t0,
+        )
+        .unwrap();
+    let race_a = spend_tx(ops[0], 450_000);
+    mp.accept_tx(&race_a, utxos, TIP_OK).unwrap();
+    let mut deltas_t1 = HashMap::new();
+    deltas_t1.insert(race_a.compute_txid(), -40_000);
+    let eval_err = mp
+        .evaluate_after_script_with_deltas(&race_b, prep_race.clone(), &deltas_t1)
+        .unwrap_err();
+    assert!(
+        matches!(eval_err, AcceptError::RbfInsufficient),
+        "got {eval_err}"
+    );
+    let commit_err = mp
+        .commit_after_script_with_deltas(Arc::new(race_b), prep_race, &deltas_t1)
+        .unwrap_err();
+    assert!(
+        matches!(commit_err, AcceptError::RbfInsufficient),
+        "got {commit_err}"
+    );
+    assert!(mp.graph.contains(&race_a.compute_txid()));
+
+    // 9. IncomingDelta::Fixed(0) ignores incoming priority entries in deltas.
+    let fixed_a = spend_tx(ops[1], 490_000);
+    mp.accept_tx(&fixed_a, utxos, TIP_OK).unwrap();
+    let fixed_b = spend_tx(ops[1], 499_000);
+    let mut fixed_deltas = HashMap::new();
+    fixed_deltas.insert(fixed_b.compute_txid(), 1_000_000);
+    let prep_fixed = mp
+        .prepare_admit_with_deltas(
+            &fixed_b,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::Fixed(0),
+            &fixed_deltas,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(prep_fixed, AcceptError::RbfInsufficient),
+        "got {prep_fixed}"
+    );
+    assert!(mp.graph.contains(&fixed_a.compute_txid()));
+
+    // 10. Withdrawing an incoming boost mid-script on a 0-fee non-RBF tx rejects on min relay fee.
+    let zero_fee = spend_tx(ops[2], 500_000);
+    let mut zero_t0 = HashMap::new();
+    zero_t0.insert(zero_fee.compute_txid(), 20_000);
+    let prep_zero = mp
+        .prepare_admit_with_deltas(
+            &zero_fee,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::FromSnapshot,
+            &zero_t0,
+        )
+        .unwrap();
+    let empty_deltas = HashMap::new();
+    let err = mp
+        .commit_after_script_with_deltas(Arc::new(zero_fee), prep_zero, &empty_deltas)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("min relay fee")),
+        "got {err}"
+    );
 }

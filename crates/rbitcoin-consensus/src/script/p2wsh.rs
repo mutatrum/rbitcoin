@@ -5,6 +5,7 @@ use bitcoin::{Amount, Transaction};
 
 use super::crypto;
 use super::interpreter::{self, EvalContext, SigVersion};
+use super::stack_item::StackItem;
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
 
@@ -53,12 +54,12 @@ pub fn execute_witness_v0<'w>(
     items: impl Iterator<Item = &'w [u8]>,
     amount: Amount,
 ) -> Result<(), ConsensusError> {
-    let mut stack: Vec<Vec<u8>> = Vec::with_capacity(items.size_hint().0);
+    let mut stack = Vec::with_capacity(items.size_hint().0);
     for item in items {
         if item.len() > interpreter::MAX_SCRIPT_ELEMENT_SIZE {
             return Err(ConsensusError::Script("PUSH_SIZE".into()));
         }
-        stack.push(item.to_vec());
+        stack.push(StackItem::borrowed(item));
     }
     let ctx = EvalContext::from_job(job, tx, input_index, amount, script, SigVersion::WitnessV0)?;
     // Witness v0 eval returns `Ok(true)` or `Err`. `Ok(false)` is tapscript OP_SUCCESS.

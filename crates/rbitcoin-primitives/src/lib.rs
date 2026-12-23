@@ -56,8 +56,8 @@ pub use script_opcode::{
 pub use script_sigops::script_sigop_count;
 pub use script_worker::{assert_not_script_worker, on_script_worker, set_script_worker};
 pub use scriptnum::{
-    scriptnum_decode, scriptnum_decode_locktime, scriptnum_encode, scriptnum_is_minimal,
-    ScriptNumError,
+    scriptnum_decode, scriptnum_decode_locktime, scriptnum_encode, scriptnum_encode_array,
+    scriptnum_is_minimal, ScriptNumError, SCRIPTNUM_ENCODE_MAX,
 };
 
 use std::fmt;

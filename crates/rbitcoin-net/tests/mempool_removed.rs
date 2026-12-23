@@ -1,13 +1,13 @@
 use super::tx_relay::{pad_cbs, spend_true, tmp};
 use crate::Admit;
-use bitcoin::{ScriptBuf, Transaction, Txid};
+use bitcoin::{Transaction, Txid};
 use rbitcoin_mempool::RemovedRow;
 use rbitcoin_net::tx_relay::MempoolHub;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn spend(cb: Txid, fee: u64) -> Transaction {
-    spend_true(cb, fee, ScriptBuf::from_bytes(vec![0x51]))
+    spend_true(cb, fee, rbitcoin_consensus::testutil::op_true_script())
 }
 
 fn sequence(hub: &MempoolHub) -> u64 {
@@ -26,17 +26,18 @@ fn package_and_one_parent_rollbacks_write_no_row() {
     let lone = spend(cbs[0], 1_000);
     let lone_res = hub.admit(&lone).expect("lone");
     let at = sequence(&hub);
-    hub.rollback_1p1c_parent(&lone_res);
+    super::tx_relay::block_on_test(hub.rollback_1p1c_parent_async(lone_res));
     assert!(!hub.contains(&lone.compute_txid()));
     assert_eq!(sequence(&hub), at + 1);
 
     let victim = spend(cbs[1], 1_000);
     hub.admit(&victim).expect("victim");
     let bump = hub.admit(&spend(cbs[1], 50_000)).expect("replacement");
+    let bump_id = bump.txid;
     let at = sequence(&hub);
-    hub.rollback_package_accepted(std::slice::from_ref(&bump));
+    super::tx_relay::block_on_test(hub.abandon_package_async(vec![bump]));
     assert!(hub.contains(&victim.compute_txid()), "the victim is back");
-    assert!(!hub.contains(&bump.txid));
+    assert!(!hub.contains(&bump_id));
     assert_eq!(sequence(&hub), at + 2);
     assert_eq!(
         hub.lock_read().removed_rows().rows,
@@ -56,7 +57,7 @@ fn listing(hub: &MempoolHub) -> (BTreeSet<Txid>, u64) {
 fn a_listing_under_concurrent_admits_matches_its_sequence() {
     let (_store, q, cbs) = pad_cbs(12);
     let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
+    let hub = MempoolHub::open(&dir, q).unwrap();
     hub.set_relay_enabled(true);
     // The watcher lists once before any admit starts, so it does not depend
     // on which thread the scheduler runs first.

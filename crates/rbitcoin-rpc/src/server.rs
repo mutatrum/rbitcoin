@@ -4,6 +4,17 @@ use crate::auth::{
     parse_basic_auth, parse_bearer_auth, read_cookie_file, resolve_rpc_auth, RpcAuth, RpcCookie,
     RpcCookiePerms,
 };
+#[cfg(unix)]
+#[doc(hidden)]
+pub use crate::http::bind_unix_mode;
+#[doc(hidden)]
+pub use crate::http::ReplyBytes;
+#[doc(hidden)]
+pub use crate::http::DEFAULT_MIN_DRAIN_RATE as RPC_MIN_DRAIN_RATE;
+#[doc(hidden)]
+pub use crate::http::DEFAULT_REPLY_BYTES as REST_REPLY_BYTES;
+#[doc(hidden)]
+pub use crate::http::DEFAULT_REPLY_CHUNK as REST_REPLY_CHUNK;
 use crate::methods::{RpcContext, RpcRegtest};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
@@ -13,9 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 
 /// Authenticated JSON-RPC body cap. Bitcoin Core `MAX_SIZE` (32 MiB).
 pub const RPC_MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
@@ -31,16 +39,6 @@ pub const DEFAULT_RPC_WORK_QUEUE: usize = 16;
 /// Accept cap, copied from the Electrum public listener. Not a knob.
 #[doc(hidden)]
 pub const RPC_MAX_CONNECTIONS: usize = 256;
-/// Built REST reply bytes still waiting to be written, across every listener.
-/// A reply holds its share until hyper drops its body. A reply larger than
-/// this takes the whole budget, so one still goes out at a time.
-#[doc(hidden)]
-pub const REST_REPLY_BYTES: usize = 64 * 1024 * 1024;
-/// How long a built REST reply waits for its share of [`REST_REPLY_BYTES`]
-/// before it is dropped and answered 503. It is the fixed part of a reply's
-/// write deadline: a reply that stalls frees its bytes within it, but one
-/// draining at the minimum rate can hold them longer.
-const REST_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const RPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 use rbitcoin_log::info;
 #[cfg(unix)]
@@ -50,24 +48,12 @@ use rbitcoin_primitives::Network;
 use rbitcoin_query::{ApiSurface, StorePermit};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
-
-#[cfg(unix)]
-#[doc(hidden)]
-pub fn bind_unix_mode(
-    path: &std::path::Path,
-    mode: u32,
-) -> std::io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    Ok(listener)
-}
 use tokio::task::JoinHandle;
 
 #[doc(hidden)]
@@ -119,9 +105,6 @@ pub async fn serve_rpc<L>(
 /// so is one whose stalled time passes this plus `written / RPC_MIN_DRAIN_RATE`.
 pub const RPC_WRITE_TIMEOUT: std::time::Duration = RPC_READ_TIMEOUT;
 
-/// Slowest drain rate a response may average, in bytes per second.
-pub const RPC_MIN_DRAIN_RATE: u64 = 16 * 1024;
-
 /// Serve one accepted RPC/REST socket with the header read deadline, until
 /// it closes or `shutdown` fires.
 #[doc(hidden)]
@@ -130,41 +113,19 @@ pub fn serve_rpc_connection<S>(
     app: Router,
     write_timeout: std::time::Duration,
     min_drain_rate: u64,
-    mut shutdown: tokio::sync::watch::Receiver<()>,
+    shutdown: tokio::sync::watch::Receiver<()>,
 ) -> impl std::future::Future<Output = ()> + Send
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    use rbitcoin_net::write_deadline::{ResponseBudget, WriteDeadline};
-    let budget = Arc::new(ResponseBudget::default());
-    let starts = Arc::clone(&budget);
-    // Each response starts its own byte and stall totals.
-    let app = app.layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: Next| {
-            let starts = Arc::clone(&starts);
-            async move {
-                let response = next.run(req).await;
-                starts.start();
-                response
-            }
-        },
-    ));
-    let service = TowerToHyperService::new(app);
-    async move {
-        let mut http = http1::Builder::new();
-        http.timer(TokioTimer::new())
-            .header_read_timeout(RPC_READ_TIMEOUT);
-        let io = WriteDeadline::new(io, write_timeout, min_drain_rate, budget);
-        let connection = http.serve_connection(TokioIo::new(io), service);
-        tokio::pin!(connection);
-        tokio::select! {
-            _ = &mut connection => {}
-            _ = shutdown.changed() => {
-                connection.as_mut().graceful_shutdown();
-                let _ = connection.await;
-            }
-        }
-    }
+    crate::http::serve_http1_connection(
+        io,
+        app,
+        RPC_READ_TIMEOUT,
+        write_timeout,
+        min_drain_rate,
+        Some(shutdown),
+    )
 }
 
 /// RPC listen configuration.
@@ -245,55 +206,6 @@ pub struct AppState {
     pub rest_reply_bytes: ReplyBytes,
     pub rest: bool,
     pub require_auth: bool,
-}
-
-/// A byte budget shared by the replies it was built for. One permit is one
-/// byte.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct ReplyBytes {
-    permits: Arc<Semaphore>,
-    total: u32,
-}
-
-impl ReplyBytes {
-    pub fn new(total: usize) -> Self {
-        let total = u32::try_from(total).unwrap_or(u32::MAX);
-        Self {
-            permits: Arc::new(Semaphore::new(total as usize)),
-            total,
-        }
-    }
-
-    pub fn available(&self) -> usize {
-        self.permits.available_permits()
-    }
-
-    /// `len` bytes, or the whole budget when `len` is larger, once they are
-    /// free. A waiter takes the bytes as they come back, ahead of later
-    /// requests, so [`Self::available`] stays 0 while it waits. `None` after
-    /// [`REST_REPLY_WAIT`].
-    async fn take(&self, len: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let want = u32::try_from(len).map_or(self.total, |n| n.min(self.total));
-        let bytes = Arc::clone(&self.permits).acquire_many_owned(want);
-        tokio::time::timeout(REST_REPLY_WAIT, bytes)
-            .await
-            .ok()?
-            .ok()
-    }
-
-    /// A built reply as a body that holds its bytes of this budget until the
-    /// body and every slice it handed out are dropped. `None` when they are
-    /// not free within [`REST_REPLY_WAIT`].
-    pub async fn body(&self, reply: Vec<u8>) -> Option<axum::body::Body> {
-        let bytes = self.take(reply.len()).await?;
-        Some(axum::body::Body::new(RestReplyBody {
-            rest: Bytes::from_owner(BudgetedReply {
-                body: reply,
-                _bytes: bytes,
-            }),
-        }))
-    }
 }
 
 /// Omitted and `0` are [`DEFAULT_RPC_WORK_QUEUE`]. A positive `N` is `N`.
@@ -568,57 +480,6 @@ fn rest_queue_full() -> Response {
         .into_response()
 }
 
-/// Largest slice of a REST reply handed to hyper at once. Hyper polls for
-/// the next slice only once its write buffer has room.
-#[doc(hidden)]
-pub const REST_REPLY_CHUNK: usize = 64 * 1024;
-
-/// A built REST reply's bytes and their share of [`REST_REPLY_BYTES`]. Every
-/// slice handed to hyper shares this allocation, so the share goes back only
-/// when the body and the last slice are dropped: written, or the connection
-/// gone. Hyper drops the body once it has queued the last slice, before that
-/// slice is written.
-struct BudgetedReply {
-    body: Vec<u8>,
-    _bytes: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl AsRef<[u8]> for BudgetedReply {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
-    }
-}
-
-/// The unsent rest of a [`BudgetedReply`].
-struct RestReplyBody {
-    rest: Bytes,
-}
-
-impl HttpBody for RestReplyBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if self.rest.is_empty() {
-            return std::task::Poll::Ready(None);
-        }
-        let n = self.rest.len().min(REST_REPLY_CHUNK);
-        let chunk = self.rest.split_to(n);
-        std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.rest.is_empty()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.rest.len() as u64)
-    }
-}
-
 pub async fn reject_unauthorized(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -843,7 +704,7 @@ pub enum WaitKind {
     New(String),
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn store_budget_waiters(ctx: &RpcContext) -> Arc<AtomicUsize> {
     Arc::clone(
         &ctx.active
@@ -860,7 +721,7 @@ async fn acquire_store_budget(ctx: &RpcContext, surface: ApiSurface) -> StorePer
     if let Some(permit) = budget.try_acquire(surface) {
         return permit;
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     let _waiting = rbitcoin_net::StoreBudgetWait::enter(store_budget_waiters(ctx));
     budget.acquire(surface).await
 }
@@ -1010,10 +871,10 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
             .as_ref()
             .map(|cancel| ScanCancel(Arc::clone(cancel)));
         let budget = ctx.query.api_read_budget();
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let waiters = store_budget_waiters(&ctx);
         let rpc = exec_http_rpc_async(&state, parsed, scan_cancel);
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
         let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
         return match out {

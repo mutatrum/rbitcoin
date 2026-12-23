@@ -499,7 +499,7 @@ fn scan(
     // reads. A disconnect in that gap must fail the final comparison.
     let store = ctx.query.store();
     let reorg_gen = store.spend_reorg_generation();
-    let (_, best) = ctx
+    let (header_fk, best) = ctx
         .query
         .header_at_height(Height(asof))
         .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
@@ -507,8 +507,12 @@ fn scan(
     if pinned.is_some_and(|hash| hash != best.hash) {
         return Err(rpc_error(ERR_MISC, "block changed during scan"));
     }
+    let view = rbitcoin_query::ChainView {
+        height: Height(asof),
+        hash: best.hash,
+        header_fk,
+    };
     let skip = bip30_superseded(ctx, asof)?;
-    let start_hash = best.hash;
     let cancel = crate::methods::scan_cancel();
     wait_scan_annotations(store, asof, cancel.as_deref())?;
     let mut acc = Acc::default();
@@ -554,12 +558,10 @@ fn scan(
                 .map_err(|_| rpc_error(ERR_MISC, "muhash failed"))
         })
         .transpose()?;
-    let (_, end) = ctx
-        .query
-        .header_at_height(Height(asof))
+    if !view
+        .still_live(&ctx.query)
         .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "header missing"))?;
-    if end.hash != start_hash {
+    {
         return Err(rpc_error(ERR_MISC, "block changed during scan"));
     }
     // Check after the endpoint re-read: a fence pop records the generation
@@ -688,11 +690,11 @@ impl HashFold {
                 }
                 HashPart { hash }
             }));
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             hold_hash_worker_if_test();
             let _ = tx.send(sent.map_err(|_| ()));
         });
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         run_after_hash_batch_hook();
         Ok(())
     }
@@ -736,32 +738,32 @@ impl Drop for HashFold {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 std::thread_local! {
     static AFTER_HASH_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static HASH_WORKER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static HASH_WORKER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hold the next detached MuHash worker before it sends its result.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn hold_hash_worker_for_test(hold: bool) {
     HASH_WORKER_HELD.store(hold, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a held MuHash worker reached its send.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn hash_worker_is_ready() -> bool {
     HASH_WORKER_READY.load(std::sync::atomic::Ordering::Acquire)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn hold_hash_worker_if_test() {
     use std::sync::atomic::Ordering;
     if !HASH_WORKER_HELD.load(Ordering::Acquire) {
@@ -775,13 +777,13 @@ fn hold_hash_worker_if_test() {
 }
 
 /// Run one hook after the next MuHash batch is submitted on this thread.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_after_hash_batch_for_test(hook: Option<Box<dyn FnOnce()>>) {
     AFTER_HASH_BATCH.with(|c| *c.borrow_mut() = hook);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn run_after_hash_batch_hook() {
     let hook = AFTER_HASH_BATCH.with(|c| c.borrow_mut().take());
     if let Some(hook) = hook {

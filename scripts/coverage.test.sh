@@ -122,10 +122,14 @@ assert_ok "ci still pins the bench scripthash" \
   grep -q 'cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a' "$ROOT/.github/workflows/ci.yml"
 assert_ok "pread-release job runs the skip-flushes switch test" \
   bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "--features skip-flushes --test suite"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "macos-test job runs the workspace suite with skip-flushes" \
-  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes$"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "macos-test job starts with the other jobs (no needs)" \
-  bash -c '! awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs:"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "macos job runs the platform smoke" \
+  bash -c 'awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: \\./scripts/ci-os-smoke\\.sh$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "macos job runs the workspace suite with skip-flushes" \
+  bash -c 'awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "macos job starts with the other jobs (no needs)" \
+  bash -c '! awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs:"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "ci has no separate macos-test job" \
+  bash -c '! grep -Eq "^  macos-test:$" "$1"' _ "$ROOT/.github/workflows/ci.yml"
 # coverage-gate.py owns the floor (FLOOR_PCT, written to gate.json). The badge
 # takes it from there; neither script carries a second copy of the number.
 assert_ok "coverage.sh reads the badge gate from gate.json, not a literal" \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Contract: the script prints a mount only on Darwin, and the macos-test
-# job points TMPDIR at that mount. Store flushes stay real.
+# Contract: the script prints a mount only on Darwin, and the macos job
+# points TMPDIR at that mount for the workspace suite. Store flushes stay real.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -46,11 +46,11 @@ assert_ok "a non-darwin host prints nothing" test -z "$plain"
 assert_ok "ram disk is APFS so a sparse set_len stays a hole" \
   grep -q 'erasevolume APFS' "$RUN"
 
-# Run the macos-test `ram disk` step. A grep for the script name stays
+# Run the macos `ram disk` step. A grep for the script name stays
 # green if that step stops writing TMPDIR.
 ram_disk_step_body() {
   awk '
-    /^  macos-test:/ { in_job = 1; next }
+    /^  macos:/ { in_job = 1; next }
     in_job && /^  [a-z]/ { exit }
     in_job && /^      - name: ram disk$/ { in_step = 1; next }
     in_step && /^        run: \|$/ { in_body = 1; next }
@@ -60,10 +60,10 @@ ram_disk_step_body() {
 }
 # A comment that repeats the setting must not count. The line is the
 # active key, with nothing after it.
-macos_test_job() {
-  awk '/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p' "$ROOT/.github/workflows/ci.yml"
+macos_job() {
+  awk '/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p' "$ROOT/.github/workflows/ci.yml"
 }
-assert_ok "macos-test caches workspace crates under a new key" bash -c '
+assert_ok "macos job caches workspace crates under a new key" bash -c '
   set -euo pipefail
   job=$1
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates: \"true\"$"
@@ -73,9 +73,9 @@ assert_ok "macos-test caches workspace crates under a new key" bash -c '
   if printf "%s\n" "$job" | grep -Eq "macos-test-freshen|macos-src"; then
     exit 1
   fi
-' _ "$(macos_test_job)"
+' _ "$(macos_job)"
 
-assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
+assert_ok "macos job ram disk step writes TMPDIR" bash -c '
   body=$1; root=$2; envfile=$3; pathbin=$4
   test -n "$body"
   : >"$envfile"

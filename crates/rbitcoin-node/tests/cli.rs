@@ -1,11 +1,13 @@
 use rbitcoin_consensus::default_milestone_height;
 use rbitcoin_node::cli::*;
-use rbitcoin_node::config::NodeEnv;
-use rbitcoin_node::config::{ConfApply, NodeConfig};
+use rbitcoin_node::config::{ConfApply, NodeConfig, NodeEnv};
 use rbitcoin_primitives::Network;
+use rbitcoin_store::testutil::TempDir;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
+
 /// [`NodeEnv::from_lookup`] over literal pairs, matched exactly. The last pair
 /// for a name wins.
 fn env_of(vars: &[(&str, &str)]) -> Result<NodeEnv, rbitcoin_node::NodeError> {
@@ -17,10 +19,6 @@ fn env_of(vars: &[(&str, &str)]) -> Result<NodeEnv, rbitcoin_node::NodeError> {
     })
 }
 
-fn tmp_datadir() -> PathBuf {
-    rbitcoin_store::testutil::fresh_path("node-cli")
-}
-
 /// `ExitCode` is not `PartialEq`; compare via `Debug` (stable, sufficient for tests).
 fn assert_exit(got: ExitCode, want: ExitCode) {
     assert_eq!(
@@ -28,12 +26,6 @@ fn assert_exit(got: ExitCode, want: ExitCode) {
         format!("{want:?}"),
         "exit code mismatch"
     );
-}
-
-#[test]
-fn blocking_pool_is_capped_not_tokio_default() {
-    assert!(blocking_pool_size() >= 4);
-    assert!(blocking_pool_size() <= 512);
 }
 
 fn ready_config<I, T>(args: I) -> NodeConfig
@@ -47,49 +39,117 @@ where
     }
 }
 
+fn ready(extra: &[&str]) -> NodeConfig {
+    let mut args = vec!["rbitcoin-node"];
+    args.extend_from_slice(extra);
+    ready_config(args)
+}
+
+fn ready_conf(dir: &Path, name: &str, body: &str, extra: &[&str]) -> NodeConfig {
+    let conf = dir.join(name);
+    std::fs::write(&conf, body).unwrap();
+    let mut args = vec!["rbitcoin-node", "--conf", conf.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    ready_config(args)
+}
+
+fn assert_cli_exit2(extra: &[&str]) {
+    let mut args = vec!["rbitcoin-node"];
+    args.extend_from_slice(extra);
+    match operator_config_from_args(args, &NodeEnv::default()) {
+        Err(code) => assert_exit(code, ExitCode::from(2)),
+        Ok(other) => panic!("{extra:?} assembled: {other:?}"),
+    }
+}
+
+fn assert_kv_err(c: &mut NodeConfig, cases: &[(&str, &str, &str)]) {
+    for &(k, v, needle) in cases {
+        let err = c.apply_kv(k, v).unwrap_err().to_string();
+        assert!(err.contains(needle), "{k}={v}: {err}");
+    }
+}
+
+fn connect_coinbase_range(
+    q: &rbitcoin_query::Query,
+    heights: std::ops::RangeInclusive<u32>,
+    witness_byte: u8,
+) {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::{fixture_coinbase_tx, fixture_header, FixtureChain};
+
+    let start = *heights.start();
+    let (mut prev_fk, mut parent_hash) = if start == 0 {
+        (Fk::NULL, None)
+    } else {
+        let (fk, rec) = q.header_at_height(Height(start - 1)).unwrap().unwrap();
+        (fk, Some(rec.hash))
+    };
+    for h in heights {
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcb;
+        let mut ta =
+            fixture_coinbase_tx(txid, 1, h.to_le_bytes().to_vec(), 50_0000_0000, vec![0x51]);
+        ta.inputs[0].witness = vec![vec![witness_byte]];
+        let header = fixture_header(h, h, prev_fk, parent_hash, std::slice::from_ref(&ta));
+        parent_hash = Some(header.hash);
+        prev_fk = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+}
+
+fn copy_unpruned_288(label: &str) -> (TempDir, rbitcoin_query::Query) {
+    use rbitcoin_primitives::Height;
+
+    static TEMPLATE: OnceLock<TempDir> = OnceLock::new();
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+    let tpl = TEMPLATE.get_or_init(|| {
+        let dir = TempDir::labeled("node-prune-tpl-288").unwrap();
+        let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+        q.enter_direct_index_mode_sh(false).unwrap();
+        connect_coinbase_range(&q, 0..=tip, 0x11);
+        q.join_tip_flush().unwrap();
+        assert_eq!(q.tip_height(), Some(Height(tip)));
+        q.store().sync_spend_durable(tip).unwrap();
+        drop(q);
+        dir
+    });
+    let dir = TempDir::labeled(label).unwrap();
+    rbitcoin_store::testutil::copy_store_tree(tpl.path(), dir.path());
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(tip)));
+    (dir, q)
+}
+
 #[test]
-fn cli_onion_bind_replaces_file_listeners() {
-    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
-    let conf = dir.path().join("rbitcoin.conf");
-    std::fs::write(
-        &conf,
+fn blocking_pool_and_cli_listener_external_ip_overrides() {
+    assert!((4..=512).contains(&blocking_pool_size()));
+
+    let dir = TempDir::new().unwrap();
+    let cfg = ready_conf(
+        dir.path(),
+        "rbitcoin.conf",
         "listen=127.0.0.1:18333\nlisten=127.0.0.1:18334=onion\n",
-    )
-    .unwrap();
-    let cfg = ready_config([
-        "rbitcoin-node",
-        "--conf",
-        conf.to_str().unwrap(),
-        "--listen=[::1]:28334=onion",
-    ]);
+        &["--listen=[::1]:28334=onion"],
+    );
     assert_eq!(
         cfg.listen.start_p2p_bind(cfg.network),
         Some("[::1]:28334".parse().unwrap())
     );
-    assert!(cfg.listen.p2p_bind_addr(cfg.network).is_none());
-    assert!(cfg.listen.p2p_extra.is_empty());
-}
+    assert!(cfg.listen.p2p_bind_addr(cfg.network).is_none() && cfg.listen.p2p_extra.is_empty());
 
-#[test]
-fn external_ip_cli_replaces_only_matching_file_hosts() {
-    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
-    let conf = dir.path().join("rbitcoin.conf");
-    std::fs::write(
-        &conf,
+    let cfg = ready_conf(
+        dir.path(),
+        "ext.conf",
         "external_ip=8.8.8.8:18333\n\
          external_ip=42.42.42.42\n\
          external_ip=8.8.8.8:18334\n\
          external_ip=[::ffff:42.42.42.42]:18335\n",
-    )
-    .unwrap();
-    let cfg = ready_config([
-        "rbitcoin-node",
-        "--conf",
-        conf.to_str().unwrap(),
-        "--external-ip=9.9.9.9:28333",
-        "--external-ip=[::ffff:42.42.42.42]:28334",
-        "--external-ip=42.42.42.42:28335",
-    ]);
+        &[
+            "--external-ip=9.9.9.9:28333",
+            "--external-ip=[::ffff:42.42.42.42]:28334",
+            "--external-ip=42.42.42.42:28335",
+        ],
+    );
     assert_eq!(
         cfg.listen.external_endpoints,
         [
@@ -244,7 +304,7 @@ fn operator_conf_and_argv() {
         })
     ));
 
-    let omitted = ready_config(["rbitcoin-node"]);
+    let omitted = ready(&[]);
     assert_eq!(omitted.network, Network::Mainnet);
     assert_eq!(
         omitted.milestone_height,
@@ -266,11 +326,10 @@ fn operator_conf_and_argv() {
         Some("127.0.0.1:18444".parse().unwrap())
     );
 
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let knobs = dir.join("rbitcoin.conf");
-    std::fs::write(
-        &knobs,
+    let dir = TempDir::labeled("node-cli").unwrap();
+    let cfg = ready_conf(
+        dir.path(),
+        "rbitcoin.conf",
         "# custom signet\n\
          network=signet\n\
          signet_challenge=51\n\
@@ -284,9 +343,8 @@ fn operator_conf_and_argv() {
          asmap=/tmp/ip_asn.dat\n\
          connect=127.0.0.1:38333\n\
          datadir-cold=/mnt/hdd/rbtc-cold\n",
-    )
-    .unwrap();
-    let cfg = ready_config(["rbitcoin-node", "--conf", knobs.to_str().unwrap()]);
+        &[],
+    );
     assert_eq!(cfg.network, Network::Signet);
     let params = cfg.chain_params().unwrap();
     assert_eq!(params.btc.pow_target_spacing, 60);
@@ -299,21 +357,17 @@ fn operator_conf_and_argv() {
     assert_eq!(cfg.conf_log_level.as_deref(), Some("debug"));
     assert_eq!(
         cfg.api_log.as_deref(),
-        Some(std::path::Path::new("/tmp/rbitcoin-api.jsonl"))
+        Some(Path::new("/tmp/rbitcoin-api.jsonl"))
     );
-    assert_eq!(
-        cfg.asmap.as_deref(),
-        Some(std::path::Path::new("/tmp/ip_asn.dat"))
-    );
+    assert_eq!(cfg.asmap.as_deref(), Some(Path::new("/tmp/ip_asn.dat")));
     assert_eq!(cfg.listen.connect.len(), 1);
     assert!(cfg.listen.connect_dns.is_empty());
     assert_eq!(
         cfg.datadir.cold.as_deref(),
-        Some(std::path::Path::new("/mnt/hdd/rbtc-cold"))
+        Some(Path::new("/mnt/hdd/rbtc-cold"))
     );
 
-    // Bare network lines, and an explicit milestone 0 that the network
-    // default does not replace, from the conf and from argv alike.
+    // Bare network lines, and explicit milestone 0 from conf and argv.
     for (bare, net) in [
         ("regtest", Network::Regtest),
         ("signet", Network::Signet),
@@ -321,117 +375,91 @@ fn operator_conf_and_argv() {
         ("testnet4", Network::Testnet4),
         ("testnet5", Network::Testnet5),
     ] {
-        let conf = dir.join(format!("{bare}.conf"));
+        let conf = dir.path().join(format!("{bare}.conf"));
         std::fs::write(&conf, format!("{bare}\n; also a comment\n\nno_seeds=1\n")).unwrap();
         let eq = format!("--conf={}", conf.to_str().unwrap());
-        let cfg = ready_config(["rbitcoin-node", eq.as_str()]);
+        let cfg = ready(&[eq.as_str()]);
         assert_eq!(cfg.network, net);
         assert!(!cfg.listen.use_seeds);
         let mut keyed = NodeConfig::default();
         assert_eq!(keyed.apply_kv(bare, "1").unwrap(), ConfApply::Applied);
         assert_eq!(keyed.network, net);
     }
-    let zero = dir.join("milestone.conf");
-    std::fs::write(&zero, "milestone=0\n").unwrap();
     for cfg in [
-        ready_config(["rbitcoin-node", "--conf", zero.to_str().unwrap()]),
-        ready_config(["rbitcoin-node", "--milestone", "0"]),
+        ready_conf(dir.path(), "milestone.conf", "milestone=0\n", &[]),
+        ready(&["--milestone", "0"]),
     ] {
         assert_eq!(cfg.network, Network::Mainnet);
         assert_eq!(cfg.milestone(), Milestone::NONE);
     }
-    // Conf `sp_tweaks` and `sp_tweaks_dust`, including dust 0 (serve every
-    // output) and a value that does not parse.
-    let sp = dir.join("sp.conf");
-    std::fs::write(&sp, "sp_tweaks=1\n").unwrap();
-    let sp_cfg = ready_config(["rbitcoin-node", "--conf", sp.to_str().unwrap()]);
+
+    // Conf `sp_tweaks` and `sp_tweaks_dust`, including dust 0 and malformed input.
+    let sp_cfg = ready_conf(dir.path(), "sp.conf", "sp_tweaks=1\n", &[]);
     assert!(sp_cfg.sptweaks);
     assert_eq!(
         sp_cfg.sptweaks_dust,
         rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST
     );
     sp_cfg.validate().expect("conf sp_tweaks=1");
-    let dust = dir.join("dust.conf");
-    std::fs::write(&dust, "sp_tweaks_dust=546\n").unwrap();
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--conf", dust.to_str().unwrap()]).sptweaks_dust,
-        546
-    );
-    let dust0 = dir.join("dust0.conf");
-    std::fs::write(&dust0, "sp_tweaks_dust=0\n").unwrap();
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--conf", dust0.to_str().unwrap()]).sptweaks_dust,
-        0
-    );
-    let bad_dust = dir.join("dust-bad.conf");
+    for (name, val, want) in [("dust.conf", "546", 546), ("dust0.conf", "0", 0)] {
+        let body = format!("sp_tweaks_dust={val}\n");
+        assert_eq!(ready_conf(dir.path(), name, &body, &[]).sptweaks_dust, want);
+    }
+    let bad_dust = dir.path().join("dust-bad.conf");
     std::fs::write(&bad_dust, "sp_tweaks_dust=nope\n").unwrap();
     let err = NodeConfig::default()
         .merge_conf_file(&bad_dust)
         .unwrap_err()
         .to_string();
     assert!(err.contains("sp_tweaks_dust"), "{err}");
-    match operator_config_from_args(
-        ["rbitcoin-node", "--conf", bad_dust.to_str().unwrap()],
-        &NodeEnv::default(),
-    ) {
-        Err(code) => assert_exit(code, ExitCode::from(2)),
-        Ok(other) => panic!("bad sp_tweaks_dust conf assembled: {other:?}"),
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    let explicit = ready_config(["rbitcoin-node", "--milestone", "840000"]);
+    assert_cli_exit2(&["--conf", bad_dust.to_str().unwrap()]);
+
+    // Per-network milestone and minimum-chain-work defaults.
+    let explicit = ready(&["--milestone", "840000"]);
     assert!(explicit.milestone().anchor.is_none());
     assert!(explicit.milestone().skips_scripts_at(1));
-    let signet = ready_config(["rbitcoin-node", "--network=signet"]);
-    assert_eq!(signet.milestone_height, 0);
-    assert!(!signet.milestone().skips_scripts_at(1));
-    let testnet = ready_config(["rbitcoin-node", "--network=testnet"]);
-    assert_eq!(testnet.milestone_height, 5_128_859);
-    assert!(testnet.milestone().anchor.is_some());
-    assert!(
-        !testnet.milestone().skips_scripts_at(1),
-        "anchored testnet milestone does not skip on height alone"
-    );
-    let testnet4 = ready_config(["rbitcoin-node", "--network=testnet4"]);
-    assert_eq!(testnet4.milestone_height, 0);
-    assert!(testnet4.milestone().anchor.is_none());
-    assert!(!testnet4.milestone().skips_scripts_at(1));
+    for (flag, net, height, anchored, has_min_work) in [
+        ("--network=signet", Network::Signet, 0, false, false),
+        ("--network=testnet", Network::Testnet, 5_128_859, true, true),
+        ("--network=testnet4", Network::Testnet4, 0, false, true),
+        ("--network=testnet5", Network::Testnet5, 0, false, false),
+    ] {
+        let c = ready(&[flag]);
+        assert_eq!(c.network, net, "{flag}");
+        assert_eq!(c.milestone_height, height, "{flag}");
+        assert_eq!(c.milestone().anchor.is_some(), anchored, "{flag}");
+        assert!(!c.milestone().skips_scripts_at(1), "{flag}");
+        assert_eq!(c.minimum_chain_work.is_some(), has_min_work, "{flag}");
+        if net == Network::Testnet4 {
+            assert_eq!(
+                c.minimum_chain_work,
+                rbitcoin_consensus::default_min_chain_work_be(Network::Testnet4)
+            );
+        }
+        if net == Network::Testnet5 {
+            assert_eq!(
+                c.chain_params().unwrap().genesis_hash,
+                rbitcoin_consensus::ChainParams::testnet5().genesis_hash
+            );
+        }
+    }
+    assert!(ready(&["--network=signet", "--milestone", "2000000"])
+        .milestone()
+        .skips_scripts_at(1));
     assert_eq!(
-        testnet4.minimum_chain_work,
-        rbitcoin_consensus::default_min_chain_work_be(Network::Testnet4)
+        ready(&["--min-chain-work=0x65"])
+            .minimum_chain_work
+            .unwrap()[31],
+        0x65
     );
-    assert!(testnet4.minimum_chain_work.is_some());
-    let testnet5 = ready_config(["rbitcoin-node", "--network=testnet5"]);
-    assert_eq!(testnet5.network, Network::Testnet5);
-    assert_eq!(testnet5.milestone_height, 0);
-    assert!(testnet5.milestone().anchor.is_none());
-    assert!(testnet5.minimum_chain_work.is_none());
-    assert_eq!(
-        testnet5.chain_params().unwrap().genesis_hash,
-        rbitcoin_consensus::ChainParams::testnet5().genesis_hash
-    );
-    let signet_skip = ready_config([
-        "rbitcoin-node",
-        "--network=signet",
-        "--milestone",
-        "2000000",
-    ]);
-    assert!(signet_skip.milestone().skips_scripts_at(1));
-    let work = ready_config(["rbitcoin-node", "--min-chain-work=0x65"]);
-    assert_eq!(work.minimum_chain_work.unwrap()[31], 0x65);
-    let mut long_work = NodeConfig::default();
     let long_hex = "01234567890123456789012345678901234567890123456789012345678901234";
-    let refused = long_work
-        .apply_kv("min_chain_work", long_hex)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("64 hex digits"),
-        "65 hex digits must be refused: {refused}"
+    assert_kv_err(
+        &mut NodeConfig::default(),
+        &[("min_chain_work", long_hex, "64 hex digits")],
     );
 
     // Kebab flags set the knob the conf key of the same name sets.
-    let cfg = ready_config([
-        "rbitcoin-node",
+    let cfg = ready(&[
         "--network",
         "regtest",
         "--sh-index",
@@ -450,25 +478,22 @@ fn operator_conf_and_argv() {
         "--health-listen",
         "--metrics",
     ]);
-    assert!(cfg.shindex && cfg.sptweaks);
+    assert!(cfg.shindex && cfg.sptweaks && !cfg.listen.discover && cfg.rpc.socket && cfg.metrics);
     assert_eq!(cfg.sptweaks_dust, 546);
     assert_eq!(cfg.listen.max_inbound, 0);
     assert!(cfg.listen.max_inbound_explicit);
-    assert!(!cfg.listen.discover);
     assert_eq!(cfg.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
     assert_eq!(cfg.mempool.min_relay_fee_btc.as_deref(), Some("0.00001000"));
-    assert!(cfg.rpc.socket);
     assert_eq!(cfg.rpc.listen, Some("127.0.0.1:18443".parse().unwrap()));
     assert_eq!(cfg.listen.electrum.unwrap().port(), 50001);
     assert_eq!(cfg.listen.health, Some("127.0.0.1:9332".parse().unwrap()));
-    assert!(cfg.metrics);
     match cfg.listen.esplora.unwrap() {
         rbitcoin_esplora::EsploraListen::Tcp(a) => assert_eq!(a.port(), 3000),
         #[cfg(unix)]
         rbitcoin_esplora::EsploraListen::Unix(_) => panic!("default esplora-listen is TCP"),
     }
     #[cfg(unix)]
-    match ready_config(["rbitcoin-node", "--esplora-listen", "/tmp/esplora.sock"])
+    match ready(&["--esplora-listen", "/tmp/esplora.sock"])
         .listen
         .esplora
         .unwrap()
@@ -478,10 +503,10 @@ fn operator_conf_and_argv() {
         }
         rbitcoin_esplora::EsploraListen::Tcp(_) => panic!("path must be unix"),
     }
-    let sock = ready_config(["rbitcoin-node", "--rpc"]);
+    let sock = ready(&["--rpc"]);
     assert!(sock.rpc.socket && sock.rpc.listen.is_none());
-    let pruned = ready_config([
-        "rbitcoin-node",
+
+    let pruned = ready(&[
         "--prune-seqsigwit",
         "--prune-seqsigwit-ram-threshold-bytes=4096",
     ]);
@@ -491,30 +516,26 @@ fn operator_conf_and_argv() {
         pruned.prune_seqsigwit_keep_heights,
         rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS
     );
-    let wider = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=576"]);
-    assert_eq!(wider.prune_seqsigwit_keep_heights, 576);
-    match operator_config_from_args(
-        ["rbitcoin-node", "--prune-seqsigwit-keep-heights=287"],
-        &NodeEnv::default(),
-    ) {
-        Err(code) => assert_exit(code, ExitCode::from(2)),
-        Ok(other) => panic!("keep heights below the floor assembled: {other:?}"),
-    }
-    let high = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=20161"]);
-    assert_eq!(high.prune_seqsigwit_keep_heights, 20161);
-    assert!(!ready_config(["rbitcoin-node"]).datadir_hdd);
-    assert!(ready_config(["rbitcoin-node", "--datadir-hdd"]).datadir_hdd);
+    assert_eq!(
+        ready(&["--prune-seqsigwit-keep-heights=576"]).prune_seqsigwit_keep_heights,
+        576
+    );
+    assert_cli_exit2(&["--prune-seqsigwit-keep-heights=287"]);
+    assert_eq!(
+        ready(&["--prune-seqsigwit-keep-heights=20161"]).prune_seqsigwit_keep_heights,
+        20161
+    );
+    assert!(!omitted.datadir_hdd && ready(&["--datadir-hdd"]).datadir_hdd);
     let mut hdd_conf = NodeConfig::default();
     hdd_conf.apply_kv("datadir_hdd", "1").unwrap();
     assert!(hdd_conf.datadir_hdd);
+
     for (argv, want) in [
         (&["--prefill-compact=0"][..], false),
         (&["--prefill-compact"], true),
         (&["--prefill-compact=1"], true),
     ] {
-        let mut args = vec!["rbitcoin-node"];
-        args.extend_from_slice(argv);
-        assert_eq!(ready_config(args).prefill_compact, want, "{argv:?}");
+        assert_eq!(ready(argv).prefill_compact, want, "{argv:?}");
     }
     for (argv, want) in [
         (&[][..], false),
@@ -522,79 +543,63 @@ fn operator_conf_and_argv() {
         (&["--peer-mempool-sync=1"], true),
         (&["--peer-mempool-sync=0"], false),
     ] {
-        let mut args = vec!["rbitcoin-node"];
-        args.extend_from_slice(argv);
-        assert_eq!(ready_config(args).peer_mempool_sync, want, "{argv:?}");
+        assert_eq!(ready(argv).peer_mempool_sync, want, "{argv:?}");
     }
     let mut sync_conf = NodeConfig::default();
     sync_conf.apply_kv("peer_mempool_sync", "1").unwrap();
-    assert!(sync_conf.peer_mempool_sync);
-    assert_eq!(sync_conf.peer_mempool_max_mb, 300);
+    assert!(sync_conf.peer_mempool_sync && sync_conf.peer_mempool_max_mb == 300);
     sync_conf.apply_kv("peer_mempool_max_mb", "1000").unwrap();
     assert_eq!(sync_conf.peer_mempool_max_mb, 1000);
     assert!(sync_conf.apply_kv("peer_mempool_max_mb", "0").is_err());
     assert_eq!(
-        ready_config(["rbitcoin-node", "--peer-mempool-max-mb", "500"]).peer_mempool_max_mb,
+        ready(&["--peer-mempool-max-mb", "500"]).peer_mempool_max_mb,
         500
     );
+
     for (arg, stored, window) in [
         ("--check-blocks=6", 6, 6),
         ("--check-blocks=0", 0, 0),
         ("--check-blocks=-1", -1, 0),
     ] {
-        let cfg = ready_config(["rbitcoin-node", arg]);
+        let cfg = ready(&[arg]);
         assert_eq!(cfg.check_blocks, Some(stored));
         assert_eq!(cfg.check_blocks_window(), window, "{arg}");
     }
     for off in ["--no-listen", "--listen=0"] {
-        let cfg = ready_config(["rbitcoin-node", off]);
+        let cfg = ready(&[off]);
         assert_eq!(cfg.listen.p2p, P2pListen::Off, "{off}");
         assert!(cfg.listen.p2p_bind_addr(Network::Regtest).is_none());
     }
-    let bound = ready_config(["rbitcoin-node", "--listen", "127.0.0.1:18445"]);
     assert_eq!(
-        bound.listen.p2p_bind_addr(Network::Regtest),
+        ready(&["--listen", "127.0.0.1:18445"])
+            .listen
+            .p2p_bind_addr(Network::Regtest),
         Some("127.0.0.1:18445".parse().unwrap())
     );
 
-    assert_eq!(
-        ready_config(["rbitcoin-node"]).mempool.bytes_per_sigop,
-        None
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--bytes-per-sigop", "0"])
-            .mempool
-            .bytes_per_sigop,
-        Some(0)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--bytes-per-sigop=40"])
-            .mempool
-            .bytes_per_sigop,
-        Some(40)
-    );
+    assert_eq!(omitted.mempool.bytes_per_sigop, None);
+    for (argv, want) in [
+        (&["--bytes-per-sigop", "0"][..], Some(0)),
+        (&["--bytes-per-sigop=40"], Some(40)),
+    ] {
+        assert_eq!(ready(argv).mempool.bytes_per_sigop, want);
+    }
     assert_exit(
         cli_main(["rbitcoin-node", "--bytes-per-sigop=x"], NodeEnv::default()),
         ExitCode::from(2),
     );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--block-reserved-sigops", "0"])
-            .mempool
-            .block_reserved_sigops,
-        Some(0)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--block-reserved-sigops=400"])
-            .mempool
-            .block_reserved_sigops,
-        Some(400)
-    );
-    let mut over = ready_config(["rbitcoin-node", "--block-reserved-sigops", "80001"]);
+    for (argv, want) in [
+        (&["--block-reserved-sigops", "0"][..], Some(0)),
+        (&["--block-reserved-sigops=400"], Some(400)),
+    ] {
+        assert_eq!(ready(argv).mempool.block_reserved_sigops, want);
+    }
+    let mut over = ready(&["--block-reserved-sigops", "80001"]);
     assert!(over.validate().is_err());
     over.mempool.block_reserved_sigops = Some(80_000);
     over.validate().expect("consensus maximum is accepted");
 
-    ready_config(["rbitcoin-node", "--sp-tweaks", "--prune-seqsigwit"])
+    ready(&["--sp-tweaks", "--prune-seqsigwit"])
         .validate()
         .expect("prune and tweaks validate together");
     let mut conf = NodeConfig::default();
@@ -603,100 +608,74 @@ fn operator_conf_and_argv() {
     conf.validate()
         .expect("conf prune_seqsigwit with sp_tweaks validates");
 
-    // Electrum and Esplora do not require the scripthash index. The index
-    // may also stand alone, or run with either listener.
+    // Electrum, Esplora, and `--sh-index` validate independently or together.
     for argv in [
-        &["--electrum-listen"][..],
-        &["--esplora-listen"],
-        &["--sh-index"],
-        &["--sh-index", "--electrum-listen"],
-        &["--sh-index", "--esplora-listen"],
+        &["--network", "regtest", "--electrum-listen"][..],
+        &["--network", "regtest", "--esplora-listen"],
+        &["--network", "regtest", "--sh-index"],
+        &["--network", "regtest", "--sh-index", "--electrum-listen"],
+        &["--network", "regtest", "--sh-index", "--esplora-listen"],
     ] {
-        let mut args = vec!["rbitcoin-node", "--network", "regtest"];
-        args.extend_from_slice(argv);
-        ready_config(args)
+        ready(argv)
             .validate()
             .unwrap_or_else(|e| panic!("{argv:?} must validate: {e}"));
     }
 
     // Zero is the finite default queue, not an unbounded one.
-    assert_eq!(
-        ready_config(["rbitcoin-node"]).rpc.work_queue,
-        Some(rbitcoin_rpc::DEFAULT_RPC_WORK_QUEUE)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--rpc-work-queue=0"])
-            .rpc
-            .work_queue,
-        Some(rbitcoin_rpc::DEFAULT_RPC_WORK_QUEUE)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--rpc-work-queue=4"])
-            .rpc
-            .work_queue,
-        Some(4)
-    );
+    let def_wq = Some(rbitcoin_rpc::DEFAULT_RPC_WORK_QUEUE);
+    assert_eq!(omitted.rpc.work_queue, def_wq);
+    assert_eq!(ready(&["--rpc-work-queue=0"]).rpc.work_queue, def_wq);
+    assert_eq!(ready(&["--rpc-work-queue=4"]).rpc.work_queue, Some(4));
 
     // Only the reported integer; 190000 unless an operator raises it.
-    assert_eq!(ready_config(["rbitcoin-node"]).rpc.client_version, 190_000);
+    assert_eq!(omitted.rpc.client_version, 190_000);
     assert_eq!(
-        ready_config(["rbitcoin-node", "--rpc-client-version=310000"])
-            .rpc
-            .client_version,
+        ready(&["--rpc-client-version=310000"]).rpc.client_version,
         310_000
     );
     let mut refused = NodeConfig::default();
-    let zero = refused.apply_kv("rpc_client_version", "0").unwrap_err();
-    assert!(zero.to_string().contains("between 1 and 1000000"), "{zero}");
+    assert_kv_err(
+        &mut refused,
+        &[("rpc_client_version", "0", "between 1 and 1000000")],
+    );
     assert_eq!(refused.rpc.client_version, 190_000);
-    for bad in ["--rpc-client-version=0", "--rpc-client-version=1000001"] {
-        match operator_config_from_args(["rbitcoin-node", bad], &NodeEnv::default()) {
-            Err(code) => assert_exit(code, ExitCode::from(2)),
-            Ok(other) => panic!("{bad} assembled: {other:?}"),
-        }
+    for bad in [
+        "--rpc-client-version=0",
+        "--rpc-client-version=1000001",
+        "--help=1",
+        "--smoke=1",
+        "--version=1",
+    ] {
+        assert_cli_exit2(&[bad]);
     }
 
-    // `--help` is taken before parse_cli_flag; `--help=1` is the cell that
-    // chain sees. Conf connect stays when a later CLI flag is not --connect.
-    for flag in ["--help=1", "--smoke=1", "--version=1"] {
-        match operator_config_from_args(["rbitcoin-node", flag], &NodeEnv::default()) {
-            Err(code) => assert_exit(code, ExitCode::from(2)),
-            Ok(other) => panic!("{flag} assembled: {other:?}"),
-        }
-    }
-    let dir = rbitcoin_store::testutil::TempDir::labeled("node-cli-replace").unwrap();
-    let conf = dir.path.join("replace.conf");
-    std::fs::write(
-        &conf,
-        "connect=127.0.0.1:18445\n\
-         seed_node=127.0.0.1:8333\n\
-         listen=127.0.0.1:18444\n",
-    )
-    .unwrap();
-    let kept = ready_config([
-        "rbitcoin-node",
-        "--conf",
-        conf.to_str().unwrap(),
-        "--sh-index",
-    ]);
-    assert_eq!(
-        kept.listen.connect.len(),
-        1,
-        "file connect survives --sh-index"
+    // Conf connect/seed/listen survive unrelated CLI flags and are replaced when overridden.
+    let replace_dir = TempDir::labeled("node-cli-replace").unwrap();
+    let replace_body = "connect=127.0.0.1:18445\n\
+                        seed_node=127.0.0.1:8333\n\
+                        listen=127.0.0.1:18444\n";
+    let kept = ready_conf(
+        replace_dir.path(),
+        "replace.conf",
+        replace_body,
+        &["--sh-index"],
     );
+    assert_eq!(kept.listen.connect.len(), 1);
     assert_eq!(kept.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
     assert!(matches!(kept.listen.p2p, P2pListen::Socket(_)));
-    let replaced = ready_config([
-        "rbitcoin-node",
-        "--conf",
-        conf.to_str().unwrap(),
-        "--connect=127.0.0.1:18446",
-        "--connect=127.0.0.1:18447",
-        "--seed-node=127.0.0.1:8334",
-        "--seed-node=127.0.0.1:8335",
-        "--listen=127.0.0.1:18448",
-        "--listen=127.0.0.1:18449",
-    ]);
+    let replaced = ready_conf(
+        replace_dir.path(),
+        "replace.conf",
+        replace_body,
+        &[
+            "--connect=127.0.0.1:18446",
+            "--connect=127.0.0.1:18447",
+            "--seed-node=127.0.0.1:8334",
+            "--seed-node=127.0.0.1:8335",
+            "--listen=127.0.0.1:18448",
+            "--listen=127.0.0.1:18449",
+        ],
+    );
     assert_eq!(replaced.listen.connect.len(), 2);
     assert!(!replaced
         .listen
@@ -717,10 +696,18 @@ fn operator_conf_and_argv() {
     );
 }
 
-/// Neighborhood of `parse_cli_flag`'s meta-flag OR chain. `--conf=1` and
-/// `--log_level=1` never reach that function through argv assembly.
+/// Numeric, overlay, meta-flag, and `store_read_budget` CLI/conf bounds and
+/// defaults (preserving prior settings on refused values).
 #[test]
-fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
+fn cli_and_conf_numeric_and_overlay_flag_bounds() {
+    check_numeric_defaults_and_esplora();
+    check_sv2_electrum_and_per_source_bounds();
+    check_sh_caps_overlay_and_read_budget();
+}
+
+fn check_numeric_defaults_and_esplora() {
+    use std::time::Duration;
+
     for flag in [
         "--smoke=1",
         "--help=1",
@@ -732,255 +719,177 @@ fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
         let mut i = 1;
         assert!(parse_cli_flag(&args, &mut i, flag).is_err(), "{flag}");
     }
-}
 
-#[test]
-fn esplora_max_inflight_cli_conf_and_bounds() {
+    let def = ready(&[]);
     assert_eq!(
-        ready_config(["rbitcoin-node"]).esplora_max_inflight,
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS
+        (
+            def.esplora_max_inflight,
+            def.esplora_min_drain_rate,
+            def.sv2_tp_idle_timeout,
+            def.sv2_tp_netgroup_sessions,
+            def.electrum_max_sp_subs,
+            def.electrum_idle_timeout,
+            def.electrum_max_subs,
+        ),
+        (
+            rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
+            rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+            Duration::ZERO,
+            4,
+            rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
+            Duration::from_secs(600),
+            rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
+        )
     );
     assert_eq!(
-        ready_config(["rbitcoin-node", "--esplora-max-inflight", "1024"]).esplora_max_inflight,
+        (
+            def.electrum_max_conn_per_source,
+            def.esplora_max_conn_per_source,
+            def.wallet_trusted_proxies.is_empty(),
+            def.max_sh_creates,
+            def.heavy_sh_creates,
+            def.esplora_block_template,
+            def.store_read_budget,
+        ),
+        (
+            rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            true,
+            rbitcoin_query::DEFAULT_MAX_SH_CREATES,
+            rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
+            false,
+            None,
+        )
+    );
+    assert!(!def.electrum_onion && !def.esplora_onion && !def.electrum_i2p && !def.esplora_i2p);
+
+    // Esplora inflight and min drain rate.
+    assert_eq!(
+        ready(&["--esplora-max-inflight", "1024"]).esplora_max_inflight,
         1024
     );
+    assert_eq!(ready(&["--esplora-max-inflight=8"]).esplora_max_inflight, 8);
     assert_eq!(
-        ready_config(["rbitcoin-node", "--esplora-max-inflight=8"]).esplora_max_inflight,
-        8
-    );
-    let mut c = NodeConfig::default();
-    let zero = c.apply_kv("esplora_max_inflight", "0").unwrap_err();
-    assert!(format!("{zero}").contains(">= 1"), "{zero}");
-    let bad = c.apply_kv("esplora_max_inflight", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("esplora_max_inflight"), "{bad}");
-    let max = tokio::sync::Semaphore::MAX_PERMITS;
-    let over = c
-        .apply_kv("esplora_max_inflight", &(max + 1).to_string())
-        .unwrap_err();
-    assert!(format!("{over}").contains("<="), "{over}");
-    let huge = c
-        .apply_kv("esplora_max_inflight", "9999999999999999999")
-        .unwrap_err();
-    assert!(format!("{huge}").contains("esplora_max_inflight"), "{huge}");
-    assert_eq!(
-        c.esplora_max_inflight,
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
-        "a refused value leaves the default"
-    );
-}
-
-#[test]
-fn esplora_min_drain_rate_cli_conf_and_bounds() {
-    assert_eq!(
-        ready_config(["rbitcoin-node"]).esplora_min_drain_rate,
-        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--esplora-min-drain-rate", "4096"]).esplora_min_drain_rate,
+        ready(&["--esplora-min-drain-rate", "4096"]).esplora_min_drain_rate,
         4096
     );
     assert_eq!(
-        ready_config(["rbitcoin-node", "--esplora-min-drain-rate=65536"]).esplora_min_drain_rate,
+        ready(&["--esplora-min-drain-rate=65536"]).esplora_min_drain_rate,
         65536
     );
     let mut c = NodeConfig::default();
-    let zero = c.apply_kv("esplora_min_drain_rate", "0").unwrap_err();
-    assert!(format!("{zero}").contains(">= 1"), "{zero}");
-    let bad = c.apply_kv("esplora_min_drain_rate", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("esplora_min_drain_rate"), "{bad}");
+    let over = (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string();
+    assert_kv_err(
+        &mut c,
+        &[
+            ("esplora_max_inflight", "0", ">= 1"),
+            ("esplora_max_inflight", "nope", "esplora_max_inflight"),
+            ("esplora_max_inflight", over.as_str(), "<="),
+            (
+                "esplora_max_inflight",
+                "9999999999999999999",
+                "esplora_max_inflight",
+            ),
+            ("esplora_min_drain_rate", "0", ">= 1"),
+            ("esplora_min_drain_rate", "nope", "esplora_min_drain_rate"),
+        ],
+    );
     assert_eq!(
-        c.esplora_min_drain_rate,
-        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
-        "a refused value leaves the default"
+        (c.esplora_max_inflight, c.esplora_min_drain_rate),
+        (
+            rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
+            rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        ),
+        "refused values leave defaults"
     );
 }
 
-#[test]
-fn sv2_tp_idle_timeout_argv_default_off() {
+fn check_sv2_electrum_and_per_source_bounds() {
     use std::time::Duration;
+    let mut c = NodeConfig::default();
+
+    // SV2 TP idle timeout and netgroup sessions.
     assert_eq!(
-        ready_config(["rbitcoin-node"]).sv2_tp_idle_timeout,
-        Duration::ZERO
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--sv2-tp-idle-timeout", "90"]).sv2_tp_idle_timeout,
+        ready(&["--sv2-tp-idle-timeout", "90"]).sv2_tp_idle_timeout,
         Duration::from_secs(90)
     );
     assert_eq!(
-        ready_config(["rbitcoin-node", "--sv2-tp-idle-timeout=0"]).sv2_tp_idle_timeout,
+        ready(&["--sv2-tp-idle-timeout=0"]).sv2_tp_idle_timeout,
         Duration::ZERO
     );
-    for bad in ["86401", "-1", "x"] {
-        assert!(
-            operator_config_from_args(
-                ["rbitcoin-node", "--sv2-tp-idle-timeout", bad],
-                &NodeEnv::default()
-            )
-            .is_err(),
-            "{bad}"
-        );
-    }
-}
-
-#[test]
-fn sv2_tp_netgroup_sessions_argv() {
-    assert_eq!(ready_config(["rbitcoin-node"]).sv2_tp_netgroup_sessions, 4);
     assert_eq!(
-        ready_config(["rbitcoin-node", "--sv2-tp-netgroup-sessions", "8"]).sv2_tp_netgroup_sessions,
+        ready(&["--sv2-tp-netgroup-sessions", "8"]).sv2_tp_netgroup_sessions,
         8
     );
-    for bad in ["0", "9", "x"] {
-        assert!(
-            operator_config_from_args(
-                ["rbitcoin-node", "--sv2-tp-netgroup-sessions", bad],
-                &NodeEnv::default()
-            )
-            .is_err(),
-            "{bad}"
-        );
+    for (flag, bad) in [
+        ("--sv2-tp-idle-timeout", "86401"),
+        ("--sv2-tp-idle-timeout", "-1"),
+        ("--sv2-tp-idle-timeout", "x"),
+        ("--sv2-tp-netgroup-sessions", "0"),
+        ("--sv2-tp-netgroup-sessions", "9"),
+        ("--sv2-tp-netgroup-sessions", "x"),
+    ] {
+        assert_cli_exit2(&[flag, bad]);
     }
-}
 
-#[test]
-fn electrum_max_sp_subs_cli_conf_and_bounds() {
+    // Electrum subscriptions and idle timeout.
     assert_eq!(
-        ready_config(["rbitcoin-node"]).electrum_max_sp_subs,
-        rbitcoin_electrum::DEFAULT_MAX_SP_SUBS
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-sp-subs", "100"]).electrum_max_sp_subs,
+        ready(&["--electrum-max-sp-subs", "100"]).electrum_max_sp_subs,
         100
     );
+    assert_eq!(ready(&["--electrum-max-sp-subs=2"]).electrum_max_sp_subs, 2);
     assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-sp-subs=2"]).electrum_max_sp_subs,
-        2
-    );
-    let mut c = NodeConfig::default();
-    c.apply_kv("electrum_max_sp_subs", "40").unwrap();
-    assert_eq!(c.electrum_max_sp_subs, 40);
-    let zero = c.apply_kv("electrum_max_sp_subs", "0").unwrap_err();
-    assert!(format!("{zero}").contains(">= 1"), "{zero}");
-    let bad = c.apply_kv("electrum_max_sp_subs", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("electrum_max_sp_subs"), "{bad}");
-    assert_eq!(
-        c.electrum_max_sp_subs, 40,
-        "a refused value changes nothing"
-    );
-}
-
-#[test]
-fn electrum_idle_timeout_cli_conf_and_bounds() {
-    use std::time::Duration;
-    assert_eq!(
-        ready_config(["rbitcoin-node"]).electrum_idle_timeout,
-        Duration::from_secs(600)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-idle-timeout", "3600"]).electrum_idle_timeout,
+        ready(&["--electrum-idle-timeout", "3600"]).electrum_idle_timeout,
         Duration::from_secs(3600)
     );
-    let mut c = NodeConfig::default();
-    c.apply_kv("electrum_idle_timeout", "86400").unwrap();
-    assert_eq!(c.electrum_idle_timeout, Duration::from_secs(86_400));
-    for bad in ["0", "86401", "nope"] {
-        let err = c.apply_kv("electrum_idle_timeout", bad).unwrap_err();
-        assert!(format!("{err}").contains("1 to 86400"), "{bad}: {err}");
-    }
     assert_eq!(
-        c.electrum_idle_timeout,
-        Duration::from_secs(86_400),
-        "a refused value changes nothing"
-    );
-}
-
-#[test]
-fn electrum_max_subs_cli_conf_and_bounds() {
-    assert_eq!(
-        ready_config(["rbitcoin-node"]).electrum_max_subs,
-        rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-subs", "25000"]).electrum_max_subs,
+        ready(&["--electrum-max-subs", "25000"]).electrum_max_subs,
         25_000
     );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-subs=5"]).electrum_max_subs,
-        5
+    assert_eq!(ready(&["--electrum-max-subs=5"]).electrum_max_subs, 5);
+    c.apply_kv("electrum_max_sp_subs", "40").unwrap();
+    c.apply_kv("electrum_idle_timeout", "86400").unwrap();
+    assert_kv_err(
+        &mut c,
+        &[
+            ("electrum_max_sp_subs", "0", ">= 1"),
+            ("electrum_max_sp_subs", "nope", "electrum_max_sp_subs"),
+            ("electrum_idle_timeout", "0", "1 to 86400"),
+            ("electrum_idle_timeout", "86401", "1 to 86400"),
+            ("electrum_idle_timeout", "nope", "1 to 86400"),
+            ("electrum_max_subs", "0", ">= 1"),
+            ("electrum_max_subs", "nope", "electrum_max_subs"),
+        ],
     );
-    let mut c = NodeConfig::default();
-    let zero = c.apply_kv("electrum_max_subs", "0").unwrap_err();
-    assert!(format!("{zero}").contains(">= 1"), "{zero}");
-    let bad = c.apply_kv("electrum_max_subs", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("electrum_max_subs"), "{bad}");
     assert_eq!(
-        c.electrum_max_subs,
-        rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
-        "a refused value leaves the default"
+        (
+            c.electrum_max_sp_subs,
+            c.electrum_idle_timeout,
+            c.electrum_max_subs
+        ),
+        (
+            40,
+            Duration::from_secs(86_400),
+            rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS
+        ),
+        "refused values leave prior settings intact"
     );
-}
 
-#[test]
-fn max_conn_per_source_cli_conf_and_bounds() {
-    let cfg = ready_config(["rbitcoin-node"]);
+    // Per-source connection caps and wallet trusted proxies.
     assert_eq!(
-        cfg.electrum_max_conn_per_source,
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE
-    );
-    assert_eq!(
-        cfg.esplora_max_conn_per_source,
-        rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-conn-per-source", "4"])
-            .electrum_max_conn_per_source,
+        ready(&["--electrum-max-conn-per-source", "4"]).electrum_max_conn_per_source,
         4
     );
     assert_eq!(
-        ready_config(["rbitcoin-node", "--esplora-max-conn-per-source=8"])
-            .esplora_max_conn_per_source,
+        ready(&["--esplora-max-conn-per-source=8"]).esplora_max_conn_per_source,
         8
     );
     assert_eq!(
-        ready_config(["rbitcoin-node", "--electrum-max-conn-per-source=0"])
-            .electrum_max_conn_per_source,
+        ready(&["--electrum-max-conn-per-source=0"]).electrum_max_conn_per_source,
         0
     );
-    let mut c = NodeConfig::default();
-    let bad = c
-        .apply_kv("electrum_max_conn_per_source", "nope")
-        .unwrap_err();
-    assert!(
-        format!("{bad}").contains("electrum_max_conn_per_source"),
-        "{bad}"
-    );
-    let bad = c
-        .apply_kv("esplora_max_conn_per_source", "nope")
-        .unwrap_err();
-    assert!(
-        format!("{bad}").contains("esplora_max_conn_per_source"),
-        "{bad}"
-    );
-    let neg = c
-        .apply_kv("electrum_max_conn_per_source", "-1")
-        .unwrap_err();
-    assert!(
-        format!("{neg}").contains("electrum_max_conn_per_source"),
-        "{neg}"
-    );
-    assert!(c.apply_kv("electrum_max_conn_per_source", "0").is_ok());
-    assert!(c.apply_kv("esplora_max_conn_per_source", "0").is_ok());
-    assert_eq!(c.electrum_max_conn_per_source, 0);
-    assert_eq!(c.esplora_max_conn_per_source, 0);
-}
-
-#[test]
-fn wallet_trusted_proxy_cli_conf_and_bounds() {
-    assert!(ready_config(["rbitcoin-node"])
-        .wallet_trusted_proxies
-        .is_empty());
     assert_eq!(
-        ready_config([
-            "rbitcoin-node",
+        ready(&[
             "--wallet-trusted-proxy",
             "203.0.113.7",
             "--wallet-trusted-proxy=2001:db8::1",
@@ -991,65 +900,134 @@ fn wallet_trusted_proxy_cli_conf_and_bounds() {
             "2001:db8::1".parse::<std::net::IpAddr>().unwrap(),
         ]
     );
-    let mut c = NodeConfig::default();
-    let bad = c.apply_kv("wallet_trusted_proxy", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("wallet_trusted_proxy"), "{bad}");
-    let host = c
-        .apply_kv("wallet_trusted_proxy", "proxy.example")
-        .unwrap_err();
-    assert!(format!("{host}").contains("wallet_trusted_proxy"), "{host}");
+    assert_kv_err(
+        &mut c,
+        &[
+            (
+                "electrum_max_conn_per_source",
+                "nope",
+                "electrum_max_conn_per_source",
+            ),
+            (
+                "esplora_max_conn_per_source",
+                "nope",
+                "esplora_max_conn_per_source",
+            ),
+            (
+                "electrum_max_conn_per_source",
+                "-1",
+                "electrum_max_conn_per_source",
+            ),
+            ("wallet_trusted_proxy", "nope", "wallet_trusted_proxy"),
+            (
+                "wallet_trusted_proxy",
+                "proxy.example",
+                "wallet_trusted_proxy",
+            ),
+        ],
+    );
     assert!(c.wallet_trusted_proxies.is_empty());
-    assert!(c.apply_kv("wallet_trusted_proxy", "198.51.100.2").is_ok());
-    assert!(c.apply_kv("wallet_trusted_proxy", "2001:db8::2").is_ok());
-    assert_eq!(c.wallet_trusted_proxies.len(), 2);
+    for (k, v) in [
+        ("electrum_max_conn_per_source", "0"),
+        ("esplora_max_conn_per_source", "0"),
+        ("wallet_trusted_proxy", "198.51.100.2"),
+        ("wallet_trusted_proxy", "2001:db8::2"),
+    ] {
+        c.apply_kv(k, v).unwrap();
+    }
+    assert_eq!(
+        (
+            c.electrum_max_conn_per_source,
+            c.esplora_max_conn_per_source,
+            c.wallet_trusted_proxies.len()
+        ),
+        (0, 0, 2)
+    );
 }
 
-#[test]
-fn max_sh_creates_and_esplora_block_template_cli_hyphens() {
-    let omitted = ready_config(["rbitcoin-node"]);
+fn check_sh_caps_overlay_and_read_budget() {
+    let mut c = NodeConfig::default();
+    // SH create caps, block-template switch, and wallet overlay switches.
+    assert_eq!(ready(&["--max-sh-creates", "42"]).max_sh_creates, 42);
+    assert_eq!(ready(&["--max-sh-creates=9"]).max_sh_creates, 9);
+    assert_eq!(ready(&["--heavy-sh-creates", "500"]).heavy_sh_creates, 500);
+    assert!(ready(&["--esplora-block-template"]).esplora_block_template);
+    assert!(ready(&["--esplora-block-template=1"]).esplora_block_template);
+    assert!(!ready(&["--esplora-block-template=0"]).esplora_block_template);
+    for (base, extra, want) in [
+        (
+            "--tor-control",
+            &["--electrum-onion"][..],
+            (true, false, false, false),
+        ),
+        (
+            "--tor-control",
+            &["--esplora-onion=1"],
+            (false, true, false, false),
+        ),
+        (
+            "--i2p-sam",
+            &["--electrum-i2p"],
+            (false, false, true, false),
+        ),
+        (
+            "--i2p-sam",
+            &["--esplora-i2p", "--electrum-i2p=0"],
+            (false, false, false, true),
+        ),
+    ] {
+        let mut args = vec![base, "--electrum-listen", "--esplora-listen"];
+        args.extend_from_slice(extra);
+        let on = ready(&args);
+        assert_eq!(
+            (
+                on.electrum_onion,
+                on.esplora_onion,
+                on.electrum_i2p,
+                on.esplora_i2p
+            ),
+            want,
+            "{args:?}"
+        );
+    }
+
+    // Store read budget formula and flag.
+    for (hdd, cpus, configured, want) in [
+        (true, 4, None, 1),
+        (true, 4, Some(0), 1),
+        (false, 4, None, 3),
+        (false, 4, Some(0), 3),
+        (false, 1, None, 1),
+        (true, 64, Some(8), 8),
+        (false, 64, Some(8), 8),
+    ] {
+        assert_eq!(store_read_budget(hdd, cpus, configured), want);
+    }
     assert_eq!(
-        omitted.max_sh_creates,
-        rbitcoin_query::DEFAULT_MAX_SH_CREATES
+        ready(&["--store-read-budget", "0"]).store_read_budget,
+        Some(0)
     );
-    assert!(!omitted.esplora_block_template);
-    let n = ready_config(["rbitcoin-node", "--max-sh-creates", "42"]);
-    assert_eq!(n.max_sh_creates, 42);
-    let eq = ready_config(["rbitcoin-node", "--max-sh-creates=9"]);
-    assert_eq!(eq.max_sh_creates, 9);
     assert_eq!(
-        omitted.heavy_sh_creates,
-        rbitcoin_query::DEFAULT_HEAVY_SH_CREATES
+        ready(&["--store-read-budget=12"]).store_read_budget,
+        Some(12)
     );
-    let heavy = ready_config(["rbitcoin-node", "--heavy-sh-creates", "500"]);
-    assert_eq!(heavy.heavy_sh_creates, 500);
-    let gbt = ready_config(["rbitcoin-node", "--esplora-block-template"]);
-    assert!(gbt.esplora_block_template);
-    let gbt_eq = ready_config(["rbitcoin-node", "--esplora-block-template=1"]);
-    assert!(gbt_eq.esplora_block_template);
-    let off = ready_config(["rbitcoin-node", "--esplora-block-template=0"]);
-    assert!(!off.esplora_block_template);
-    let d = NodeConfig::default();
-    assert!(!d.electrum_onion && !d.esplora_onion && !d.electrum_i2p && !d.esplora_i2p);
-    let tor = [
-        "rbitcoin-node",
-        "--tor-control",
-        "--electrum-listen",
-        "--esplora-listen",
-    ];
-    let on = ready_config(tor.into_iter().chain(["--electrum-onion"]));
-    assert!(on.electrum_onion && !on.esplora_onion && !on.electrum_i2p && !on.esplora_i2p);
-    let on = ready_config(tor.into_iter().chain(["--esplora-onion=1"]));
-    assert!(on.esplora_onion && !on.electrum_onion && !on.electrum_i2p && !on.esplora_i2p);
-    let sam = [
-        "rbitcoin-node",
-        "--i2p-sam",
-        "--electrum-listen",
-        "--esplora-listen",
-    ];
-    let on = ready_config(sam.into_iter().chain(["--electrum-i2p"]));
-    assert!(on.electrum_i2p && !on.esplora_i2p && !on.electrum_onion && !on.esplora_onion);
-    let on = ready_config(sam.into_iter().chain(["--esplora-i2p", "--electrum-i2p=0"]));
-    assert!(on.esplora_i2p && !on.electrum_i2p && !on.electrum_onion && !on.esplora_onion);
+    c.apply_kv("store_read_budget", "0").unwrap();
+    assert_eq!(c.store_read_budget, Some(0));
+    c.apply_kv("store_read_budget", "7").unwrap();
+    assert_eq!(c.store_read_budget, Some(7));
+    assert_kv_err(
+        &mut c,
+        &[
+            ("store_read_budget", "nope", "store_read_budget"),
+            ("store_read_budget", "-3", "store_read_budget"),
+        ],
+    );
+    assert_cli_exit2(&["--store-read-budget=-1"]);
+    let h = operator_usage();
+    assert!(
+        h.contains("--store-read-budget") && h.contains("minimum 1"),
+        "{h}"
+    );
 }
 
 /// Each wallet overlay switch needs its overlay, its listener, and a TCP
@@ -1138,7 +1116,7 @@ include!("overlay_config_journey.rs");
 #[test]
 fn testnet3_default_milestone_is_anchored() {
     use bitcoin::hashes::Hash;
-    let cfg = ready_config(["rbitcoin-node", "--network", "testnet"]);
+    let cfg = ready(&["--network", "testnet"]);
     assert_eq!(cfg.network, Network::Testnet);
     let m = cfg.milestone();
     assert_eq!(m.height, 5_128_859);
@@ -1171,100 +1149,29 @@ fn testnet3_default_milestone_is_anchored() {
     );
 
     // Explicit `--milestone HEIGHT` stays height-only.
-    let explicit = ready_config(["rbitcoin-node", "--network", "testnet", "--milestone", "10"]);
+    let explicit = ready(&["--network", "testnet", "--milestone", "10"]);
     assert_eq!(
         explicit.milestone(),
         rbitcoin_consensus::Milestone::height(10)
     );
 }
 
-/// The tip flush can land before the tweak rows. Those spills are still
-/// on disk while the prune height lags. Startup has to seal the gap
-/// before it advances that height, or the witnesses are deleted and the
-/// index can never be built.
-/// Stays a unit because `enter_tip_mode_indexes` cannot hold the tip flush
-/// ahead of the tweak rows.
+/// The tip flush can land before the tweak rows. Those spills are still on
+/// disk while the prune height lags; startup seals the gap before advancing
+/// that height so witnesses are not deleted before indexing.
 #[test]
 fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+    use rbitcoin_primitives::Height;
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-tweak-gap");
-    q.enter_direct_index_mode_sh(false).unwrap();
+    let (dir, q) = copy_unpruned_288("node-tweak-gap");
+    let genesis_fk = q.header_at_height(Height(0)).unwrap().unwrap().0;
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    q.put_sp_tweaks_block(Height(0), genesis_fk, &[None])
+        .unwrap();
+    q.set_sptweaks_enabled(false, Height(0)).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
-    for h in 0..290u32 {
-        let version = 1i32;
-        let timestamp = h + 1;
-        let bits = 0x207fffff;
-        let nonce = h;
-        let mut merkle = [0u8; 32];
-        merkle[0..4].copy_from_slice(&h.to_le_bytes());
-        merkle[4] = 0xab;
-        let hash = match parent_hash {
-            None => merkle,
-            Some(ph) => {
-                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
-            }
-        };
-        let mut header = HeaderRecord {
-            prev_fk: prev,
-            version,
-            timestamp,
-            bits,
-            nonce,
-            merkle_root: merkle,
-            hash,
-            size: 0,
-            weight: 0,
-        };
-        if h > 0 {
-            header.merkle_root = {
-                let mut txid = [0u8; 32];
-                txid[0..4].copy_from_slice(&h.to_le_bytes());
-                txid[31] = 0xcb;
-                txid
-            };
-            let ph = parent_hash.expect("parent");
-            header.hash = rbitcoin_store::block_header_hash(
-                version,
-                &ph,
-                &header.merkle_root,
-                timestamp,
-                bits,
-                nonce,
-            );
-        }
-        let mut txid = [0u8; 32];
-        txid[0..4].copy_from_slice(&h.to_le_bytes());
-        txid[31] = 0xcb;
-        let ta = rbitcoin_query::TxApply {
-            tx: TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![h as u8],
-                witness: vec![vec![0x11]],
-            }],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-        };
-        parent_hash = Some(header.hash);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-        if h == 0 {
-            q.set_sptweaks_enabled(true, Height(0)).unwrap();
-            q.put_sp_tweaks_block(Height(0), prev, &[None]).unwrap();
-            q.set_sptweaks_enabled(false, Height(0)).unwrap();
-        }
-    }
+    q.enter_direct_index_mode_sh(false).unwrap();
+    connect_coinbase_range(&q, 289..=289, 0x11);
     q.join_tip_flush().unwrap();
     assert_eq!(q.tip_height(), Some(Height(289)));
     assert!(
@@ -1277,17 +1184,11 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
         "the height startup would drop is still on disk"
     );
     q.store().sync_spend_durable(289).unwrap();
-    let path = dir.path().to_path_buf();
     drop(q);
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.tip_height(), Some(Height(289)));
-    let cfg = ready_config([
-        "rbitcoin-node",
-        "--network",
-        "regtest",
-        "--sp-tweaks",
-        "--prune-seqsigwit",
-    ]);
+    let cfg = ready(&["--network", "regtest", "--sp-tweaks", "--prune-seqsigwit"]);
     rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
     let next = q.sptweaks_next_height().unwrap().0;
     let ph = q.pruneheight().expect("tip 289 drops height 1").0;
@@ -1296,92 +1197,16 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
         next > 289,
         "the gap through the tip was sealed, next {next}"
     );
-    drop(q);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
-/// Startup has to apply the keep depth before it prunes. Tip 288 with the
-/// default depth drops genesis. Depth 576 still holds it.
+/// Startup applies the keep depth before it prunes: tip 288 with default depth
+/// drops genesis, while depth 576 still holds it.
 #[test]
 fn startup_keep_depth_is_applied_before_the_prune_advance() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+    use rbitcoin_primitives::Height;
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-before-prune");
-    q.enter_direct_index_mode_sh(false).unwrap();
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
-    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
-    for h in 0..=tip {
-        let version = 1i32;
-        let timestamp = h + 1;
-        let bits = 0x207fffff;
-        let nonce = h;
-        let mut merkle = [0u8; 32];
-        merkle[0..4].copy_from_slice(&h.to_le_bytes());
-        merkle[4] = 0xab;
-        let hash = match parent_hash {
-            None => merkle,
-            Some(ph) => {
-                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
-            }
-        };
-        let mut header = HeaderRecord {
-            prev_fk: prev,
-            version,
-            timestamp,
-            bits,
-            nonce,
-            merkle_root: merkle,
-            hash,
-            size: 0,
-            weight: 0,
-        };
-        if h > 0 {
-            header.merkle_root = {
-                let mut txid = [0u8; 32];
-                txid[0..4].copy_from_slice(&h.to_le_bytes());
-                txid[31] = 0xcb;
-                txid
-            };
-            let ph = parent_hash.expect("parent");
-            header.hash = rbitcoin_store::block_header_hash(
-                version,
-                &ph,
-                &header.merkle_root,
-                timestamp,
-                bits,
-                nonce,
-            );
-        }
-        let mut txid = [0u8; 32];
-        txid[0..4].copy_from_slice(&h.to_le_bytes());
-        txid[31] = 0xcb;
-        let ta = rbitcoin_query::TxApply {
-            tx: TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: h.to_le_bytes().to_vec(),
-                witness: vec![vec![0x11]],
-            }],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-        };
-        parent_hash = Some(header.hash);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-    }
-    q.join_tip_flush().unwrap();
-    assert_eq!(q.tip_height(), Some(Height(tip)));
-    let cfg = ready_config([
-        "rbitcoin-node",
+    let (dir, q) = copy_unpruned_288("node-keep-before-prune");
+    let cfg = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1393,14 +1218,16 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
     assert_eq!(q.pruneheight(), None);
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
     let tx = q.get_tx(genesis).unwrap();
-    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
-    assert_eq!(input.witness, vec![vec![0x11]]);
+    assert_eq!(
+        q.tx_input_at_fk(genesis, &tx, 0).unwrap().witness,
+        vec![vec![0x11]]
+    );
     assert!(
         dir.path().join("seqsigwit.keep/0.ssw").is_file(),
         "genesis is inside the wider window"
     );
-    let lower = ready_config([
-        "rbitcoin-node",
+
+    let lower = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1419,114 +1246,43 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
         matches!(err, rbitcoin_store::StoreError::Pruned { height: 0 }),
         "{err:?}"
     );
-    drop(q);
 }
 
-/// A refused restart must not cut the stem. The sidecar can be on disk
-/// while the stem is still the archive. Startup without `--prune-seqsigwit`
-/// errors before that cut. The next start, with the wider depth, still
-/// has genesis.
+/// Startup without `--prune-seqsigwit` refuses before cutting an unfinished
+/// wider window, leaving genesis intact for the next wider start.
 #[test]
 fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+    use rbitcoin_primitives::Height;
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-refuse");
-    q.enter_direct_index_mode_sh(false).unwrap();
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
     let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS + 12;
-    for h in 0..=tip {
-        let version = 1i32;
-        let timestamp = h + 1;
-        let bits = 0x207fffff;
-        let nonce = h;
-        let mut merkle = [0u8; 32];
-        merkle[0..4].copy_from_slice(&h.to_le_bytes());
-        let hash = match parent_hash {
-            None => merkle,
-            Some(ph) => {
-                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
-            }
-        };
-        let mut header = HeaderRecord {
-            prev_fk: prev,
-            version,
-            timestamp,
-            bits,
-            nonce,
-            merkle_root: merkle,
-            hash,
-            size: 0,
-            weight: 0,
-        };
-        if h > 0 {
-            header.merkle_root = {
-                let mut txid = [0u8; 32];
-                txid[0..4].copy_from_slice(&h.to_le_bytes());
-                txid[31] = 0xcd;
-                txid
-            };
-            let ph = parent_hash.expect("parent");
-            header.hash = rbitcoin_store::block_header_hash(
-                version,
-                &ph,
-                &header.merkle_root,
-                timestamp,
-                bits,
-                nonce,
-            );
-        }
-        let mut txid = [0u8; 32];
-        txid[0..4].copy_from_slice(&h.to_le_bytes());
-        txid[31] = 0xcd;
-        let ta = rbitcoin_query::TxApply {
-            tx: TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: h.to_le_bytes().to_vec(),
-                witness: vec![vec![0x21]],
-            }],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-        };
-        parent_hash = Some(header.hash);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-    }
+    let (dir, q) = copy_unpruned_288("node-keep-refuse");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    connect_coinbase_range(&q, 289..=tip, 0x11);
     q.join_tip_flush().unwrap();
     q.persist_pruneheight(u32::MAX).unwrap();
     q.store().sync_spend_durable(tip).unwrap();
-    let path = dir.path().to_path_buf();
     drop(q);
 
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
-    let before = std::fs::metadata(path.join("seqsigwit.body"))
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let before = std::fs::metadata(dir.path().join("seqsigwit.body"))
         .unwrap()
         .len();
     assert!(before > rbitcoin_store::file::FILE_HEADER_LEN as u64);
-    let cfg = ready_config(["rbitcoin-node", "--network", "regtest"]);
-    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
+    let err =
+        rbitcoin_node::run::apply_startup_index_mode(&q, &ready(&["--network", "regtest"]), 0)
+            .unwrap_err();
     assert!(
         err.to_string().contains("restart with --prune-seqsigwit"),
         "{err}"
     );
-    let after = std::fs::metadata(path.join("seqsigwit.body"))
+    let after = std::fs::metadata(dir.path().join("seqsigwit.body"))
         .unwrap()
         .len();
     assert_eq!(after, before, "a refused start cut the witness stem");
     drop(q);
 
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
-    let cfg = ready_config([
-        "rbitcoin-node",
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let cfg = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1537,50 +1293,13 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
     assert_eq!(q.pruneheight(), None);
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
     let tx = q.get_tx(genesis).unwrap();
-    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
-    assert_eq!(input.witness, vec![vec![0x21]]);
-    let (tip_fk, tip_header) = q.header_at_height(Height(tip)).unwrap().unwrap();
+    assert_eq!(
+        q.tx_input_at_fk(genesis, &tx, 0).unwrap().witness,
+        vec![vec![0x11]]
+    );
     let next = tip + 1;
-    let mut merkle = [0u8; 32];
-    merkle[0..4].copy_from_slice(&next.to_le_bytes());
-    merkle[31] = 0xce;
-    let hash =
-        rbitcoin_store::block_header_hash(1, &tip_header.hash, &merkle, next + 1, 0x207fffff, next);
-    let header = HeaderRecord {
-        prev_fk: tip_fk,
-        version: 1,
-        timestamp: next + 1,
-        bits: 0x207fffff,
-        nonce: next,
-        merkle_root: merkle,
-        hash,
-        size: 0,
-        weight: 0,
-    };
-    let mut txid = [0u8; 32];
-    txid[0..4].copy_from_slice(&next.to_le_bytes());
-    txid[31] = 0xce;
-    let ta = rbitcoin_query::TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: next.to_le_bytes().to_vec(),
-            witness: vec![vec![0x22]],
-        }],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-    };
-    q.connect_block(Height(next), &header, &[ta]).unwrap();
+    connect_coinbase_range(&q, next..=next, 0x22);
     assert_eq!(q.tip_height(), Some(Height(next)));
-    drop(q);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// The disk warning is for a start that will prune. A keep flag with prune
@@ -1589,8 +1308,7 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
 fn startup_warns_about_keep_disk_only_when_prune_is_on() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
     let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
-    let off = ready_config([
-        "rbitcoin-node",
+    let off = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit-keep-heights",
@@ -1606,8 +1324,7 @@ fn startup_warns_about_keep_disk_only_when_prune_is_on() {
             .any(|(_, line)| line.contains("disk is the limit")),
         "prune is off, so the keep is not using disk: {logs:?}"
     );
-    let on = ready_config([
-        "rbitcoin-node",
+    let on = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1623,108 +1340,31 @@ fn startup_warns_about_keep_disk_only_when_prune_is_on() {
             .any(|(_, line)| line.contains("disk is the limit")),
         "{logs:?}"
     );
-    drop(q);
 }
 
-/// The sidecar can say nothing was dropped while the witness stem still
-/// names every row: the process died after that write and before the cut.
-/// A later start with tweaks and a shorter keep has to refuse before it
-/// unlinks those rows.
+/// A shorter keep refuses before cutting an uncut witness stem (with or
+/// without `--sp-tweaks`), leaving genesis witnesses readable for a wider start.
 #[test]
 fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::testutil::FixtureChain;
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+    use rbitcoin_primitives::Height;
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-uncut");
-    q.enter_direct_index_mode_sh(false).unwrap();
-    q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
     let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
-    for h in 0..=tip {
-        let version = 1i32;
-        let timestamp = h + 1;
-        let bits = 0x207fffff;
-        let nonce = h;
-        let mut merkle = [0u8; 32];
-        merkle[0..4].copy_from_slice(&h.to_le_bytes());
-        merkle[4] = 0xae;
-        let hash = match parent_hash {
-            None => merkle,
-            Some(ph) => {
-                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
-            }
-        };
-        let mut header = HeaderRecord {
-            prev_fk: prev,
-            version,
-            timestamp,
-            bits,
-            nonce,
-            merkle_root: merkle,
-            hash,
-            size: 0,
-            weight: 0,
-        };
-        if h > 0 {
-            header.merkle_root = {
-                let mut txid = [0u8; 32];
-                txid[0..4].copy_from_slice(&h.to_le_bytes());
-                txid[31] = 0xcf;
-                txid
-            };
-            let ph = parent_hash.expect("parent");
-            header.hash = rbitcoin_store::block_header_hash(
-                version,
-                &ph,
-                &header.merkle_root,
-                timestamp,
-                bits,
-                nonce,
-            );
-        }
-        let mut txid = [0u8; 32];
-        txid[0..4].copy_from_slice(&h.to_le_bytes());
-        txid[31] = 0xcf;
-        let ta = rbitcoin_query::TxApply {
-            tx: TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: h.to_le_bytes().to_vec(),
-                witness: vec![vec![0x31]],
-            }],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-        };
-        parent_hash = Some(header.hash);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-    }
-    q.join_tip_flush().unwrap();
-    assert_eq!(q.tip_height(), Some(Height(tip)));
+    let (dir, q) = copy_unpruned_288("node-keep-uncut");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
     assert_eq!(q.tweak_index_next(), Some(0));
     assert!(q.store().txs.seqsigwit_loc.count() > 0);
     q.persist_pruneheight(u32::MAX).unwrap();
     q.store().sync_spend_durable(tip).unwrap();
-    let path = dir.path().to_path_buf();
     drop(q);
 
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.pruneheight(), None);
     assert!(q.prune_seqsigwit());
     assert!(q.store().txs.seqsigwit_loc.count() > 0);
-    let before = std::fs::metadata(path.join("seqsigwit.body"))
+    let before = std::fs::metadata(dir.path().join("seqsigwit.body"))
         .unwrap()
         .len();
-    let cfg = ready_config([
-        "rbitcoin-node",
+    let cfg = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1733,21 +1373,22 @@ fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
         "288",
     ]);
     let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
-    assert!(err.to_string().contains("does not cover"), "{err}");
     assert!(
-        err.to_string().contains("wider"),
-        "the stem is still the archive, so the remedy is a wider keep: {err}"
+        err.to_string().contains("does not cover") && err.to_string().contains("wider"),
+        "{err}"
     );
-    let after = std::fs::metadata(path.join("seqsigwit.body"))
-        .unwrap()
-        .len();
-    assert_eq!(after, before, "the refused start cut the witness stem");
+    assert_eq!(
+        std::fs::metadata(dir.path().join("seqsigwit.body"))
+            .unwrap()
+            .len(),
+        before,
+        "the refused start cut the witness stem"
+    );
     assert_eq!(q.pruneheight(), None);
     drop(q);
 
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
-    let omitted = ready_config([
-        "rbitcoin-node",
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let omitted = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1756,21 +1397,22 @@ fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
     ]);
     let err = rbitcoin_node::run::apply_startup_index_mode(&q, &omitted, 0).unwrap_err();
     assert!(err.to_string().contains("does not cover"), "{err}");
-    let omitted_len = std::fs::metadata(path.join("seqsigwit.body"))
-        .unwrap()
-        .len();
     assert_eq!(
-        omitted_len, before,
+        std::fs::metadata(dir.path().join("seqsigwit.body"))
+            .unwrap()
+            .len(),
+        before,
         "omitting --sp-tweaks cut the witness stem past the index"
     );
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
-    let inputs = q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap();
-    assert_eq!(inputs[0].witness, vec![vec![0x31]]);
+    assert_eq!(
+        q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap()[0].witness,
+        vec![vec![0x11]]
+    );
     drop(q);
 
-    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
-    let wider = ready_config([
-        "rbitcoin-node",
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let wider = ready(&[
         "--network",
         "regtest",
         "--prune-seqsigwit",
@@ -1783,19 +1425,18 @@ fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
     assert_eq!(q.pruneheight(), None);
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
     let tx = q.get_tx(genesis).unwrap();
-    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
-    assert_eq!(input.witness, vec![vec![0x31]]);
-    drop(q);
-    let _ = std::fs::remove_dir_all(&path);
+    assert_eq!(
+        q.tx_input_at_fk(genesis, &tx, 0).unwrap().witness,
+        vec![vec![0x11]]
+    );
 }
 
 /// RPC binds only after catch-up, so a bad `--rpc-cookie-file` must fail
 /// the launch rather than surface as a warning after IBD.
 #[test]
 fn cli_rejects_bad_rpc_cookie_at_launch() {
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let cookie = dir.join("rpc.cookie");
+    let dir = TempDir::labeled("node-cli-cookie").unwrap();
+    let cookie = dir.path().join("rpc.cookie");
     let run = |extra: &[&str]| {
         let mut args = vec![
             "rbitcoin-node",
@@ -1803,7 +1444,7 @@ fn cli_rejects_bad_rpc_cookie_at_launch() {
             "--network",
             "regtest",
             "--datadir",
-            dir.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
             "--log-level",
             "error",
             "--no-seeds",
@@ -1838,14 +1479,18 @@ fn cli_rejects_bad_rpc_cookie_at_launch() {
         std::fs::set_permissions(&cookie, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     assert_exit(run(&["--rpc-listen"]), ExitCode::SUCCESS);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `RBITCOIN_P2P_MAX_INBOUND` sets the inbound cap only when CLI and conf
-/// omit it. `0` is no inbound slots, as `--max-inbound 0` is. Empty is unset.
+/// `RBITCOIN_P2P_MAX_INBOUND` sits below CLI/conf, and
+/// `RBITCOIN_BLOCK_QUEUE_BYTES` wins over `RBITCOIN_BLOCK_QUEUE_GB` (`0` =
+/// unlimited, empty = unset).
 #[test]
-fn inbound_env_is_below_cli_and_conf() {
+fn inbound_and_block_queue_env_precedence() {
     use rbitcoin_node::config::DEFAULT_MAX_INBOUND;
+    use rbitcoin_query::BQ_ASSIGN_STOP_BYTES;
+    const BYTES: &str = "RBITCOIN_BLOCK_QUEUE_BYTES";
+    const GB: &str = "RBITCOIN_BLOCK_QUEUE_GB";
+
     let inbound = |args: &[&str], val: &str| {
         let env = env_of(&[("RBITCOIN_P2P_MAX_INBOUND", val)]).unwrap();
         let args = std::iter::once("rbitcoin-node").chain(args.iter().copied());
@@ -1859,21 +1504,11 @@ fn inbound_env_is_below_cli_and_conf() {
     assert_eq!(inbound(&[], "0"), 0);
     assert_eq!(inbound(&[], ""), DEFAULT_MAX_INBOUND);
 
-    let conf_dir = tmp_datadir();
-    std::fs::create_dir_all(&conf_dir).unwrap();
-    let conf = conf_dir.join("rbitcoin.conf");
+    let conf_dir = TempDir::labeled("node-cli-env-conf").unwrap();
+    let conf = conf_dir.path().join("rbitcoin.conf");
     std::fs::write(&conf, "max_inbound=7\n").unwrap();
     assert_eq!(inbound(&["--conf", conf.to_str().unwrap()], "91"), 7);
-    let _ = std::fs::remove_dir_all(&conf_dir);
-}
 
-/// `RBITCOIN_BLOCK_QUEUE_BYTES` wins over `RBITCOIN_BLOCK_QUEUE_GB`. `0` is
-/// unlimited. Empty is unset.
-#[test]
-fn block_queue_env_sets_the_assign_stop() {
-    use rbitcoin_query::BQ_ASSIGN_STOP_BYTES;
-    const BYTES: &str = "RBITCOIN_BLOCK_QUEUE_BYTES";
-    const GB: &str = "RBITCOIN_BLOCK_QUEUE_GB";
     let stop = |vars: &[(&str, &str)]| {
         let env = env_of(vars).unwrap();
         match operator_config_from_args(["rbitcoin-node"], &env) {
@@ -1881,22 +1516,25 @@ fn block_queue_env_sets_the_assign_stop() {
             other => panic!("expected assembled config, got {other:?}"),
         }
     };
-    assert_eq!(stop(&[]), BQ_ASSIGN_STOP_BYTES);
-    assert_eq!(stop(&[(GB, "2")]), 2 << 30);
-    assert_eq!(stop(&[(GB, "2"), (BYTES, "4096")]), 4096);
-    assert_eq!(stop(&[(BYTES, "4096"), (GB, "2")]), 4096);
-    assert_eq!(stop(&[(GB, "0")]), u64::MAX);
-    assert_eq!(stop(&[(BYTES, "0"), (GB, "2")]), u64::MAX);
-    assert_eq!(stop(&[(BYTES, ""), (GB, "2")]), 2 << 30);
-    assert_eq!(stop(&[(GB, "")]), BQ_ASSIGN_STOP_BYTES);
+    for (vars, want) in [
+        (&[][..], BQ_ASSIGN_STOP_BYTES),
+        (&[(GB, "2")], 2 << 30),
+        (&[(GB, "2"), (BYTES, "4096")], 4096),
+        (&[(BYTES, "4096"), (GB, "2")], 4096),
+        (&[(GB, "0")], u64::MAX),
+        (&[(BYTES, "0"), (GB, "2")], u64::MAX),
+        (&[(BYTES, ""), (GB, "2")], 2 << 30),
+        (&[(GB, "")], BQ_ASSIGN_STOP_BYTES),
+    ] {
+        assert_eq!(stop(vars), want, "{vars:?}");
+    }
 }
 
-/// `RBITCOIN_TEST_DROP_STORE`, `RBITCOIN_SH_FORCE_REBUILD`,
-/// `RBITCOIN_RPC_PACKAGE_DIALECT`, and `RBITCOIN_RPC_WAIT_TIP_IDLE` are on for
-/// `1` or `true` and off for `0`, `false`, or empty (`true`/`false` in any
-/// case). All but the first reach `NodeConfig`.
+/// Boolean `RBITCOIN_*` flags take `1`/`true` or `0`/`false`/empty;
+/// `RBITCOIN_RPC_WAIT_TIP_IDLE=received` additionally enables the received-blocks
+/// lane wait.
 #[test]
-fn env_flags_take_one_true_zero_or_false() {
+fn env_bool_flags_and_rpc_tip_wait_received_mode() {
     const KEYS: [&str; 4] = [
         "RBITCOIN_TEST_DROP_STORE",
         "RBITCOIN_SH_FORCE_REBUILD",
@@ -1934,23 +1572,20 @@ fn env_flags_take_one_true_zero_or_false() {
     .unwrap();
     match operator_config_from_args(["rbitcoin-node"], &env) {
         Ok(OperatorArgs::Ready { config, .. }) => {
-            assert!(config.sh_force_rebuild);
-            assert!(config.rpc.package_dialect);
-            assert!(config.rpc.wait_tip_idle);
+            assert!(
+                config.sh_force_rebuild && config.rpc.package_dialect && config.rpc.wait_tip_idle
+            );
         }
         other => panic!("expected assembled config, got {other:?}"),
     }
-}
 
-#[test]
-fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
-    let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
-    let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
+    let recv = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
+    let Ok(OperatorArgs::Ready { config, .. }) =
+        operator_config_from_args(["rbitcoin-node"], &recv)
     else {
         panic!("expected assembled config");
     };
-    assert!(config.rpc.wait_tip_idle);
-    assert!(config.rpc.wait_received_blocks);
+    assert!(config.rpc.wait_tip_idle && config.rpc.wait_received_blocks);
     for value in ["1", "true", "0", "false", ""] {
         assert!(
             !env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", value)])
@@ -1960,19 +1595,13 @@ fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
     }
 }
 
-/// `RBITCOIN_SH_AUTO_REBUILD` defaults on. Unset or empty keeps that, `0` or
-/// `false` turns it off, `1` or `true` is explicit on, and any other text
-/// (`off`, `no`) stops the start like every other flag.
+/// `RBITCOIN_SH_AUTO_REBUILD` defaults on, rejects non-boolean text, and
+/// `NodeEnv::from_lookup` delegates name-case matching to the lookup callback.
 #[test]
-fn sh_auto_rebuild_env_is_unset_on_or_off() {
+fn sh_auto_rebuild_env_and_lookup_name_matching() {
     let key = "RBITCOIN_SH_AUTO_REBUILD";
-    for unset in ["", " "] {
-        let got = env_of(&[(key, unset)]);
-        match unset {
-            "" => assert_eq!(got.unwrap().sh_auto_rebuild, None),
-            _ => assert!(got.is_err(), "blank is not empty"),
-        }
-    }
+    assert_eq!(env_of(&[(key, "")]).unwrap().sh_auto_rebuild, None);
+    assert!(env_of(&[(key, " ")]).is_err(), "blank is not empty");
     assert_eq!(env_of(&[]).unwrap().sh_auto_rebuild, None);
     for on in ["1", "true", "TRUE"] {
         assert_eq!(env_of(&[(key, on)]).unwrap().sh_auto_rebuild, Some(true));
@@ -1981,8 +1610,7 @@ fn sh_auto_rebuild_env_is_unset_on_or_off() {
         assert_eq!(env_of(&[(key, off)]).unwrap().sh_auto_rebuild, Some(false));
     }
     for bad in ["off", "no", "yes", "2"] {
-        let err = env_of(&[(key, bad)]).unwrap_err().to_string();
-        assert!(err.contains(key), "{err}");
+        assert!(env_of(&[(key, bad)]).unwrap_err().to_string().contains(key));
     }
     let assembled = |pairs: &[(&str, &str)]| match operator_config_from_args(
         ["rbitcoin-node"],
@@ -1991,16 +1619,8 @@ fn sh_auto_rebuild_env_is_unset_on_or_off() {
         Ok(OperatorArgs::Ready { config, .. }) => config.sh_auto_rebuild,
         other => panic!("expected assembled config, got {other:?}"),
     };
-    assert!(assembled(&[]), "default on");
-    assert!(assembled(&[(key, "1")]));
-    assert!(!assembled(&[(key, "0")]));
-}
+    assert!(assembled(&[]) && assembled(&[(key, "1")]) && !assembled(&[(key, "0")]));
 
-/// `NodeEnv` asks its lookup for each knob by name and leaves the name match to
-/// it. `std::env::var_os` ignores case on Windows, so there a lower-case name
-/// still sets the knob, as it did before `NodeEnv`.
-#[test]
-fn env_lookup_owns_the_name_match() {
     let ignore_case = |k: &str| {
         k.eq_ignore_ascii_case("rbitcoin_sh_force_rebuild")
             .then(|| OsString::from("1"))
@@ -2056,65 +1676,55 @@ fn malformed_env_names_the_var() {
     }
 }
 
-/// `--trust-peer ADDR` is the only dial target. Clashing flags fail in the
-/// parser, before `ensure_datadir` creates a store.
+/// `--trust-peer` accepts a single IP or hostname (matching `--connect`),
+/// disables competing listeners/seeds, and rejects clashing flags before
+/// creating the datadir or after sealing.
 #[test]
-fn trust_peer_addr() {
+fn trust_peer_config_and_clashes() {
+    let root = TempDir::labeled("node-cli-trust").unwrap();
+    let absent = root.path().join("absent");
+    let addr = "192.0.2.1:8333";
+    check_trust_peer_parsing(root.path(), &absent, addr);
+    check_trust_peer_clashes(&absent, addr);
+}
+
+fn check_trust_peer_parsing(root: &Path, absent: &Path, addr: &str) {
     use rbitcoin_node::config::P2pListen;
-    use rbitcoin_node::config::DEFAULT_MAX_INBOUND;
 
     let h = operator_usage();
     assert!(
         h.contains("--trust-peer ADDR"),
         "help must name --trust-peer with an address"
     );
+    assert!(
+        operator_config_from_args(["rbitcoin-node", "--trust-peer"], &NodeEnv::default()).is_err(),
+        "bare --trust-peer must not start"
+    );
 
-    let missing = operator_config_from_args(["rbitcoin-node", "--trust-peer"], &NodeEnv::default());
-    assert!(missing.is_err(), "bare --trust-peer must not start");
-
-    let dir = tmp_datadir();
-    let addr = "192.0.2.1:8333";
-    let cfg = ready_config([
-        "rbitcoin-node",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "--trust-peer",
-        addr,
-    ]);
+    let cfg = ready(&["--datadir", absent.to_str().unwrap(), "--trust-peer", addr]);
     assert_eq!(cfg.trust_peer.map(|a| a.to_string()).as_deref(), Some(addr));
     assert!(cfg.trust_peer_host.is_none());
     assert_eq!(cfg.listen.connect.len(), 1);
     assert_eq!(cfg.listen.connect[0].to_string(), addr);
     assert!(cfg.listen.connect_dns.is_empty());
-    assert!(!cfg.listen.use_seeds);
+    assert!(!cfg.listen.use_seeds && !cfg.listen.listen_onion && cfg.listen.p2p_extra.is_empty());
     assert!(matches!(cfg.listen.p2p, P2pListen::Off));
-    assert!(cfg.listen.p2p_extra.is_empty());
-    assert!(!cfg.listen.listen_onion);
-    assert!(cfg.listen.seednodes.is_empty());
-    assert_eq!(cfg.listen.max_inbound, 0);
-    assert!(!dir.exists(), "parser must not create the datadir");
+    assert!(cfg.listen.seednodes.is_empty() && cfg.listen.max_inbound == 0);
+    assert!(!absent.exists(), "parser must not create the datadir");
+    check_trust_peer_variants(root, absent, addr);
+}
 
-    let plain = ready_config(["rbitcoin-node", "--datadir", dir.to_str().unwrap()]);
-    assert!(plain.trust_peer.is_none());
-    assert!(plain.trust_peer_host.is_none());
-    assert!(plain.listen.connect.is_empty());
-    assert!(plain.listen.use_seeds);
+fn check_trust_peer_variants(root: &Path, absent: &Path, addr: &str) {
+    use rbitcoin_node::config::{P2pListen, DEFAULT_MAX_INBOUND};
+    let plain = ready(&["--datadir", absent.to_str().unwrap()]);
+    assert!(plain.trust_peer.is_none() && plain.trust_peer_host.is_none());
+    assert!(plain.listen.connect.is_empty() && plain.listen.use_seeds);
     assert!(matches!(plain.listen.p2p, P2pListen::Auto));
     assert_eq!(plain.listen.max_inbound, DEFAULT_MAX_INBOUND);
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The same address may also be `--connect`. A hostname is the connect-dns row.
-#[test]
-fn trust_peer_same_connect_and_host() {
-    use rbitcoin_node::config::P2pListen;
-    let dir = tmp_datadir();
-    let addr = "192.0.2.1:8333";
-    let same = ready_config([
-        "rbitcoin-node",
+    let same = ready(&[
         "--datadir",
-        dir.to_str().unwrap(),
+        absent.to_str().unwrap(),
         "--connect",
         addr,
         "--trust-peer",
@@ -2127,46 +1737,37 @@ fn trust_peer_same_connect_and_host() {
     assert_eq!(same.listen.connect[0].to_string(), addr);
     assert_eq!(same.listen.max_inbound, 0);
 
-    let dns = ready_config([
-        "rbitcoin-node",
+    let dns = ready(&[
         "--datadir",
-        dir.to_str().unwrap(),
+        absent.to_str().unwrap(),
         "--trust-peer",
         "seed.example:8333",
     ]);
-    assert!(dns.trust_peer.is_none());
+    assert!(dns.trust_peer.is_none() && dns.listen.connect.is_empty());
     assert_eq!(dns.trust_peer_host.as_deref(), Some("seed.example:8333"));
-    assert!(dns.listen.connect.is_empty());
     assert_eq!(
         dns.listen.connect_dns,
         vec!["seed.example:8333".to_string()]
     );
-    assert!(!dns.listen.use_seeds);
-    assert!(matches!(dns.listen.p2p, P2pListen::Off));
+    assert!(!dns.listen.use_seeds && matches!(dns.listen.p2p, P2pListen::Off));
 
-    let conf = dir.join("trust.conf");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&conf, "trustpeer=192.0.2.1:8333\n").unwrap();
-    let from_conf = ready_config([
-        "rbitcoin-node",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "--conf",
-        conf.to_str().unwrap(),
-    ]);
+    let from_conf = ready_conf(
+        root,
+        "trust.conf",
+        "trustpeer=192.0.2.1:8333\n",
+        &["--datadir", absent.to_str().unwrap()],
+    );
     assert_eq!(
         from_conf.trust_peer.map(|a| a.to_string()).as_deref(),
         Some(addr)
     );
     assert!(matches!(from_conf.listen.p2p, P2pListen::Off));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A second address, a different connect, seeds, listen, or inbound is a start error.
-#[test]
-fn trust_peer_clashing_flags() {
-    let dir = tmp_datadir();
-    let addr = "192.0.2.1:8333";
+fn check_trust_peer_clashes(absent: &Path, addr: &str) {
+    use rbitcoin_node::config::P2pListen;
+    type ConfigMutCase = (fn(&mut NodeConfig), &'static str);
+
     let clashes: &[&[&str]] = &[
         &["--trust-peer", addr, "--trust-peer", "192.0.2.2:8333"],
         &["--trust-peer", addr, "--connect", "192.0.2.2:8333"],
@@ -2177,179 +1778,145 @@ fn trust_peer_clashing_flags() {
         &["--connect", "seed.example:8333", "--trust-peer", addr],
     ];
     for extra in clashes {
-        let mut args = vec!["rbitcoin-node", "--datadir", dir.to_str().unwrap()];
+        let mut args = vec!["rbitcoin-node", "--datadir", absent.to_str().unwrap()];
         args.extend_from_slice(extra);
         assert!(
             operator_config_from_args(args, &NodeEnv::default()).is_err(),
             "expected start error for {extra:?}"
         );
-        assert!(!dir.exists(), "clash must not create the datadir");
+        assert!(!absent.exists(), "clash must not create the datadir");
     }
 
-    let mut cfg = rbitcoin_node::config::NodeConfig::default();
+    let mut cfg = NodeConfig::default();
     cfg.apply_kv("trust_peer", addr).unwrap();
     cfg.apply_kv("listen", "127.0.0.1:8333").unwrap();
     let err = cfg.seal_trust_peer().unwrap_err().to_string();
-    assert!(err.contains("trust-peer"), "{err}");
-    assert!(err.contains("--listen"), "{err}");
+    assert!(
+        err.contains("trust-peer") && err.contains("--listen"),
+        "{err}"
+    );
 
-    let mut cfg = rbitcoin_node::config::NodeConfig::default();
+    let mut cfg = NodeConfig::default();
     cfg.apply_kv("trustpeer", addr).unwrap();
     cfg.apply_kv("max_inbound", "8").unwrap();
-    let err = cfg.seal_trust_peer().unwrap_err().to_string();
-    assert!(err.contains("--max-inbound"), "{err}");
-
-    let mut cfg = rbitcoin_node::config::NodeConfig::default();
-    cfg.apply_kv("trust_peer", addr).unwrap();
-    let err = cfg
-        .apply_kv("trustpeer", "192.0.2.2:8333")
+    assert!(cfg
+        .seal_trust_peer()
         .unwrap_err()
-        .to_string();
-    assert!(err.contains("exactly one"), "{err}");
+        .to_string()
+        .contains("--max-inbound"));
 
-    let mut bare = rbitcoin_node::config::NodeConfig::default();
+    let mut cfg = NodeConfig::default();
+    cfg.apply_kv("trust_peer", addr).unwrap();
+    assert_kv_err(&mut cfg, &[("trustpeer", "192.0.2.2:8333", "exactly one")]);
+
+    let mut bare = NodeConfig::default();
     bare.apply_kv("trust_peer", addr).unwrap();
-    let err = bare.validate().unwrap_err().to_string();
-    assert!(err.contains("--listen"), "{err}");
+    assert!(bare
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("--listen"));
 
-    let mut sealed = rbitcoin_node::config::NodeConfig::default();
+    // Post-seal mutations must still be rejected by `validate()`.
+    let mut sealed = NodeConfig::default();
     sealed.apply_kv("trust_peer", addr).unwrap();
     sealed.seal_trust_peer().unwrap();
     sealed.validate().unwrap();
-
-    // Listen fields stay writable. Validate still rejects the clashes.
-    sealed.listen.p2p = rbitcoin_node::config::P2pListen::Auto;
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--listen"), "{err}");
-
-    sealed.listen.p2p = rbitcoin_node::config::P2pListen::Off;
-    sealed
-        .listen
-        .p2p_extra
-        .push("127.0.0.1:8334".parse().unwrap());
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--listen"), "{err}");
-    sealed.listen.p2p_extra.clear();
-
-    sealed.listen.listen_onion = true;
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--listen"), "{err}");
-    assert!(
-        !err.contains("listen-onion requires"),
-        "onion after a seal is the trust-peer listen clash: {err}"
-    );
-
-    sealed.listen.listen_onion = false;
-    sealed.tor.control = None;
-    sealed.listen.max_inbound = 1;
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--max-inbound"), "{err}");
-
-    sealed.listen.max_inbound = 0;
-    sealed.listen.use_seeds = true;
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--seed-node"), "{err}");
-
-    sealed.listen.use_seeds = false;
-    sealed.listen.seednodes.push("seed.example".into());
-    let err = sealed.validate().unwrap_err().to_string();
-    assert!(err.contains("--seed-node"), "{err}");
+    let cases: &[ConfigMutCase] = &[
+        (|c| c.listen.p2p = P2pListen::Auto, "--listen"),
+        (
+            |c| c.listen.p2p_extra.push("127.0.0.1:8334".parse().unwrap()),
+            "--listen",
+        ),
+        (|c| c.listen.listen_onion = true, "--listen"),
+        (|c| c.listen.max_inbound = 1, "--max-inbound"),
+        (|c| c.listen.use_seeds = true, "--seed-node"),
+        (
+            |c| c.listen.seednodes.push("seed.example".into()),
+            "--seed-node",
+        ),
+    ];
+    for &(mutate, want) in cases {
+        let mut c = sealed.clone();
+        mutate(&mut c);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains(want), "expected {want}: {err}");
+        assert!(
+            !err.contains("listen-onion requires"),
+            "onion after a seal is the trust-peer listen clash: {err}"
+        );
+    }
 }
 
+/// Regtest-only overrides: `--regtest-pow-bits`, `--regtest-block-time`,
+/// `--regtest-retarget-interval`, `--test=bip94`, and `--block-version`.
 #[test]
-fn regtest_pow_bits_from_argv_and_conf() {
+fn regtest_pow_retarget_bip94_and_block_version_overrides() {
+    let dir = TempDir::labeled("node-cli-regtest").unwrap();
+    check_regtest_pow_bip94_and_version(dir.path());
+    check_regtest_retarget_bounds(dir.path());
+}
+
+fn check_regtest_pow_bip94_and_version(dir: &Path) {
+    // pow bits.
     let bits = |cfg: &NodeConfig| cfg.chain_params().map(|p| p.regtest_pow_bits_overlay);
-    assert_eq!(
-        bits(&ready_config(["rbitcoin-node", "--network=regtest"])).unwrap(),
-        None
-    );
+    assert_eq!(bits(&ready(&["--network=regtest"])).unwrap(), None);
     for (arg, want) in [
         ("--regtest-pow-bits=0x200fffff", 0x200f_ffff),
         ("--regtest-pow-bits=200fffff", 0x200f_ffff),
     ] {
-        let cfg = ready_config(["rbitcoin-node", "--network=regtest", arg]);
+        let cfg = ready(&["--network=regtest", arg]);
         assert_eq!(cfg.regtest_pow_bits, Some(want));
         assert_eq!(bits(&cfg).unwrap().map(|b| b.to_consensus()), Some(want));
     }
-
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let conf = dir.join("pow.conf");
-    std::fs::write(&conf, "regtest\nregtest_pow_bits=0x1f7fffff\n").unwrap();
-    let cfg = ready_config(["rbitcoin-node", "--conf", conf.to_str().unwrap()]);
+    let cfg = ready_conf(
+        dir,
+        "pow.conf",
+        "regtest\nregtest_pow_bits=0x1f7fffff\n",
+        &[],
+    );
     assert_eq!(cfg.regtest_pow_bits, Some(0x1f7f_ffff));
     assert!(cfg.chain_params().is_ok());
+    assert!(
+        ready(&["--network=signet", "--regtest-pow-bits=0x200fffff"])
+            .chain_params()
+            .unwrap_err()
+            .to_string()
+            .contains("regtest only")
+    );
+    assert!(
+        ready(&["--network=regtest", "--regtest-pow-bits=0x2100ffff"])
+            .chain_params()
+            .is_err()
+    );
+    assert_cli_exit2(&["--regtest-pow-bits=nothex"]);
 
-    // Off regtest, or with a value that is not a harder regtest target.
-    let off = ready_config([
-        "rbitcoin-node",
-        "--network=signet",
-        "--regtest-pow-bits=0x200fffff",
-    ]);
-    let err = off.chain_params().unwrap_err().to_string();
-    assert!(err.contains("regtest only"), "{err}");
-    let easy = ready_config([
-        "rbitcoin-node",
-        "--network=regtest",
-        "--regtest-pow-bits=0x2100ffff",
-    ]);
-    assert!(easy.chain_params().is_err());
-    assert!(operator_config_from_args(
-        ["rbitcoin-node", "--regtest-pow-bits=nothex"],
-        &NodeEnv::default()
-    )
-    .is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_bip94_from_argv_and_conf() {
+    // bip94 and block-version.
     let bip94 = |cfg: &NodeConfig| cfg.chain_params().map(|p| p.enforce_bip94);
-    assert!(!bip94(&ready_config(["rbitcoin-node", "--network=regtest"])).unwrap());
-    assert!(bip94(&ready_config(["rbitcoin-node", "--network=testnet4"])).unwrap());
+    assert!(!bip94(&ready(&["--network=regtest"])).unwrap());
+    assert!(bip94(&ready(&["--network=testnet4"])).unwrap());
     for argv in [
-        ["rbitcoin-node", "--network=regtest", "--test=bip94"].as_slice(),
-        ["rbitcoin-node", "--network=regtest", "--test", "bip94"].as_slice(),
+        &["--network=regtest", "--test=bip94"][..],
+        &["--network=regtest", "--test", "bip94"],
     ] {
-        assert!(bip94(&ready_config(argv)).unwrap(), "{argv:?}");
+        assert!(bip94(&ready(argv)).unwrap(), "{argv:?}");
     }
-
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let conf = dir.join("bip94.conf");
-    std::fs::write(&conf, "regtest\ntest=bip94\n").unwrap();
-    let cfg = ready_config(["rbitcoin-node", "--conf", conf.to_str().unwrap()]);
-    assert!(bip94(&cfg).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // Core: `-test=<option> can only be used with regtest`.
+    assert!(bip94(&ready_conf(dir, "bip94.conf", "regtest\ntest=bip94\n", &[])).unwrap());
     for network in [
         "--network=signet",
         "--network=mainnet",
         "--network=testnet4",
     ] {
-        let off = ready_config(["rbitcoin-node", network, "--test=bip94"]);
-        let err = off.chain_params().unwrap_err().to_string();
+        let err = ready(&[network, "--test=bip94"])
+            .chain_params()
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("regtest only"), "{network}: {err}");
     }
-    assert!(operator_config_from_args(
-        ["rbitcoin-node", "--network=regtest", "--test=addrman"],
-        &NodeEnv::default()
-    )
-    .is_err());
-    let mut c = NodeConfig::default();
-    let unknown = c.apply_kv("test", "addrman").unwrap_err().to_string();
-    assert!(unknown.contains("bip94"), "{unknown}");
+    assert_cli_exit2(&["--network=regtest", "--test=addrman"]);
+    assert_kv_err(&mut NodeConfig::default(), &[("test", "addrman", "bip94")]);
     assert!(operator_usage().contains("--test bip94"));
-}
-
-/// Core `BlockAssembler` honours `-blockversion` only when the chain mines
-/// blocks on demand (regtest). Core ignores it elsewhere without a word;
-/// rbitcoin refuses to start, so a miner cannot stop signalling by a
-/// leftover flag.
-#[test]
-fn block_version_is_regtest_only() {
-    let regtest = ready_config(["rbitcoin-node", "--network=regtest", "--block-version=1337"]);
+    let regtest = ready(&["--network=regtest", "--block-version=1337"]);
     regtest.validate().unwrap();
     assert_eq!(regtest.block_version, Some(1337));
     for network in [
@@ -2359,114 +1926,68 @@ fn block_version_is_regtest_only() {
         "--network=testnet5",
         "--network=signet",
     ] {
-        let off = ready_config(["rbitcoin-node", network, "--block-version=1337"]);
-        let err = off.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("block-version is regtest only"),
-            "{network}: {err}"
-        );
-        ready_config(["rbitcoin-node", network]).validate().unwrap();
+        assert!(ready(&[network, "--block-version=1337"])
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("block-version is regtest only"));
+        ready(&[network]).validate().unwrap();
     }
 }
 
-#[test]
-fn store_read_budget_formula_and_flag() {
-    assert_eq!(store_read_budget(true, 4, None), 1);
-    assert_eq!(store_read_budget(true, 4, Some(0)), 1);
-    assert_eq!(store_read_budget(false, 4, None), 3);
-    assert_eq!(store_read_budget(false, 4, Some(0)), 3);
-    assert_eq!(store_read_budget(false, 1, None), 1);
-    assert_eq!(store_read_budget(true, 64, Some(8)), 8);
-    assert_eq!(store_read_budget(false, 64, Some(8)), 8);
-
-    assert_eq!(ready_config(["rbitcoin-node"]).store_read_budget, None);
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--store-read-budget", "0"]).store_read_budget,
-        Some(0)
-    );
-    assert_eq!(
-        ready_config(["rbitcoin-node", "--store-read-budget=12"]).store_read_budget,
-        Some(12)
-    );
-    let mut c = NodeConfig::default();
-    c.apply_kv("store_read_budget", "0").unwrap();
-    assert_eq!(c.store_read_budget, Some(0));
-    c.apply_kv("store_read_budget", "7").unwrap();
-    assert_eq!(c.store_read_budget, Some(7));
-    let bad = c.apply_kv("store_read_budget", "nope").unwrap_err();
-    assert!(format!("{bad}").contains("store_read_budget"), "{bad}");
-    let neg = c.apply_kv("store_read_budget", "-3").unwrap_err();
-    assert!(format!("{neg}").contains("store_read_budget"), "{neg}");
-    assert!(operator_config_from_args(
-        ["rbitcoin-node", "--store-read-budget=-1"],
-        &NodeEnv::default()
-    )
-    .is_err());
-    let h = operator_usage();
-    assert!(h.contains("--store-read-budget"), "{h}");
-    assert!(
-        h.contains("minimum 1"),
-        "help must state the default formula: {h}"
-    );
-}
-
-#[test]
-fn regtest_retarget_from_argv_and_conf() {
+fn check_regtest_retarget_bounds(dir: &Path) {
+    // Retarget intervals and bounds.
     let retarget = |cfg: &NodeConfig| cfg.chain_params().map(|p| p.regtest_retarget);
-    let regtest = ready_config(["rbitcoin-node", "--network=regtest"]);
-    assert_eq!(retarget(&regtest).unwrap(), None);
-    assert!(regtest.chain_params().unwrap().no_pow_retargeting());
-
-    // Either key turns it on; the other keeps mainnet's value.
+    let rt_def = ready(&["--network=regtest"]);
+    assert_eq!(retarget(&rt_def).unwrap(), None);
+    assert!(rt_def.chain_params().unwrap().no_pow_retargeting());
     for (args, spacing, interval) in [
-        (vec!["--regtest-block-time=10"], 10, 2016),
-        (vec!["--regtest-retarget-interval=60"], 600, 60),
+        (&["--regtest-block-time=10"][..], 10, 2016),
+        (&["--regtest-retarget-interval=60"], 600, 60),
         (
-            vec!["--regtest-block-time=10", "--regtest-retarget-interval=60"],
+            &["--regtest-block-time=10", "--regtest-retarget-interval=60"],
             10,
             60,
         ),
     ] {
-        let mut argv = vec!["rbitcoin-node", "--network=regtest"];
-        argv.extend(args);
-        let params = ready_config(argv).chain_params().unwrap();
+        let mut argv = vec!["--network=regtest"];
+        argv.extend_from_slice(args);
+        let params = ready(&argv).chain_params().unwrap();
         assert!(params.regtest_retarget.is_some());
         assert!(!params.no_pow_retargeting());
         assert!(!params.allow_min_difficulty_blocks());
         assert_eq!(params.btc.pow_target_spacing, spacing);
         assert_eq!(params.difficulty_adjustment_interval(), interval);
     }
-
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let conf = dir.join("retarget.conf");
-    std::fs::write(
-        &conf,
+    let cfg = ready_conf(
+        dir,
+        "retarget.conf",
         "regtest\nregtest_pow_bits=0x1e07a120\nregtest_block_time=10\nregtest_retarget_interval=60\n",
-    )
-    .unwrap();
-    let cfg = ready_config(["rbitcoin-node", "--conf", conf.to_str().unwrap()]);
-    assert_eq!(cfg.regtest_block_time, Some(10));
-    assert_eq!(cfg.regtest_retarget_interval, Some(60));
-    let start = retarget(&cfg).unwrap().unwrap().start_bits;
-    assert_eq!(start.to_consensus(), 0x1e07_a120);
-
+        &[],
+    );
+    assert_eq!(
+        (cfg.regtest_block_time, cfg.regtest_retarget_interval),
+        (Some(10), Some(60))
+    );
+    assert_eq!(
+        retarget(&cfg).unwrap().unwrap().start_bits.to_consensus(),
+        0x1e07_a120
+    );
     for (args, want) in [
         (
-            vec!["--network=signet", "--regtest-block-time=10"],
+            &["--network=signet", "--regtest-block-time=10"][..],
             "regtest only",
         ),
         (
-            vec!["--network=regtest", "--regtest-block-time=0"],
+            &["--network=regtest", "--regtest-block-time=0"],
             "greater than zero",
         ),
         (
-            vec!["--network=regtest", "--regtest-retarget-interval=1"],
+            &["--network=regtest", "--regtest-retarget-interval=1"],
             "at least 2",
         ),
-        // Below 4 s the lower clamp floors to zero.
         (
-            vec![
+            &[
                 "--network=regtest",
                 "--regtest-block-time=1",
                 "--regtest-retarget-interval=3",
@@ -2474,16 +1995,15 @@ fn regtest_retarget_from_argv_and_conf() {
             "at least 4 seconds",
         ),
         (
-            vec![
+            &[
                 "--network=regtest",
                 "--regtest-block-time=4294967295",
                 "--regtest-retarget-interval=2",
             ],
             "too long",
         ),
-        // Target 1 is harder than the floor of a 4 s timespan, target 4.
         (
-            vec![
+            &[
                 "--network=regtest",
                 "--regtest-pow-bits=0x01010000",
                 "--regtest-block-time=1",
@@ -2491,9 +2011,8 @@ fn regtest_retarget_from_argv_and_conf() {
             ],
             "harder than",
         ),
-        // The pow limit is easier than the ceiling four timespans allow.
         (
-            vec![
+            &[
                 "--network=regtest",
                 "--regtest-pow-bits=0x2000ffff",
                 "--regtest-block-time=10",
@@ -2501,22 +2020,24 @@ fn regtest_retarget_from_argv_and_conf() {
             "ceiling",
         ),
     ] {
-        let mut argv = vec!["rbitcoin-node"];
-        argv.extend(args);
-        let err = ready_config(argv).chain_params().unwrap_err().to_string();
-        assert!(err.contains(want), "{err}");
+        let err = ready(args).chain_params().unwrap_err().to_string();
+        assert!(err.contains(want), "{args:?}: {err}");
     }
-    assert!(operator_config_from_args(
-        ["rbitcoin-node", "--regtest-block-time=soon"],
-        &NodeEnv::default()
-    )
-    .is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_cli_exit2(&["--regtest-block-time=soon"]);
 }
 
-/// Help and version are requested output: stdout, exit 0, nothing on stderr.
+/// Help and version print to stdout with exit 0, name the IBD download
+/// defaults, and exit 0 without panicking when stdout is already closed.
 #[test]
-fn help_and_version_print_to_stdout() {
+fn help_and_version_stdout_defaults_and_closed_pipe() {
+    let h = operator_usage();
+    let want_ibd = format!(
+        "up to {} concurrent getdata, max {} in transit per peer",
+        rbitcoin_ibd::DEFAULT_IBD_WINDOW,
+        rbitcoin_ibd::DEFAULT_BLOCKS_IN_TRANSIT_PER_PEER,
+    );
+    assert!(h.contains(&want_ibd), "help must say {want_ibd:?}");
+
     for (flag, want) in [
         ("--help", "usage:"),
         ("-h", "usage:"),
@@ -2531,34 +2052,20 @@ fn help_and_version_print_to_stdout() {
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(stdout.contains(want), "{flag} stdout: {stdout:?}");
         assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
-    }
-}
 
-#[test]
-fn help_names_ibd_download_defaults() {
-    let h = operator_usage();
-    let want = format!(
-        "up to {} concurrent getdata, max {} in transit per peer",
-        rbitcoin_ibd::DEFAULT_IBD_WINDOW,
-        rbitcoin_ibd::DEFAULT_BLOCKS_IN_TRANSIT_PER_PEER,
-    );
-    assert!(h.contains(&want), "help must say {want:?}");
-}
-
-/// A reader that already closed stdout is not an error: exit 0, no panic.
-#[test]
-fn help_and_version_to_a_closed_stdout_exit_zero() {
-    for args in [&["--help"][..], &["-h"], &["--version"], &["-V"]] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
-            .args(args)
+        let closed = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+            .arg(flag)
             .stdout(writer)
             .output()
             .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{args:?}: {:?} {stderr}", out.status);
-        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        let stderr = String::from_utf8_lossy(&closed.stderr);
+        assert!(
+            closed.status.success() && !stderr.contains("panicked"),
+            "{flag}: {:?} {stderr}",
+            closed.status
+        );
     }
 }
 
@@ -2567,9 +2074,8 @@ fn help_and_version_to_a_closed_stdout_exit_zero() {
 /// as one plain stderr line.
 #[test]
 fn print_run_err_names_startup_failures_on_stderr() {
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join(rbitcoin_node::run::NETWORK_MARKER);
+    let dir = TempDir::labeled("node-cli-err-marker").unwrap();
+    let marker = dir.path().join(rbitcoin_node::run::NETWORK_MARKER);
     std::fs::write(&marker, vec![b'x'; 65]).unwrap();
     let init = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
         .args([
@@ -2577,7 +2083,7 @@ fn print_run_err_names_startup_failures_on_stderr() {
             "--network",
             "regtest",
             "--datadir",
-            dir.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
             "--log-level",
             "error",
         ])
@@ -2591,23 +2097,25 @@ fn print_run_err_names_startup_failures_on_stderr() {
     assert!(init_err.lines().any(|line| line == init_line), "{init_err}");
     assert!(!init.status.success(), "{init_err}");
 
-    let locked_dir = tmp_datadir();
-    std::fs::create_dir_all(&locked_dir).unwrap();
-    let _hold = rbitcoin_node::lock::lock_dir(&locked_dir).unwrap();
+    let locked_dir = TempDir::labeled("node-cli-err-lock").unwrap();
+    let _hold = rbitcoin_node::lock::lock_dir(locked_dir.path()).unwrap();
     let locked = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
         .args([
             "--smoke",
             "--network",
             "regtest",
             "--datadir",
-            locked_dir.to_str().unwrap(),
+            locked_dir.path().to_str().unwrap(),
             "--log-level",
             "error",
         ])
         .output()
         .unwrap();
     let locked_err = String::from_utf8(locked.stderr).unwrap();
-    let locked_line = format!("Error: {}", rbitcoin_node::lock::lock_busy_msg(&locked_dir));
+    let locked_line = format!(
+        "Error: {}",
+        rbitcoin_node::lock::lock_busy_msg(locked_dir.path())
+    );
     assert!(
         locked_err.lines().any(|line| line == locked_line),
         "{locked_err}"

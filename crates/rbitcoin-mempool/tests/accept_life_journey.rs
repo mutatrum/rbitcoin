@@ -9,7 +9,7 @@ struct LifeChain {
 
 impl LifeChain {
     fn fund(&mut self, value: u64) -> OutPoint {
-        self.fund_paying(value, ScriptBuf::from_bytes(vec![0x51]))
+        self.fund_paying(value, rbitcoin_consensus::testutil::op_true_script())
     }
 
     fn fund_paying(&mut self, value: u64, script_pubkey: ScriptBuf) -> OutPoint {
@@ -17,10 +17,7 @@ impl LifeChain {
         let mut id = [0xc0; 32];
         id[..4].copy_from_slice(&self.funded.to_le_bytes());
         let op = out(Txid::from_byte_array(id), 0);
-        let txout = TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey,
-        };
+        let txout = rbitcoin_consensus::testutil::tx_out(value, script_pubkey);
         self.unspent.insert(op, coin(txout));
         op
     }
@@ -100,10 +97,7 @@ fn fan_out(op: OutPoint, values: &[u64]) -> Transaction {
     let mut tx = spend_tx(op, 0);
     tx.output = values
         .iter()
-        .map(|v| TxOut {
-            value: Amount::from_sat(*v),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        })
+        .map(|v| rbitcoin_consensus::testutil::op_true_out(*v))
         .collect();
     tx
 }
@@ -259,7 +253,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
 /// A replacement that underpays and also fails its scripts is refused for
 /// the fee: the replacement check runs before scripts, as in Core.
 fn underpaying_bad_script_replacement_reports_the_fee(life: &mut Life) {
-    let wscript = ScriptBuf::from_bytes(vec![0x51]);
+    let wscript = rbitcoin_consensus::testutil::op_true_script();
     let c = life
         .chain
         .fund_paying(100_000, ScriptBuf::new_p2wsh(&wscript.wscript_hash()));
@@ -402,18 +396,16 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
         life.accept(&lp),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    let missing = BTreeSet::from([lpid]);
     let sib = spend_tx(out(lpid, 0), 49_899);
-    assert!(life
-        .mp
-        .try_one_parent_package(&sib, &missing, &life.chain, (0, 0))
-        .is_none());
+    assert_eq!(
+        life.mp.package_clears_floor(&lp, &sib, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
+    );
     let payer = spend_all(&[out(lpid, 1), life.chain.fund(100_000)], 1_000);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&payer, &missing, &life.chain, (0, 0))
-            .map(|p| p.compute_txid()),
-        Some(lpid)
+            .package_clears_floor(&lp, &payer, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
 
     let extra = spend_tx(life.chain.fund(100_000), 99_800);
@@ -436,24 +428,26 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
     assert!(life.mp.orphanage.contains(&spender.compute_txid()));
 }
 
-/// Room for three 61 vB txs. Over budget with the new tx as the worst
-/// chunk, the pass removes nothing and stops. The next arrival evicts the
-/// worst chunks, and the CPFP pair leaves together.
+/// Room for three 61 vB txs. A fourth that is the worst chunk is trimmed,
+/// as Core `LimitMempoolSize` trims it, and is `mempool full`. The next
+/// arrival evicts the worst chunk, and the CPFP pair leaves together.
 fn full_pool_evicts_worst_chunks(life: &mut Life) {
     life.mp.max_weight = 3 * spend_tx(OutPoint::null(), 0).weight().to_wu();
     let p = spend_tx(life.chain.fund(100_000), 100_000 - 3_700);
     let c = spend_tx(out(p.compute_txid(), 0), 100_000 - 3_700 - 12_200);
     let s1 = spend_tx(life.chain.fund(100_000), 100_000 - 18_300);
     let l = spend_tx(life.chain.fund(100_000), 100_000 - 3_400);
-    for tx in [&p, &c, &s1, &l] {
+    for tx in [&p, &c, &s1] {
         life.accept(tx).unwrap();
     }
-    assert_eq!(life.mp.live_count(), 4);
-    assert!(life.mp.graph.total_weight() > life.mp.max_weight);
-    assert_eq!(
-        life.mp.mempool_min_fee_sat_kvb(),
-        50_000 + INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB,
-        "a pass that evicts nothing does not raise the floor"
+    let floor = life.mp.mempool_min_fee_sat_kvb();
+    let err = life.accept(&l).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    assert_eq!(life.mp.live_count(), 3);
+    assert!(life.mp.graph.total_weight() <= life.mp.max_weight);
+    assert!(
+        life.mp.mempool_min_fee_sat_kvb() > floor,
+        "trimming the new tx raises the floor"
     );
 
     let s2 = spend_tx(life.chain.fund(100_000), 100_000 - 19_500);
@@ -572,29 +566,24 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
     drop_live(&mut life.mp);
     restore_sigop_knobs(&mut life.mp);
 
-    let pid = parent.compute_txid();
-    let missing = BTreeSet::from([pid]);
     assert!(matches!(
         life.mp.accept_tx(&parent, &utxos, TIP_OK),
         Err(AcceptError::Policy("min relay fee"))
     ));
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        None
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
     );
     life.mp.set_bytes_per_sigop(0);
     assert_eq!(
-        life.mp.try_one_parent_package(&child, &missing, &utxos, (0, 0)),
-        Some(parent)
+        life.mp.package_clears_floor(&parent, &child, &utxos, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
     restore_sigop_knobs(&mut life.mp);
 
     let (wide_op, _, wide_utxos) = chain_utxo(1_000_000);
     let mut wide = multisig_outputs_tx(wide_op, 501);
-    wide.output[0] = TxOut {
-        value: Amount::from_sat(900_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    wide.output[0] = rbitcoin_consensus::testutil::op_true_out(900_000);
     let wid = wide.compute_txid();
     let wide_child = spend_tx(OutPoint { txid: wid, vout: 0 }, 800_000);
     let r = life
@@ -787,10 +776,7 @@ fn bip54_refuses_what_no_block_can_hold() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(90_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51; 2]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(90_000, ScriptBuf::from_bytes(vec![0x51; 2]))],
         ..small.clone()
     };
     assert_eq!(coinbase.base_size(), 64);
@@ -1010,8 +996,6 @@ fn one_parent_package_size_sums_member_vsizes() {
     };
     let parent = witnessed(spend_tx(life.chain.fund(100_000), 100_000));
     let pid = parent.compute_txid();
-    life.mp.remember_extra_compact(&parent);
-    let missing = BTreeSet::from([pid]);
     let child_paying = |fee: u64| witnessed(spend_tx(out(pid, 0), 100_000 - fee));
 
     let (pw, cw) = (
@@ -1026,14 +1010,14 @@ fn one_parent_package_size_sums_member_vsizes() {
     let short = child_paying(member_vsizes - 1);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&short, &missing, &life.chain, (0, 0)),
-        None
+            .package_clears_floor(&parent, &short, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::BelowFloor
     );
     let exact = child_paying(member_vsizes);
     assert_eq!(
         life.mp
-            .try_one_parent_package(&exact, &missing, &life.chain, (0, 0)),
-        Some(parent)
+            .package_clears_floor(&parent, &exact, &life.chain, (0, 0)),
+        rbitcoin_mempool::PackageFloorCheck::Clears
     );
     restore_sigop_knobs(&mut life.mp);
     let _ = std::fs::remove_dir_all(&dir);

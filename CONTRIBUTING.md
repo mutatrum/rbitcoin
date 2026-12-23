@@ -70,9 +70,9 @@ IO on Windows and Darwin.
 |----------|-------|-------|---------|
 | `cargo build -p rbitcoin-node -p rbitcoin-cli` | yes | yes | yes |
 | `rbitcoin-node --smoke` | yes | yes | yes |
-| `./scripts/ci-os-smoke.sh` (store platform + mmap fuse + query confirm + `--smoke`) | yes | yes — this **is** the required `macos` job | **Git Bash** — this **is** the required `windows` job |
+| `./scripts/ci-os-smoke.sh` (store platform + mmap fuse + query confirm + `--smoke`) | yes | yes — the first step of the required `macos` job | **Git Bash** — this **is** the required `windows` job |
 | `cargo fmt --all` / `cargo clippy --workspace --all-targets -- -D warnings` | yes | yes | yes |
-| `cargo test --workspace` (the required `test` job runs that suite once via `./scripts/coverage.sh`; the `coverage` job checks the lcov) | yes | yes, with `--features skip-flushes` (TESTING.md). CI runs it in the optional `macos-test` job. Needs `flock` (below) | use **WSL2** (Ubuntu + rustup inside the distro). Native CI does **not** run the full workspace suite |
+| `cargo test --workspace` (the required `test` job runs that suite once via `./scripts/coverage.sh`; the `coverage` job checks the lcov) | yes | yes, with `--features skip-flushes` (TESTING.md). The required `macos` job runs it after smoke. Needs `flock` (below) | use **WSL2** (Ubuntu + rustup inside the distro). Native CI does **not** run the full workspace suite |
 | `./scripts/coverage.sh` / `cargo deny` / `./scripts/ast-grep.sh` | yes (install extras below, or Nix) | possible; not the CI host | not the supported path |
 | `nix develop` / `nix-shell` | optional pin (below) | optional pin (below) — `aarch64-darwin` | no |
 
@@ -325,10 +325,10 @@ They read no suite artifact. `coverage` still waits for `qc` and `test`. The
 module eval does not gate `coverage`. It is not a Protected status check
 until the ruleset names `nixos-module-eval`.
 
-`macos-test` runs the workspace suite on `macos-26` with `--features
-skip-flushes`. It starts with the other jobs, not after `qc` and `test`. It
-is not a Protected status check until the ruleset names `macos-test`. The
-`test` job does not set `RBITCOIN_IO` and stays on 1.99.
+`macos` runs the smoke, then the workspace suite on `macos-26` with
+`--features skip-flushes`, both on one runner. It starts with the other jobs,
+not after `qc` and `test`. The `test` job does not set `RBITCOIN_IO` and
+stays on 1.99.
 
 Label **`nixos-module-runtime`** to run the NixOS module qemu test (not
 eval). That job is not required.
@@ -356,10 +356,9 @@ cargo test --workspace
 ```
 
 To match PR CI on Windows, run `./scripts/ci-os-smoke.sh` in Git Bash instead
-of the full workspace suite. On macOS, run `./scripts/ci-os-smoke.sh` (the
-`macos` job) and
-`cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-(the optional `macos-test` job).
+of the full workspace suite. On macOS, run `./scripts/ci-os-smoke.sh` and
+`cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`,
+the two steps of the required `macos` job.
 
 ### Release binaries (portable static, byte-identical)
 

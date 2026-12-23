@@ -290,7 +290,9 @@ pub fn build_tx_json(
     )
 }
 
-/// Parent txid and vout from `input.body`. No scriptSig, witness, or sequence.
+/// Parent txid and vout from `input.body`, and `prevout` (`null` for a
+/// coinbase or an output the store does not hold). No scriptSig, witness,
+/// or sequence.
 #[doc(hidden)]
 pub fn pruned_vin(
     query: &Query,
@@ -307,21 +309,26 @@ pub fn pruned_vin(
                 "txid": "0".repeat(64),
                 "vout": 0xFFFFFFFFu32,
                 "is_coinbase": true,
+                "prevout": Value::Null,
             }));
             continue;
         }
         let parent_txid = query.store().txs.body_txid(edge.parent)?;
-        let mut obj = json!({
+        let prevout = query
+            .store()
+            .get_tx_meta_and_outputs(edge.parent)
+            .ok()
+            .and_then(|(_meta, outs)| {
+                outs.get(edge.vout as usize)
+                    .map(|o| vout_fields(&o.script, o.value, network))
+            })
+            .unwrap_or(Value::Null);
+        vin.push(json!({
             "txid": block_hash_hex(&parent_txid),
             "vout": edge.vout,
             "is_coinbase": false,
-        });
-        if let Ok((_meta, outs)) = query.store().get_tx_meta_and_outputs(edge.parent) {
-            if let Some(o) = outs.get(edge.vout as usize) {
-                obj["prevout"] = vout_fields(&o.script, o.value, network);
-            }
-        }
-        vin.push(obj);
+            "prevout": prevout,
+        }));
     }
     Ok(Some(vin))
 }
@@ -427,6 +434,10 @@ pub fn tx_json_from_wire(
             "vout": if is_coinbase { 0xFFFFFFFFu32 } else { tin.previous_output.vout },
             "is_coinbase": is_coinbase,
             "sequence": tin.sequence.to_consensus_u32(),
+            // electrs serializes `TxInValue.prevout` as an `Option` without
+            // `skip_serializing_if`: `null` for a coinbase or an unknown
+            // parent, never left out.
+            "prevout": Value::Null,
         });
 
         let ss = tin.script_sig.as_bytes();

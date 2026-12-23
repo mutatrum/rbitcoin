@@ -51,31 +51,10 @@ fn listener_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
     Ok(socket)
 }
 
-// WinSock SO_EXCLUSIVEADDRUSE; the Linux suite never compiles this call.
+// WinSock SO_EXCLUSIVEADDRUSE via socket2; the Linux suite never compiles this call.
 #[cfg(windows)]
 fn set_exclusive_addr_use(socket: &TcpSocket) -> io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{
-        setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-    };
-
-    let on: i32 = 1;
-    // SAFETY: `socket` owns a live SOCKET for this call, and `optval` points
-    // at an `i32` that outlives it, with `optlen` its size.
-    let rc = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as usize,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&on as *const i32).cast(),
-            std::mem::size_of::<i32>() as i32,
-        )
-    };
-    if rc == SOCKET_ERROR {
-        // SAFETY: reads the calling thread's WinSock error; no arguments.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    Ok(())
+    socket2::SockRef::from(socket).set_exclusive_address(true)
 }
 
 /// Descriptors kept back from listeners so the store and RPC can still open

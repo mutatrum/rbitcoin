@@ -30,17 +30,19 @@ import time
 NODE = os.environ["RBTC_NODE"]
 STALL = float(os.environ.get("RBTC_STALL_SECS", "120"))
 
-# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts from height 1
-# (one deployment, p2mr). The spec's bitcoind is a release without them, where
-# a witness v2 program and 0xd2..=0xd4 in a tapscript are unencumbered, so the
-# node runs with p2mr out of reach. A scenario that names p2mr keeps its height.
-P2MR_OFF = 4294967295
+# Our regtest enforces the P2MR and leaf version 0xc2 drafts (one deployment,
+# hashstone, from height 1). The bitcoind is a release without them, where a
+# witness v2 program and a 0xc2 leaf are unencumbered, so the node runs with it
+# at 2147483646, the highest height --test-activation-height takes. A scenario
+# that names it keeps its height.
+DRAFTS_OFF = {"hashstone": 2147483646}
 
 
 def activation_heights(network, options):
     heights = dict(options.get("testactivationheight", {}))
     if network == "regtest":
-        heights.setdefault("p2mr", P2MR_OFF)
+        for name, height in DRAFTS_OFF.items():
+            heights.setdefault(name, height)
     return heights
 
 

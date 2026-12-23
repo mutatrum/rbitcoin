@@ -18,18 +18,16 @@ use rbitcoin_test::journey_node::JourneyNode;
 use rbitcoin_test::jsonrpc::write_rpc_token;
 use rbitcoin_test::mine::regtest_genesis;
 use rbitcoin_test::{llvm_cov_wall, TestDatadir};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
+use rbitcoin_test::jsonrpc::jsonrpc;
 
 fn spawn_trusting_node(dir: &Path, peer: SocketAddr) -> JourneyNode {
     // Cargo 1.99 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.
@@ -180,20 +178,22 @@ async fn serve(
 }
 
 async fn wait_tip(rpc: SocketAddr, want: BlockHash, node: &JourneyNode, what: &str) {
-    let deadline = Instant::now() + llvm_cov_wall(30, 90);
     let want = want.to_string();
-    loop {
-        let best = jsonrpc(rpc, "getbestblockhash", json!([])).await;
-        if best["result"].as_str() == Some(want.as_str()) {
-            return;
+    rbitcoin_test::poll_until(llvm_cov_wall(30, 90), Duration::from_millis(50), || {
+        let want = want.clone();
+        async move {
+            let best = jsonrpc(rpc, "getbestblockhash", json!([])).await;
+            if best["result"].as_str() == Some(want.as_str()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{what}: tip {best} never reached {want}\n--- node log ---\n{}",
+                    node.log()
+                ))
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: tip {best} never reached {want}\n--- node log ---\n{}",
-            node.log()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
 }
 
 fn applied_line(hash: BlockHash, height: u32) -> String {
@@ -203,32 +203,31 @@ fn applied_line(hash: BlockHash, height: u32) -> String {
 /// The tip can reach the peer's before IBD returns. Until it returns,
 /// catch-up owns the chain and `submitblock` answers `RPC_IN_WARMUP`.
 async fn catch_up_returned(node: &JourneyNode) {
-    let deadline = Instant::now() + llvm_cov_wall(10, 40);
-    while !node.log().contains("ibd: catch-up accepted") {
-        assert!(
-            Instant::now() < deadline,
-            "catch-up did not return:\n{}",
-            node.log()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    rbitcoin_test::poll_until(llvm_cov_wall(10, 40), Duration::from_millis(20), || async {
+        let log = node.log();
+        if log.contains("ibd: catch-up accepted") {
+            Ok(())
+        } else {
+            Err(format!("catch-up did not return:\n{log}"))
+        }
+    })
+    .await;
 }
 
 /// The applied line can trail the tip on the stderr pipe.
 async fn assert_applied(node: &JourneyNode, block: &Block, height: u32, reason: &str) {
     let needle = applied_line(block.block_hash(), height);
-    let deadline = Instant::now() + llvm_cov_wall(5, 20);
-    let line = loop {
-        let log = node.log();
-        if let Some(line) = log.lines().find(|line| line.contains(&needle)) {
-            break line.to_string();
+    let line = rbitcoin_test::poll_until(llvm_cov_wall(5, 20), Duration::from_millis(20), || {
+        let needle = needle.clone();
+        async move {
+            let log = node.log();
+            log.lines()
+                .find(|line| line.contains(&needle))
+                .map(str::to_string)
+                .ok_or_else(|| format!("no {needle:?} in the operator log:\n{log}"))
         }
-        assert!(
-            Instant::now() < deadline,
-            "no {needle:?} in the operator log:\n{log}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    })
+    .await;
     assert!(
         line.contains("WARN"),
         "applied line is not a warning: {line}"
@@ -254,7 +253,9 @@ async fn trust_peer_story() {
     let dir = home.path();
     write_rpc_token(&dir);
     let node = spawn_trusting_node(&dir, peer.addr);
-    let rpc = rbitcoin_node::run::wait_published_listener(&dir, "rpc", llvm_cov_wall(30, 90)).await;
+    let rpc =
+        rbitcoin_test::listeners::published_listener_within(&dir, "rpc", llvm_cov_wall(30, 90))
+            .await;
 
     // Catch-up from the trusted peer applies the BIP34 fault and warns once.
     wait_tip(rpc, tip.block_hash(), &node, "catch-up").await;

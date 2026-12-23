@@ -180,14 +180,8 @@ fn publish_end_at_the_current_length_skips_hwm() {
     let f = TableFile::create(&path, TableKind::TxOut).unwrap();
     let end = f.logical_len();
     let handle = f.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
-    let _disarm = Disarm(handle);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     assert!(
         f.publish_end(end, true),
         "an already-covered end must not persist"

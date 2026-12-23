@@ -337,7 +337,7 @@ pub fn spawn_fee_history_backfill(mempool: &Arc<MempoolHub>) {
     });
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     /// `(calls to let through, then calls to fail)`.
     static FAIL_MEMPOOL_TASKS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
@@ -345,13 +345,13 @@ thread_local! {
 
 /// Let `skip` [`mempool_blocking`] calls on this thread through, then fail
 /// the next one, as a panicked task does.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn arm_fail_mempool_task(skip: u32) {
     FAIL_MEMPOOL_TASKS.with(|c| c.set((skip, 1)));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_armed_mempool_failure() -> bool {
     FAIL_MEMPOOL_TASKS.with(|c| match c.get() {
         (_, 0) => false,
@@ -370,7 +370,7 @@ pub async fn mempool_blocking<T: Send + 'static>(
     mp: &Arc<MempoolHub>,
     f: impl FnOnce(&MempoolHub) -> T + Send + 'static,
 ) -> Result<T, NodeError> {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     if take_armed_mempool_failure() {
         return Err(NodeError::Config("mempool task: armed failure".into()));
     }
@@ -1145,7 +1145,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if proxy_or_onion_without_trust(&config) {
         let _iso = rbitcoin_net::spawn_isolated_broadcast_loop(
             Arc::clone(&mempool),
-            config.listen.isolated_dialer(),
+            config.listen.isolated_proxies(),
             Arc::clone(node.peers.net_totals()),
             std::sync::Arc::clone(&shared_peers),
             node.magic(),

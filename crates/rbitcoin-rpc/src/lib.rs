@@ -9,6 +9,8 @@ pub mod auth;
 #[doc(hidden)]
 pub mod blockstats;
 #[doc(hidden)]
+pub mod http;
+#[doc(hidden)]
 pub mod methods;
 #[doc(hidden)]
 pub mod server;

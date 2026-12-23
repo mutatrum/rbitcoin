@@ -10,6 +10,7 @@ use super::crypto;
 use super::interpreter::{self, EvalContext, SigVersion};
 use super::p2wpkh;
 use super::p2wsh;
+use super::stack_item::StackItem;
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
 
@@ -34,7 +35,7 @@ pub fn try_p2sh_nested_segwit(
     tx: &Transaction,
     _cache: &mut SighashCache<&Transaction>,
     pre: &crate::TxScriptPrecompute,
-    items: &[Vec<u8>],
+    items: &[StackItem<'_>],
     amount: Amount,
     outer: &[u8],
 ) -> Option<Result<(), ConsensusError>> {
@@ -44,7 +45,7 @@ pub fn try_p2sh_nested_segwit(
 
     let script_sig = &tx.input[input_index.get()].script_sig;
     let (redeem_item, _) = items.split_last()?;
-    let redeem = redeem_item.as_slice();
+    let redeem: &[u8] = redeem_item;
     let (version, program) = classify::witness_program(Script::from_bytes(redeem))?;
 
     // Core: scriptSig must be exactly CScript() << redeem (minimal single push).
@@ -87,13 +88,17 @@ pub fn verify_p2sh_legacy(
     job: &ScriptCheckJob,
     input_index: crate::block::InputIndex,
     tx: &Transaction,
-    mut stack: Vec<Vec<u8>>,
+    mut stack: Vec<StackItem<'_>>,
     amount: Amount,
     outer: &[u8],
 ) -> Result<(), ConsensusError> {
     let Some(redeem) = stack.pop() else {
         return Err(ConsensusError::Script("p2sh empty scriptSig".into()));
     };
+    // The redeemScript's pushes borrow `redeem`, a local. Moving the stack
+    // into a new binding narrows its item lifetime to `redeem`'s (StackItem is
+    // covariant), and declaring it after `redeem` drops it first.
+    let mut stack = stack;
     check_p2sh_redeem_hash(outer, &redeem)?;
 
     let redeem_script = Script::from_bytes(&redeem);
@@ -116,12 +121,12 @@ pub fn verify_p2sh_legacy(
     Ok(())
 }
 
-pub fn p2sh_script_sig_stack(
+pub fn p2sh_script_sig_stack<'a>(
     job: &ScriptCheckJob,
     input_index: crate::block::InputIndex,
-    tx: &Transaction,
+    tx: &'a Transaction,
     amount: Amount,
-) -> Result<Vec<Vec<u8>>, ConsensusError> {
+) -> Result<Vec<StackItem<'a>>, ConsensusError> {
     let script_sig = tx.input[input_index.get()].script_sig.as_script();
     let ctx = EvalContext::from_job(job, tx, input_index, amount, script_sig, SigVersion::Base)?;
     let mut stack = Vec::new();
@@ -142,7 +147,7 @@ pub fn p2sh_script_sig_stack(
 /// which would clone the stack and hash the redeemScript a second time on
 /// every P2SH input. The hash match itself is [`check_p2sh_redeem_hash`].
 #[doc(hidden)]
-pub fn require_room_for_p2sh_hash_push(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
+pub fn require_room_for_p2sh_hash_push(stack: &[StackItem<'_>]) -> Result<(), ConsensusError> {
     if stack.len() >= interpreter::MAX_STACK_SIZE {
         return Err(ConsensusError::Script("stack size".into()));
     }

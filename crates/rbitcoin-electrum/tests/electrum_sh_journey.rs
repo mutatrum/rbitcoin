@@ -1,9 +1,10 @@
 use crate::Admit;
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Transaction, TxOut};
+use rbitcoin_consensus::testutil::{
+    op_true_out, op_true_script, regtest_genesis, tx_in_rbf, tx_out, tx_v2,
+};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_electrum::server::*;
 use rbitcoin_net::MempoolHub;
@@ -21,6 +22,16 @@ use tokio::sync::broadcast;
 #[cfg(debug_assertions)]
 use crate::server::electrum_tcp_batch;
 use crate::server::{electrum_tcp_call, electrum_tcp_client, electrum_tcp_rpc};
+
+fn local_cfg(params: &ChainParams) -> ElectrumConfig {
+    ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), params)
+}
+
+fn open_relay_hub(dir: &rbitcoin_query::testutil::TempDir, q: &Arc<Query>) -> Arc<MempoolHub> {
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub
+}
 
 fn tmp_store() -> (rbitcoin_query::testutil::TempDir, Query) {
     rbitcoin_query::testutil::tiny_query_labeled("electrum-sh")
@@ -98,7 +109,7 @@ pub fn class_a_op_true(q: &Query, height: u32, prev: Fk, parent: [u8; 32]) -> [u
 #[doc(hidden)]
 pub fn view_hash(q: &Query) -> ([u8; 32], Height) {
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
     let (out, view) = electrum_at_chain_view(
         q,
@@ -143,7 +154,7 @@ pub fn stamp_follows_pending(q: &Query, height: u32, prev: Fk, parent: [u8; 32])
 #[doc(hidden)]
 pub fn casa_cap_then_balance_history_unspent(q: &Query) {
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
     q.set_max_sh_creates(2);
     let mut capped = ElectrumConn::new();
@@ -213,15 +224,29 @@ pub fn casa_cap_then_balance_history_unspent(q: &Query) {
     assert!(!unspent.as_array().unwrap().is_empty());
 }
 
-/// Unpaged joins above `--heavy-sh-creates` run one at a time across every
-/// connection, from separate connections and from one batch, while lighter
-/// joins overlap. The armed probe makes each join wait inside for a second
-/// of its kind, so the peaks only stay at 1 because of the lock. A refused
-/// join takes no turn, and a turn is given back after every join.
+#[cfg(debug_assertions)]
+async fn wait_for_heavy_refusals(q: &Query, target: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < target
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("heavy requests wait on held turn");
+}
+
+/// Unpaged joins above `--heavy-sh-creates` refuse while the heavy turn is
+/// held and wait on their task without blocking lighter joins. A join at
+/// exactly `--heavy-sh-creates` stays light and proceeds while the turn is
+/// held.
 #[cfg(debug_assertions)]
 pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = 4;
     let (tip_tx, _) = broadcast::channel(4);
     let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, None)
@@ -247,7 +272,12 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
         "{err}"
     );
     q.set_max_sh_creates(0);
-    q.sh_join_probe.arm();
+    let refused_before = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
 
     let mut a = TcpStream::connect(handle.local_addr).await.unwrap();
     let mut b = TcpStream::connect(handle.local_addr).await.unwrap();
@@ -259,6 +289,21 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     use tokio::io::AsyncWriteExt;
     a.write_all(one(&heavy).as_bytes()).await.unwrap();
     b.write_all(one(&heavy).as_bytes()).await.unwrap();
+    // Both heavy requests must refuse and wait while the turn is held.
+    wait_for_heavy_refusals(&q, refused_before + 2).await;
+    // Light joins are unaffected while the heavy turn is held.
+    let light_a = format!("{:064x}", 0x11);
+    let light_b = format!("{:064x}", 0x22);
+    let mut l = TcpStream::connect(handle.local_addr).await.unwrap();
+    let light_batch = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        electrum_tcp_batch(&mut l, &[balance(3, &light_a), balance(4, &light_b)]),
+    )
+    .await
+    .expect("light joins proceed while heavy turn is held");
+    assert_eq!(light_batch.as_array().expect("array").len(), 2);
+    drop(held);
+
     let mut answers = Vec::new();
     for s in [&mut a, &mut b] {
         let mut line = String::new();
@@ -268,8 +313,6 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     assert_eq!(answers[0]["result"], answers[1]["result"], "{answers:?}");
     assert!(answers[0]["result"]["confirmed"].as_u64().unwrap() > 0);
 
-    let light_a = format!("{:064x}", 0x11);
-    let light_b = format!("{:064x}", 0x22);
     let mut c = TcpStream::connect(handle.local_addr).await.unwrap();
     let batch = electrum_tcp_batch(
         &mut c,
@@ -285,46 +328,53 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     assert_eq!(slots.len(), 4, "{batch}");
     assert_eq!(slots[0]["result"], answers[0]["result"], "{batch}");
     assert_eq!(slots[1]["result"], answers[0]["result"], "{batch}");
-    assert_eq!(q.sh_join_probe.entered(), (2, 4), "two light, four heavy");
-    assert_eq!(
-        q.sh_join_probe.peaks(),
-        (2, 1),
-        "light joins overlap, heavy joins take turns"
-    );
-    q.sh_join_probe.disarm();
 
-    let creates = q
-        .scripthash_create_count(&rbitcoin_primitives::parse_display_hash32(&heavy).unwrap())
-        .unwrap();
-    q.set_heavy_sh_creates(creates);
-    q.sh_join_probe.arm();
-    let mut d = TcpStream::connect(handle.local_addr).await.unwrap();
-    electrum_tcp_rpc(
-        &mut d,
-        1,
-        "blockchain.scripthash.get_balance",
-        json!([heavy]),
-    )
-    .await;
-    assert_eq!(
-        q.sh_join_probe.entered(),
-        (1, 0),
-        "a join at exactly --heavy-sh-creates is light"
-    );
-    q.sh_join_probe.disarm();
+    assert_eq_heavy_cap_is_light(&q, handle.local_addr, &heavy).await;
     q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     handle.shutdown().await;
 }
 
+#[cfg(debug_assertions)]
+async fn assert_eq_heavy_cap_is_light(q: &Query, addr: std::net::SocketAddr, heavy: &str) {
+    let creates = q
+        .scripthash_create_count(&rbitcoin_primitives::parse_display_hash32(heavy).unwrap())
+        .unwrap();
+    q.set_heavy_sh_creates(creates);
+    let refused_at_eq = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held_eq = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    let mut d = TcpStream::connect(addr).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        electrum_tcp_rpc(
+            &mut d,
+            1,
+            "blockchain.scripthash.get_balance",
+            json!([heavy]),
+        ),
+    )
+    .await
+    .expect("join at exactly --heavy-sh-creates proceeds while turn is held");
+    assert_eq!(
+        q.heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst),
+        refused_at_eq,
+        "a join at exactly --heavy-sh-creates is light"
+    );
+    drop(held_eq);
+}
+
 /// A batch read reports its own dispatch time, not the wait behind a slow
 /// neighbour, and a read that never used the join cache leaves the one an
-/// earlier `get_history` built. The probe holds a lone heavy join for
-/// `SH_JOIN_PROBE_WAIT`, which makes the slow neighbour.
+/// earlier `get_history` built. Holding `heavy_sh_join` makes the slow
+/// neighbour without needing a test probe.
 #[cfg(debug_assertions)]
 pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
-    use rbitcoin_query::scripthash::SH_JOIN_PROBE_WAIT;
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = 2;
     let (tip_tx, _) = broadcast::channel(4);
     let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, None)
@@ -334,9 +384,21 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
     let call = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
 
     q.set_heavy_sh_creates(1);
-    q.sh_join_probe.arm();
+    let refused_before = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
     let mut a = TcpStream::connect(handle.local_addr).await.unwrap();
+    let q_rel = Arc::clone(&q);
+    let releaser = tokio::spawn(async move {
+        wait_for_heavy_refusals(&q_rel, refused_before + 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(held);
+    });
     batch_trace_arm();
+    let t_batch = std::time::Instant::now();
     electrum_tcp_batch(
         &mut a,
         &[
@@ -345,6 +407,8 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
         ],
     )
     .await;
+    let batch_wall = t_batch.elapsed();
+    releaser.await.unwrap();
     let trace = batch_trace_snapshot();
     let took = |i: usize| {
         trace
@@ -355,15 +419,17 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
             })
             .unwrap_or_else(|| panic!("no time for {i}: {trace:?}"))
     };
-    assert!(took(0) >= SH_JOIN_PROBE_WAIT, "{trace:?}");
     assert!(
-        took(1) < SH_JOIN_PROBE_WAIT / 2,
-        "the header read reports its own time, not the join ahead of it: {trace:?}"
+        batch_wall >= std::time::Duration::from_millis(200),
+        "batch waited on held turn: {batch_wall:?}"
     );
-    q.sh_join_probe.disarm();
+    assert!(
+        took(1) < batch_wall / 2,
+        "the header read reports its own time, not the wait ahead of it: {trace:?} vs {batch_wall:?}"
+    );
 
     q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
-    q.sh_join_probe.arm();
+    let _ = q.sample_reset_sh_posting_loads();
     let mut b = TcpStream::connect(handle.local_addr).await.unwrap();
     let missing = format!("{:064x}", 0x77);
     electrum_tcp_batch(
@@ -375,56 +441,36 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
         ],
     )
     .await;
+    assert!(
+        q.sample_reset_sh_posting_loads() >= 1,
+        "initial get_history builds the join"
+    );
     let again = electrum_tcp_rpc(&mut b, 4, "blockchain.scripthash.get_history", json!([sh])).await;
     assert!(
         again["result"].as_array().is_some_and(|r| !r.is_empty()),
         "{again}"
     );
     assert_eq!(
-        q.sh_join_probe.entered(),
-        (1, 0),
+        q.sample_reset_sh_posting_loads(),
+        0,
         "the later get_history reuses the batch's join"
     );
-    q.sh_join_probe.disarm();
     handle.shutdown().await;
 }
 
 #[doc(hidden)]
 pub fn spend_coinbase(cbtxid: bitcoin::Txid, fee: u64) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbtxid,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    tx_v2(
+        vec![tx_in_rbf(cbtxid, 0)],
+        vec![op_true_out(50_0000_0000 - fee)],
+    )
 }
 
 fn tx_spending(txid: bitcoin::Txid, value: u64, script: &[u8]) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(script.to_vec()),
-        }],
-    }
+    tx_v2(
+        vec![tx_in_rbf(txid, 0)],
+        vec![tx_out(value, ScriptBuf::from_bytes(script.to_vec()))],
+    )
 }
 
 #[doc(hidden)]
@@ -559,7 +605,7 @@ pub async fn read_push(stream: &mut TcpStream) -> Value {
 pub async fn tip_push_two_clients_and_late(q: Arc<Query>, hub: Option<Arc<MempoolHub>>) {
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, q, params, tip_tx.clone(), hub)
         .await
         .unwrap();
@@ -632,7 +678,7 @@ async fn from_height_window_obeys_the_create_cap() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
     let mut prev = Fk::NULL;
     let mut parent = [0u8; 32];
@@ -728,7 +774,7 @@ async fn refused_scripthash_subscribe_is_not_kept() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
     let sh_bytes = rbitcoin_primitives::parse_display_hash32(&sh).unwrap();
     let quiet = electrum_scripthash_hex(&[0x00]);
@@ -812,7 +858,7 @@ async fn from_height_ignores_a_spend_of_another_output() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
     let mut pay = op_true_apply(0xd0);
     pay.tx.output_count = 2;
@@ -885,7 +931,7 @@ async fn from_height_ignores_a_spend_of_another_output() {
 fn sh_join_store() -> (rbitcoin_query::testutil::TempDir, Query, Vec<bitcoin::Txid>) {
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     const N_SPENDS: u32 = 4;
     let (tip, _tip_time, coinbase_txids) = rbitcoin_query::pad_empty_from(
@@ -919,8 +965,7 @@ pub async fn electrum_sh_join() {
         heavy_joins_take_turns(Arc::clone(&q)).await;
         batch_reads_time_themselves_and_keep_the_join(Arc::clone(&q)).await;
     }
-    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let hub = open_relay_hub(&dir, &q);
     let spends: Vec<_> = coinbase_txids
         .iter()
         .enumerate()
@@ -948,7 +993,7 @@ async fn unconfirmed_until_sh_visible() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (mut tip, mut tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -964,8 +1009,7 @@ async fn unconfirmed_until_sh_visible() {
     assert!(q.enqueues_sh_writebehind());
 
     let q = Arc::new(q);
-    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let hub = open_relay_hub(&dir, &q);
     let spend_a = spend_coinbase(cbs[0], FEE_A);
     let spend_b = spend_coinbase(cbs[1], FEE_B);
     let id_a = spend_a.compute_txid().to_byte_array();
@@ -983,7 +1027,7 @@ async fn unconfirmed_until_sh_visible() {
             .filter(|row| row.txid == txid)
             .count()
     };
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, Some(Arc::clone(&hub))).await;
     let wallet_for = async |stream: &mut TcpStream,
                             script: &[u8]|
@@ -1028,7 +1072,7 @@ async fn unconfirmed_until_sh_visible() {
                 tip,
                 tip_time + 600,
                 height,
-                ScriptBuf::from_bytes(vec![0x51]),
+                op_true_script(),
                 vec![tx],
             );
             accept_and_connect_block(&q, &params, Height(height), &block, Milestone::NONE).unwrap();
@@ -1271,7 +1315,7 @@ async fn pooled_unspendable_output_is_not_unspent() {
     const BURN: u64 = 10_000;
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (_tip, _tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -1284,17 +1328,14 @@ async fn pooled_unspendable_output_is_not_unspent() {
         1,
     );
     let q = Arc::new(q);
-    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let hub = open_relay_hub(&dir, &q);
     let burn_script = vec![0x6a, 0x01, 0x02];
     let mut tx = spend_coinbase(cbs[0], 1_000 + BURN);
-    tx.output.push(TxOut {
-        value: Amount::from_sat(BURN),
-        script_pubkey: ScriptBuf::from_bytes(burn_script.clone()),
-    });
+    tx.output
+        .push(tx_out(BURN, ScriptBuf::from_bytes(burn_script.clone())));
     hub.admit(&tx).expect("accept burn");
 
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, Some(Arc::clone(&hub))).await;
     let hex = electrum_scripthash_hex(&burn_script);
     let mut call = async |method: &str| {
@@ -1338,7 +1379,7 @@ fn heavy_turn_wait_holds_no_thread_or_permit() {
     let q = Arc::new(q);
     rt.block_on(async {
         let params = ChainParams::regtest();
-        let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+        let cfg = local_cfg(&params);
         let (tip_tx, _) = broadcast::channel(4);
         let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, None)
             .await
@@ -1463,7 +1504,7 @@ async fn mempool_stats_count_spends_inside_the_pool() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -1488,14 +1529,13 @@ async fn mempool_stats_count_spends_inside_the_pool() {
         tip,
         tip_time + 600,
         maturity + 2,
-        ScriptBuf::from_bytes(vec![0x51]),
+        op_true_script(),
         vec![confirmed_pay.clone()],
     );
     accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();
 
     let q = Arc::new(q);
-    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let hub = open_relay_hub(&dir, &q);
 
     let parent = tx_spending(cbs[0], SUBSIDY - FEE, &chain_script);
     let child = tx_spending(parent.compute_txid(), SUBSIDY - 2 * FEE, &chain_script);
@@ -1508,10 +1548,9 @@ async fn mempool_stats_count_spends_inside_the_pool() {
         SUBSIDY - 2 * FEE - SIDE,
         &mixed_script,
     );
-    mixed_spend.output.push(TxOut {
-        value: Amount::from_sat(SIDE),
-        script_pubkey: ScriptBuf::from_bytes(elsewhere.to_vec()),
-    });
+    mixed_spend
+        .output
+        .push(tx_out(SIDE, ScriptBuf::from_bytes(elsewhere.to_vec())));
     let mut mixed_onward = tx_spending(mixed_spend.compute_txid(), SUBSIDY - 3 * FEE, &elsewhere);
     let mut side_input = mixed_onward.input[0].clone();
     side_input.previous_output.vout = 1;
@@ -1521,7 +1560,7 @@ async fn mempool_stats_count_spends_inside_the_pool() {
     }
     let pool = [&parent, &child, &grandchild, &mixed_spend, &mixed_onward];
 
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, Some(Arc::clone(&hub))).await;
     let cases = [
         (
@@ -1660,7 +1699,7 @@ fn output_cap_counts_outputs_not_transactions() {
         2
     );
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let call = |method: &str, script: &[u8]| {
         let mut conn = ElectrumConn::new();
         dispatch_with_join(

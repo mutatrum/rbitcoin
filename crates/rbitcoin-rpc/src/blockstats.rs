@@ -762,44 +762,6 @@ fn block_changed_err() -> Value {
     rpc_error(ERR_MISC, "block changed during getblockstats")
 }
 
-fn ensure_block_pinned(ctx: &RpcContext, height: Height, header_fk: Fk) -> Result<(), Value> {
-    let live = ctx
-        .query
-        .store()
-        .confirmed
-        .get(height)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-    if live != Some(header_fk) {
-        return Err(block_changed_err());
-    }
-    Ok(())
-}
-
-#[cfg(debug_assertions)]
-type BlockstatsHook = Box<dyn FnOnce(&RpcContext)>;
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static BEFORE_BLOCKSTATS_COMPUTE: std::cell::RefCell<Option<BlockstatsHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` once in the next `getblockstats` on this thread after loading the
-/// block's `txstat` rows or wire body and before reading its prevouts and
-/// finalizing the response.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn before_next_blockstats_compute(f: impl FnOnce(&RpcContext) + 'static) {
-    BEFORE_BLOCKSTATS_COMPUTE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-
-#[cfg(debug_assertions)]
-fn fire_before_blockstats_compute(ctx: &RpcContext) {
-    if let Some(f) = BEFORE_BLOCKSTATS_COMPUTE.with(|h| h.borrow_mut().take()) {
-        f(ctx);
-    }
-}
-
 /// `getblockstats hash_or_height ( stats )`
 pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["hash_or_height", "stats"])?;
@@ -825,22 +787,18 @@ pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
             "Block not available (not fully downloaded)",
         ));
     };
-    let (header_fk, rec) = ctx
-        .query
-        .header_at_height(height)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .filter(|(_, r)| hash.is_none_or(|want| r.hash == want))
-        .ok_or_else(block_changed_err)?;
+    let (view, rec) = ctx
+        .pin_active_block(height, hash)
+        .map_err(|e| e.into_rpc(block_changed_err))?;
 
     if let Some(stamped) = ctx
         .query
-        .stamped_txstat_header(header_fk, rec.clone())
+        .stamped_txstat_header(view.header_fk, rec.clone())
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
-        #[cfg(debug_assertions)]
-        fire_before_blockstats_compute(ctx);
-        let stats = stats_for_stamped(ctx, height, &stamped, &want)?;
-        ensure_block_pinned(ctx, height, header_fk)?;
+        let stats = ctx
+            .pinned_block_read(&view, || stats_for_stamped(ctx, height, &stamped, &want))
+            .map_err(|e| e.into_rpc(block_changed_err))?;
         return stats.select(&want);
     }
 
@@ -849,7 +807,7 @@ pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
         .map_err(|e| map_query(e, ERR_MISC, "Block not available (pruned data)"))?;
     let tx_fks = ctx
         .query
-        .header_tx_fks(header_fk, Some(&rec.hash))
+        .header_tx_fks(view.header_fk, Some(&rec.hash))
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         .ok_or_else(|| rpc_error(ERR_MISC, "confirmed header missing body list"))?;
     let block = ctx
@@ -859,11 +817,12 @@ pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
     if block.block_hash().to_byte_array() != rec.hash {
         return Err(rpc_error(ERR_MISC, "reconstruct hash mismatch"));
     }
-    #[cfg(debug_assertions)]
-    fire_before_blockstats_compute(ctx);
-    let parents = prevout_map_for_block(ctx, height, &tx_fks, &block)?;
-    let stats = stats_for_connected(ctx, height, &rec, &block, &parents)?;
-    ensure_block_pinned(ctx, height, header_fk)?;
+    let stats = ctx
+        .pinned_block_read(&view, || {
+            let parents = prevout_map_for_block(ctx, height, &tx_fks, &block)?;
+            stats_for_connected(ctx, height, &rec, &block, &parents)
+        })
+        .map_err(|e| e.into_rpc(block_changed_err))?;
     let _ = ctx.query.stamp_txstat_from_block(height, &block);
     stats.select(&want)
 }

@@ -2,7 +2,7 @@
 # Print a ram-disk mount for TMPDIR, or nothing when this host is not
 # Darwin. Store tests flush for real; on macOS that flush is F_FULLFSYNC
 # and a ram disk returns without waiting on the machine's disk. Linux CI
-# uses tmpfs for the same reason. The required `macos` smoke job stays
+# uses tmpfs for the same reason. The required `macos` smoke step stays
 # on disk.
 set -euo pipefail
 
