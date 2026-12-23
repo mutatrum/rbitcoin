@@ -636,20 +636,22 @@ fn spawn_tcp_accept(
                     continue;
                 }
             };
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                rbitcoin_log::debug!(Sl, "tcp reject {peer}: at max sessions");
+                drop(stream);
+                continue;
+            };
             if !rbitcoin_net::listen::listener_fd_room() {
                 rbitcoin_log::warn_repeated(
                     rbitcoin_log::RepeatedInfo::DescriptorReserve,
                     format_args!("sl: reject {peer} (descriptor reserve)"),
                 );
+                drop(permit);
                 drop(stream);
                 continue;
             }
             let _ = stream.set_nodelay(true);
             let _ = set_tcp_keepalive(&stream);
-            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                rbitcoin_log::debug!(Sl, "tcp reject {peer}: at max sessions");
-                continue;
-            };
             let sid = next_id.fetch_add(1, Ordering::Relaxed);
             let s_ctx = Arc::clone(&ctx);
             let peer_label = peer.to_string();
@@ -690,11 +692,17 @@ fn spawn_unix_accept(
                     continue;
                 }
             };
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                rbitcoin_log::debug!(Sl, "unix reject: at max sessions");
+                drop(stream);
+                continue;
+            };
             if !rbitcoin_net::listen::listener_fd_room() {
                 rbitcoin_log::warn_repeated(
                     rbitcoin_log::RepeatedInfo::DescriptorReserve,
                     format_args!("sl: reject unix client (descriptor reserve)"),
                 );
+                drop(permit);
                 drop(stream);
                 continue;
             }
@@ -714,10 +722,6 @@ fn spawn_unix_accept(
                     }
                 }
             }
-            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                rbitcoin_log::debug!(Sl, "unix reject: at max sessions");
-                continue;
-            };
             let sid = next_id.fetch_add(1, Ordering::Relaxed);
             let s_ctx = Arc::clone(&ctx);
             let peer_label = format!("unix#{sid}");

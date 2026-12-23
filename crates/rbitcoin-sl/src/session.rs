@@ -601,7 +601,7 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     // the node checkpoints and flushes the store. The outcome is delivered back
     // to the session loop via `accept_tx` so job delivery stays active.
     if validated.meets_network {
-        if let Ok(accept_permit) = Arc::clone(&ctx.accept_sem).try_acquire_owned() {
+        if let Ok(accept_permit) = Arc::clone(&ctx.accept_sem).acquire_owned().await {
             let block = build_block(&validated.header, &validated.coinbase, &job);
             let hash = block.block_hash();
             let height = job.height;
@@ -661,10 +661,6 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
             }
             return Ok(());
         }
-        rbitcoin_log::warn!(
-            "sl: block candidate height={} dropped: in-flight accept queue full",
-            job.height
-        );
     }
 
     send_share_response(
