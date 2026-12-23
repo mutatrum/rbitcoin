@@ -188,25 +188,33 @@ pub struct SlHandle {
     accept_tasks: Vec<JoinHandle<()>>,
     sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pending_accepts: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl SlHandle {
-    /// Stop accepting new connections, abort active sessions, await any
-    /// already-queued block accepts on the tip-accept lane, and unlink any
-    /// bound Unix domain socket file if it still refers to the socket bound by
-    /// this handle.
+    /// Stop accepting new connections, signal active sessions to exit cleanly
+    /// (allowing any in-flight share handler waiting on an accept permit to
+    /// finish registering its block accept before a bounded fallback abort),
+    /// await all registered block accepts on the tip-accept lane, and unlink
+    /// any bound Unix domain socket file if it still refers to the socket bound
+    /// by this handle.
     pub async fn shutdown(self) {
         for task in self.accept_tasks {
             task.abort();
             let _ = task.await;
         }
+        let _ = self.shutdown_tx.send(true);
         let session_handles: Vec<JoinHandle<()>> = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             sessions.drain(..).collect()
         };
-        for task in session_handles {
-            task.abort();
-            let _ = task.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut task in session_handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         }
         self.template_task.abort();
         let _ = self.template_task.await;
@@ -406,6 +414,7 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
     );
 
     let pending_accepts: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let ctx = Arc::new(SessionContext {
         chain: Arc::clone(&config.chain),
         templates: Arc::clone(&templates),
@@ -414,6 +423,7 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         pending_accepts: Arc::clone(&pending_accepts),
         accept_sem: Arc::new(Semaphore::new(MAX_PENDING_BLOCK_ACCEPTS)),
         proposal_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROPOSAL_CHECKS)),
+        shutdown: shutdown_rx,
         server_identity: config.server_identity,
         server_agent: config.server_agent,
         network_magic,
@@ -490,6 +500,7 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         accept_tasks,
         sessions,
         pending_accepts,
+        shutdown_tx,
     })
 }
 

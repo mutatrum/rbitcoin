@@ -68,6 +68,7 @@ pub struct SessionContext {
     pub pending_accepts: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub accept_sem: Arc<tokio::sync::Semaphore>,
     pub proposal_sem: Arc<tokio::sync::Semaphore>,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub server_identity: String,
     pub server_agent: String,
     pub network_magic: u32,
@@ -122,14 +123,23 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut frame_reader = TokioFrameReader::new(MAX_FRAME_SIZE);
+    let mut shutdown_rx = ctx.shutdown.clone();
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
 
     // 1. Handshake: expect RegisterRequest within setup_timeout.
-    let Some(reg_frame) =
-        tokio::time::timeout(ctx.setup_timeout, frame_reader.read_frame(&mut stream))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??
-    else {
-        return Ok(());
+    let reg_frame = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = tokio::time::timeout(ctx.setup_timeout, frame_reader.read_frame(&mut stream)) => {
+            let Some(frame) = res
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sl: register timeout"))??
+            else {
+                return Ok(());
+            };
+            frame
+        }
     };
 
     let (user_identity, user_agent, nominal_hash_rate) = match decode_frame_io(reg_frame)? {
@@ -233,7 +243,12 @@ where
 
     // 2. Main event loop: handle incoming shares, outgoing job broadcasts, and drought step-downs.
     loop {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
         tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => return Ok(()),
             frame_res = frame_reader.read_frame(&mut reader) => {
                 let Some(frame) = frame_res? else {
                     return Ok(());

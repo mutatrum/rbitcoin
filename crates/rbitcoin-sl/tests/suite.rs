@@ -438,12 +438,18 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
     );
 
     // Raising above the floor must notify and publish immediately (before interval).
+    let before_raise = tokio::time::Instant::now();
     mgr.report_coinbase_weight_need(1, 20_000);
     assert_eq!(mgr.current_reserved_wu(), 20_332);
     let raised = rx
         .recv()
         .await
         .expect("raised need must publish immediately");
+    assert!(
+        before_raise.elapsed() < Duration::from_secs(2),
+        "raised need must publish before the 2s interval (took {:?})",
+        before_raise.elapsed()
+    );
     assert_ne!(raised.job_id, initial.job_id);
 
     // Lowering recomputes fleet_max immediately without immediate notify,
@@ -1057,8 +1063,14 @@ async fn template_manager_emits_keepalive_job_after_25s() {
     assert!(rx.try_recv().is_err(), "keepalive must not fire before 25s");
 
     // Crossing 25s forces a same-tip refresh job.
+    let before_keepalive = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_secs(2)).await;
     let keepalive_job = rx.recv().await.expect("keepalive job after 25s");
+    assert!(
+        before_keepalive.elapsed() <= Duration::from_secs(2),
+        "keepalive must publish at 25-26s, not later (took {:?})",
+        before_keepalive.elapsed()
+    );
     assert_ne!(keepalive_job.job_id, initial.job_id);
     assert_eq!(keepalive_job.prev_hash, initial.prev_hash);
     assert!(!keepalive_job.clean_jobs);
