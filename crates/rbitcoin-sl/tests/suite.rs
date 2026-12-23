@@ -446,7 +446,7 @@ async fn template_manager_lowers_coinbase_weight_reservation_on_live_session() {
         .await
         .expect("raised need must publish immediately");
     assert!(
-        before_raise.elapsed() < Duration::from_secs(2),
+        before_raise.elapsed() < Duration::from_secs(1),
         "raised need must publish before the 2s interval (took {:?})",
         before_raise.elapsed()
     );
