@@ -247,7 +247,6 @@ where
             return Ok(());
         }
         tokio::select! {
-            biased;
             _ = shutdown_rx.changed() => return Ok(()),
             frame_res = frame_reader.read_frame(&mut reader) => {
                 let Some(frame) = frame_res? else {
