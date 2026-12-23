@@ -66,6 +66,7 @@ pub struct SessionContext {
     pub extranonce: Arc<ExtranonceAllocator>,
     pub stats: Arc<SlStats>,
     pub pending_accepts: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pub accept_sem: Arc<tokio::sync::Semaphore>,
     pub proposal_sem: Arc<tokio::sync::Semaphore>,
     pub server_identity: String,
     pub server_agent: String,
@@ -600,61 +601,70 @@ async fn handle_submit_share<W: AsyncWrite + Unpin>(
     // the node checkpoints and flushes the store. The outcome is delivered back
     // to the session loop via `accept_tx` so job delivery stays active.
     if validated.meets_network {
-        let block = build_block(&validated.header, &validated.coinbase, &job);
-        let hash = block.block_hash();
-        let height = job.height;
-        let share_id = share.share_id;
-        let job_id = share.job_id;
-        let chain = Arc::clone(&ctx.chain);
-        let stats = Arc::clone(&ctx.stats);
-        let outcome_tx = st.accept_tx.clone();
-        let accept_handle = tokio::spawn(async move {
-            let block_found = match chain.accept_block_async(block).await {
-                Ok(outcome @ rbitcoin_net::chain::AcceptOutcome::Accepted { .. }) => {
-                    stats.blocks_found.fetch_add(1, Ordering::Relaxed);
-                    rbitcoin_log::info!("sl: block found height={height} hash={hash}: {outcome:?}");
-                    true
-                }
-                Ok(outcome) => {
-                    rbitcoin_log::info!(
-                        "sl: block candidate height={height} hash={hash} already known/weaker: {outcome:?}"
-                    );
-                    false
-                }
-                Err(err) => {
-                    rbitcoin_log::warn!(
-                        "sl: block candidate height={height} hash={hash} rejected: {err}"
-                    );
-                    false
-                }
-            };
-            let _ = outcome_tx.send(PendingBlockOutcome {
-                share_id,
-                job_id,
-                block_found,
+        if let Ok(accept_permit) = Arc::clone(&ctx.accept_sem).try_acquire_owned() {
+            let block = build_block(&validated.header, &validated.coinbase, &job);
+            let hash = block.block_hash();
+            let height = job.height;
+            let share_id = share.share_id;
+            let job_id = share.job_id;
+            let chain = Arc::clone(&ctx.chain);
+            let stats = Arc::clone(&ctx.stats);
+            let outcome_tx = st.accept_tx.clone();
+            let accept_handle = tokio::spawn(async move {
+                let _accept_permit = accept_permit;
+                let block_found = match chain.accept_block_async(block).await {
+                    Ok(outcome @ rbitcoin_net::chain::AcceptOutcome::Accepted { .. }) => {
+                        stats.blocks_found.fetch_add(1, Ordering::Relaxed);
+                        rbitcoin_log::info!(
+                            "sl: block found height={height} hash={hash}: {outcome:?}"
+                        );
+                        true
+                    }
+                    Ok(outcome) => {
+                        rbitcoin_log::info!(
+                            "sl: block candidate height={height} hash={hash} already known/weaker: {outcome:?}"
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        rbitcoin_log::warn!(
+                            "sl: block candidate height={height} hash={hash} rejected: {err}"
+                        );
+                        false
+                    }
+                };
+                let _ = outcome_tx.send(PendingBlockOutcome {
+                    share_id,
+                    job_id,
+                    block_found,
+                });
             });
-        });
-        {
-            let mut pending = ctx
-                .pending_accepts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pending.retain(|h| !h.is_finished());
-            pending.push(accept_handle);
+            {
+                let mut pending = ctx
+                    .pending_accepts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pending.retain(|h| !h.is_finished());
+                pending.push(accept_handle);
+            }
+            // Record in vardiff at arrival time so acceptance latency cannot skew
+            // share-rate accounting or clamp against a stale network target.
+            let net_target = ctx
+                .templates
+                .latest_job()
+                .map_or(job.network_target_le, |j| j.network_target_le);
+            if let Some((tid, target_le)) = st
+                .vardiff
+                .record_share_with_hash(&validated.header_hash_le, &net_target)
+            {
+                send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
+            }
+            return Ok(());
         }
-        // Record in vardiff at arrival time so acceptance latency cannot skew
-        // share-rate accounting or clamp against a stale network target.
-        let net_target = ctx
-            .templates
-            .latest_job()
-            .map_or(job.network_target_le, |j| j.network_target_le);
-        if let Some((tid, target_le)) = st
-            .vardiff
-            .record_share_with_hash(&validated.header_hash_le, &net_target)
-        {
-            send_set_target(writer, tid, &target_le, ctx.write_timeout).await?;
-        }
-        return Ok(());
+        rbitcoin_log::warn!(
+            "sl: block candidate height={} dropped: in-flight accept queue full",
+            job.height
+        );
     }
 
     send_share_response(

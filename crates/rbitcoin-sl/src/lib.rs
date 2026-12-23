@@ -78,6 +78,7 @@ const DEFAULT_IPC_MODE: u32 = 0o600;
 /// Maximum concurrent asynchronous Layer 6a `check_block_proposal` tasks across
 /// all Stratum Local sessions.
 const MAX_CONCURRENT_PROPOSAL_CHECKS: usize = 4;
+const MAX_PENDING_BLOCK_ACCEPTS: usize = 8;
 
 /// Configuration for [`run_sl`].
 pub struct SlConfig {
@@ -411,6 +412,7 @@ pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
         extranonce: Arc::new(ExtranonceAllocator::new(QUARANTINE_DURATION)),
         stats: Arc::clone(&stats),
         pending_accepts: Arc::clone(&pending_accepts),
+        accept_sem: Arc::new(Semaphore::new(MAX_PENDING_BLOCK_ACCEPTS)),
         proposal_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROPOSAL_CHECKS)),
         server_identity: config.server_identity,
         server_agent: config.server_agent,
@@ -634,6 +636,14 @@ fn spawn_tcp_accept(
                     continue;
                 }
             };
+            if !rbitcoin_net::listen::listener_fd_room() {
+                rbitcoin_log::warn_repeated(
+                    rbitcoin_log::RepeatedInfo::DescriptorReserve,
+                    format_args!("sl: reject {peer} (descriptor reserve)"),
+                );
+                drop(stream);
+                continue;
+            }
             let _ = stream.set_nodelay(true);
             let _ = set_tcp_keepalive(&stream);
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
@@ -680,6 +690,14 @@ fn spawn_unix_accept(
                     continue;
                 }
             };
+            if !rbitcoin_net::listen::listener_fd_room() {
+                rbitcoin_log::warn_repeated(
+                    rbitcoin_log::RepeatedInfo::DescriptorReserve,
+                    format_args!("sl: reject unix client (descriptor reserve)"),
+                );
+                drop(stream);
+                continue;
+            }
             if let Some(uid) = required_uid {
                 match stream.peer_cred() {
                     Ok(cred) if cred.uid() == uid => {}
