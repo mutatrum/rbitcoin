@@ -1556,3 +1556,33 @@ fn sl_config_validation_rejects_bad_limits_payout_and_signet() {
             .expect("symlink leaf pointing to another socket is a distinct endpoint");
     }
 }
+
+#[test]
+fn sl_config_rejects_non_local_tcp_bind() {
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    cfg.network = Network::Regtest;
+
+    for addr in [
+        "0.0.0.0:0",
+        "[::]:0",
+        "8.8.8.8:3332",
+        "[2606:4700:4700::1111]:3332",
+        "[::ffff:8.8.8.8]:3332",
+    ] {
+        cfg.sl_listen = Some(addr.parse().unwrap());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("local-only"), "{addr}: {err}");
+    }
+
+    for addr in [
+        "127.0.0.1:0",
+        "10.0.0.2:0",
+        "172.16.0.2:0",
+        "192.168.1.2:0",
+        "[fd00::1]:0",
+    ] {
+        cfg.sl_listen = Some(addr.parse().unwrap());
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("local address {addr} must pass validation: {e}"));
+    }
+}

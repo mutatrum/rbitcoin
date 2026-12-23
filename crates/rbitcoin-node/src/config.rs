@@ -575,7 +575,9 @@ pub struct NodeConfig {
     /// [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN`]. Not a conf key; tests that wait
     /// on the next budget set [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN_TEST`].
     pub sv2_tp_constraints_cooldown: Duration,
-    /// Stratum Local Direct Framed TCP bind (`--sl-listen`). Default off.
+    /// Direct Framed TCP bind (`--sl-listen`). Default off. The address must be
+    /// loopback or a private/link-local LAN address; wildcard and public binds
+    /// are rejected.
     pub sl_listen: Option<SocketAddr>,
     /// Stratum Local Unix domain socket path (`--sl-ipc`). Default off.
     #[cfg(unix)]
@@ -1075,6 +1077,10 @@ impl NodeConfig {
         let enabled = self.sl_listen.is_some();
         if !enabled {
             return Ok(());
+        }
+        if let Some(addr) = self.sl_listen {
+            rbitcoin_sl::validate_sl_listen_addr(addr)
+                .map_err(|e| NodeError::Config(e.to_string()))?;
         }
         if self.sl_fee_delta == 0 {
             return Err(NodeError::Config("sl: fee_delta must be > 0".into()));

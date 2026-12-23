@@ -8,7 +8,7 @@ use rbitcoin_primitives::Height;
 use rbitcoin_query::testutil::{tiny_query_labeled, TempDir};
 use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
 use rbitcoin_sl::template::{TemplateManager, TemplateSettings};
-use rbitcoin_sl::{run_sl, SlConfig, SlStats};
+use rbitcoin_sl::{run_sl, validate_sl_listen_addr, SlConfig, SlStats};
 use std::sync::Arc;
 use std::time::Duration;
 use stratum_local::{
@@ -501,6 +501,51 @@ async fn config_rejects_zero_fee_delta_and_out_of_range_retention() {
         let handle = run_sl(ok_ret).await.expect("boundary retention must start");
         handle.shutdown().await;
     }
+}
+
+#[test]
+fn sl_listen_address_must_be_local_only() {
+    for addr in [
+        "127.0.0.1:0",
+        "[::1]:0",
+        "10.0.0.2:0",
+        "172.16.0.2:0",
+        "192.168.1.2:0",
+        "169.254.1.2:0",
+        "[fd00::1]:0",
+        "[fe80::1]:0",
+        "[::ffff:127.0.0.1]:0",
+    ] {
+        assert!(
+            validate_sl_listen_addr(addr.parse().unwrap()).is_ok(),
+            "local address {addr} must be accepted"
+        );
+    }
+
+    for addr in [
+        "0.0.0.0:0",
+        "[::]:0",
+        "8.8.8.8:3332",
+        "[2606:4700:4700::1111]:3332",
+        "[::ffff:8.8.8.8]:3332",
+    ] {
+        let err = validate_sl_listen_addr(addr.parse().unwrap()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{addr}");
+        assert!(err.to_string().contains("local-only"), "{addr}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn run_sl_refuses_wildcard_tcp_bind() {
+    let tc = regtest_chain("sl-local-only", 1);
+    let mut cfg = SlConfig::with_defaults(Arc::clone(&tc.chain));
+    cfg.listen = Some("0.0.0.0:0".parse().unwrap());
+    let err = run_sl(cfg)
+        .await
+        .err()
+        .expect("wildcard bind must be rejected before listen");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("local-only"), "{err}");
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use rbitcoin_consensus::params::ChainParams;
 use rbitcoin_net::{ChainHub, RequestMeter};
 use session::{run_session, SessionContext};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -82,7 +82,8 @@ const MAX_PENDING_BLOCK_ACCEPTS: usize = 8;
 
 /// Configuration for [`run_sl`].
 pub struct SlConfig {
-    /// Direct Framed TCP bind address (`stratum-local://`).
+    /// Direct Framed TCP bind address (`stratum-local://`). Must be loopback or a
+    /// private/link-local LAN address; wildcard and public binds are rejected.
     pub listen: Option<SocketAddr>,
     /// Unix domain socket path (`stratum-local+unix://`).
     #[cfg(unix)]
@@ -257,6 +258,26 @@ fn network_magic_u32(params: &ChainParams) -> u32 {
     u32::from_le_bytes(params.network.magic().to_bytes())
 }
 
+/// Reject a TCP bind that would expose Stratum Local beyond the local host or
+/// LAN. Loopback, RFC1918/ULA private, and link-local addresses are allowed;
+/// wildcard and public addresses are not.
+pub fn validate_sl_listen_addr(addr: SocketAddr) -> io::Result<()> {
+    let local = match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    if local {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: listen address {addr} is not local-only; use a loopback or private LAN address"
+            ),
+        ))
+    }
+}
+
 /// Validate Stratum Local numeric and scriptSig budget parameters shared
 /// between early node config validation and `run_sl`.
 pub fn validate_sl_limits(
@@ -319,6 +340,9 @@ fn validate_config(cfg: &SlConfig) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "sl: at least one of listen (TCP) or ipc (Unix socket) must be set",
         ));
+    }
+    if let Some(addr) = cfg.listen {
+        validate_sl_listen_addr(addr)?;
     }
     if cfg.max_sessions == 0 || cfg.max_sessions > Semaphore::MAX_PERMITS {
         return Err(io::Error::new(
